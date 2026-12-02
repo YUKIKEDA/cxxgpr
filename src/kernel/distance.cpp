@@ -5183,7 +5183,9 @@ namespace cxxgpr
             const std::size_t cols_cur = ctx.cols_cur;
             if (const auto* s = std::get_if<SuppliedScalarRef>(&term))
             {
-                const auto [dense, packed] = scalar_square_view(s->slot_at, ctx.store);
+                const auto scalar_view = scalar_square_view(s->slot_at, ctx.store);
+                const MatrixRef<T> dense = scalar_view.first;
+                const std::span<const T> packed = scalar_view.second;
                 if (eval_supplied_scalar_square_fast(leaves[s->leaf_idx], dense, packed, ctx.col_begin, cols_cur, out))
                 {
                     return true;
