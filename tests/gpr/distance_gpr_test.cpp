@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <memory>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <string>
@@ -2685,6 +2687,939 @@ namespace
         const auto fit_f = trainer.fit(train_src, overflow_x_f, data.y);
         ASSERT_FALSE(fit_f.has_value());
         EXPECT_EQ(fit_f.error().code(), cxxgpr::GprErrorCode::SizeOverflow);
+    }
+
+    /// @brief Minimal CustomKernel term used to verify blocked square evaluation under MixedPrecision.
+    /// @tparam T Storage scalar type (`double` or `float`).
+    template <cxxgpr::KernelScalarConcept T> class BlockedAuditExpTerm final : public cxxgpr::KernelTerm<T>
+    {
+    public:
+        /// @brief Constructs the custom term with positive output scale @p scale.
+        /// @param[in] scale Positive output scale.
+        explicit BlockedAuditExpTerm(double scale = 1.4) : scale_(scale) {}
+
+        /// @brief Clones this custom term.
+        /// @return Owning copy.
+        [[nodiscard]] std::unique_ptr<cxxgpr::KernelTerm<T>> clone() const override
+        {
+            return std::make_unique<BlockedAuditExpTerm<T>>(scale_);
+        }
+
+        /// @brief Returns parameter count (1).
+        /// @return Hyperparameter count.
+        [[nodiscard]] std::size_t num_params() const noexcept override { return 1U; }
+
+        /// @brief Writes log(scale) into @p out.
+        /// @param[out] out Output parameter span.
+        /// @return Empty expected on success, or LengthMismatch.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
+        {
+            if (out.size() != 1U)
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("out"));
+            }
+            out[0] = std::log(scale_);
+            return {};
+        }
+
+        /// @brief Sets log(scale) from @p params.
+        /// @param[in] params Log-space parameter span.
+        /// @return Empty expected on success, or validation error.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> set_params(std::span<const double> params) override
+        {
+            if (params.size() != 1U)
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("params"));
+            }
+            if (!std::isfinite(params[0]))
+            {
+                return std::unexpected(cxxgpr::GprError::non_finite_input());
+            }
+            const double next = std::exp(params[0]);
+            if (!std::isfinite(next) || next < 1e-4 || next > 1e4)
+            {
+                return std::unexpected(cxxgpr::GprError::invalid_config("scale out of bounds"));
+            }
+            scale_ = next;
+            return {};
+        }
+
+        /// @brief Writes [1e-4, 1e4] bounds into @p out.
+        /// @param[out] out Interval span.
+        /// @return Empty expected on success, or LengthMismatch.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
+        {
+            if (out.size() != 1U)
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("out"));
+            }
+            auto b = cxxgpr::Interval::create(1e-4, 1e4);
+            if (!b.has_value())
+            {
+                return std::unexpected(std::move(b).error());
+            }
+            out[0] = *b;
+            return {};
+        }
+
+        /// @brief Evaluates scale * exp(-d2) across @p uplo.
+        /// @param[in] dist Pairwise squared distance view.
+        /// @param[out] out Output kernel matrix.
+        /// @param[in] uplo Triangle mask.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out, cxxgpr::Triangle uplo
+        ) const override
+        {
+            for (std::size_t col = 0; col < dist.cols(); ++col)
+            {
+                for (std::size_t row = 0; row < dist.rows(); ++row)
+                {
+                    if ((uplo == cxxgpr::Triangle::Lower && row < col)
+                        || (uplo == cxxgpr::Triangle::Upper && row > col))
+                    {
+                        continue;
+                    }
+                    const T d2 = dist(row, col) < T{0} ? T{0} : dist(row, col);
+                    out(row, col) = static_cast<T>(scale_) * std::exp(-d2);
+                }
+            }
+            return {};
+        }
+
+        /// @brief Evaluates rectangular cross-covariance.
+        /// @param[in] dist Pairwise squared distance view.
+        /// @param[out] out Output kernel matrix.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply_cross(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out
+        ) const override
+        {
+            return apply(dist, out, cxxgpr::Triangle::Full);
+        }
+
+        /// @brief Fills diagonal entries with scale.
+        /// @param[out] out Destination span.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
+        {
+            std::fill(out.begin(), out.end(), static_cast<T>(scale_));
+            return {};
+        }
+
+        /// @brief Computes d/d(log scale) = k.
+        /// @param[in] dist Pairwise squared distance view.
+        /// @param[out] d_k Gradient output matrix.
+        /// @param[in] param_idx Parameter index.
+        /// @param[in] uplo Triangle mask.
+        /// @return Empty expected on success, or IndexOutOfRange.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> grad(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d_k, std::size_t param_idx, cxxgpr::Triangle uplo
+        ) const override
+        {
+            if (param_idx != 0U)
+            {
+                return std::unexpected(cxxgpr::GprError::index_out_of_range("param_idx"));
+            }
+            return apply(dist, d_k, uplo);
+        }
+
+        /// @brief Computes d2/d(log scale)^2 = k.
+        /// @param[in] dist Pairwise squared distance view.
+        /// @param[out] d2_k Hessian output matrix.
+        /// @param[in] i First parameter index.
+        /// @param[in] j Second parameter index.
+        /// @param[in] uplo Triangle mask.
+        /// @return Empty expected on success, or IndexOutOfRange.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> hess(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d2_k, std::size_t i, std::size_t j, cxxgpr::Triangle uplo
+        ) const override
+        {
+            if (i != 0U || j != 0U)
+            {
+                return std::unexpected(cxxgpr::GprError::index_out_of_range("param_idx"));
+            }
+            return apply(dist, d2_k, uplo);
+        }
+
+    private:
+        /// @brief Linear output scale.
+        double scale_;
+    };
+
+    /// @brief Verifies DistanceGpr mixed-precision refinement evaluates double residuals in column blocks without
+    /// allocating any n x n double matrix, honors assume_valid lower-only reads, matches DoublePrecision, and
+    /// recovers via fallback when refinement is rejected.
+    TEST(DistanceGprTest, MixedPrecisionRefinementUsesBlockedDoubleBuffersWithoutFullDoubleGram)
+    {
+        // Spec: DES-05, DES-21, REQ-07, REQ-11
+        constexpr std::size_t n = 160;
+        constexpr std::size_t d = 2;
+        constexpr std::size_t full_double_matrix_bytes = n * n * sizeof(double);
+
+        const Data data = make_data(n, 4U, d);
+        Tables t = euclid_tables(data);
+        // Poison the strictly upper triangle to confirm assume_valid(true) never reads above the diagonal.
+        std::vector<double> poisoned_train = t.train;
+        for (std::size_t col = 1U; col < n; ++col)
+        {
+            for (std::size_t row = 0U; row < col; ++row)
+            {
+                poisoned_train[(col * n) + row] = std::numeric_limits<double>::quiet_NaN();
+            }
+        }
+
+        const cxxgpr::ScalarDistance scalar_slot;
+        const auto scalar_dk =
+            (cxxgpr::DistanceKernel<cxxgpr::DistanceOnly>(cxxgpr::ConstantKernel::create(1.2).value())
+                * scalar_slot.rbf(cxxgpr::RbfKernel::create(0.7).value()))
+            + cxxgpr::DistanceKernel<cxxgpr::DistanceOnly>(cxxgpr::WhiteKernel::create(0.01).value());
+
+        cxxgpr::DistanceSource scalar_src;
+        scalar_src.bind_scalar(scalar_slot.slot(), cxxgpr::MatrixRef<double>(poisoned_train.data(), n, n))
+            .assume_valid(true);
+
+        const auto ref_scalar = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed>(scalar_dk)
+                                    .with_noise_variance(1e-2)
+                                    .value()
+                                    .with_retain_distances(false)
+                                    .factor(scalar_src, data.y);
+        ASSERT_TRUE(ref_scalar.has_value()) << ref_scalar.error().message();
+
+        auto verify_scalar_policy = [&]<typename P>(bool use_lbfgs, bool check_alpha_parity)
+        {
+            if (use_lbfgs)
+            {
+                const auto opt = cxxgpr::optimizer::Lbfgs{}.with_max_iterations(5U);
+                const cxxgpr::test_support::AllocationBytesScope scope;
+                auto res = cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, P>(scalar_dk, opt)
+                               .with_noise_variance(1e-2)
+                               .value()
+                               .with_retain_distances(false)
+                               .fit(scalar_src, data.y);
+                ASSERT_TRUE(res.has_value()) << res.error().message();
+                const auto summary = res->refinement_summary();
+                if (!summary.has_value())
+                {
+                    FAIL() << "mixed-precision refinement summary is missing";
+                }
+                EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+                EXPECT_FALSE(summary->used_fallback());
+                EXPECT_LT(scope.max_single_allocation_bytes(), full_double_matrix_bytes);
+                return;
+            }
+
+            const cxxgpr::test_support::AllocationBytesScope scope;
+            auto res = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, P>(scalar_dk)
+                           .with_noise_variance(1e-2)
+                           .value()
+                           .with_retain_distances(false)
+                           .factor(scalar_src, data.y);
+            ASSERT_TRUE(res.has_value()) << res.error().message();
+            const auto summary = res->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision refinement summary is missing";
+            }
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_FALSE(summary->used_fallback());
+            EXPECT_LT(scope.max_single_allocation_bytes(), full_double_matrix_bytes);
+            if (check_alpha_parity)
+            {
+                EXPECT_LT(rel_diff(res->alpha(), ref_scalar->alpha()), 1e-5);
+            }
+        };
+
+        verify_scalar_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>(false, false);
+        verify_scalar_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>(true, false);
+        verify_scalar_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(false, true);
+        verify_scalar_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(true, false);
+
+        // ARD composite kernel covering RbfArd + MaternArd(3/2) + RationalQuadraticArd with poisoned upper triangle.
+        const auto ard_slot = cxxgpr::ArdDistance::create(d).value();
+        std::vector<std::vector<double>> ard_tables(d);
+        std::array<cxxgpr::MatrixRef<double>, d> ard_views;
+        for (std::size_t dim = 0U; dim < d; ++dim)
+        {
+            ard_tables[dim] = table(data.x, n, data.x, n, d, dim);
+            for (std::size_t col = 1U; col < n; ++col)
+            {
+                for (std::size_t row = 0U; row < col; ++row)
+                {
+                    ard_tables[dim][(col * n) + row] = std::numeric_limits<double>::quiet_NaN();
+                }
+            }
+            ard_views[dim] = cxxgpr::MatrixRef<double>(ard_tables[dim].data(), n, n);
+        }
+        const std::array<double, d> ls{0.8, 1.3};
+        const auto ard_dk = cxxgpr::DistanceKernel<cxxgpr::DistanceOnly>(cxxgpr::ConstantKernel::create(1.0).value())
+            * (ard_slot.rbf_ard(cxxgpr::RbfArdKernel::create(ls).value()).value()
+                + ard_slot.matern_ard(cxxgpr::MaternArdKernel::create(ls, cxxgpr::MaternNu::ThreeHalves).value())
+                    .value()
+                + ard_slot.rational_quadratic_ard(cxxgpr::RationalQuadraticArdKernel::create(ls, 1.5).value()).value());
+        cxxgpr::DistanceSource ard_src;
+        ard_src.bind_ard(ard_slot.slot(), ard_views).assume_valid(true);
+
+        const auto ref_ard = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed>(ard_dk)
+                                 .with_noise_variance(1e-2)
+                                 .value()
+                                 .with_retain_distances(false)
+                                 .factor(ard_src, data.y);
+        ASSERT_TRUE(ref_ard.has_value()) << ref_ard.error().message();
+
+        auto verify_ard_policy = [&]<typename P>(bool use_lbfgs, bool check_alpha_parity)
+        {
+            if (use_lbfgs)
+            {
+                const auto opt = cxxgpr::optimizer::Lbfgs{}.with_max_iterations(4U);
+                const cxxgpr::test_support::AllocationBytesScope scope;
+                auto res = cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, P>(ard_dk, opt)
+                               .with_noise_variance(1e-2)
+                               .value()
+                               .with_retain_distances(false)
+                               .fit(ard_src, data.y);
+                ASSERT_TRUE(res.has_value()) << res.error().message();
+                const auto summary = res->refinement_summary();
+                if (!summary.has_value())
+                {
+                    FAIL() << "mixed-precision refinement summary is missing";
+                }
+                EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+                EXPECT_FALSE(summary->used_fallback());
+                EXPECT_LT(scope.max_single_allocation_bytes(), full_double_matrix_bytes);
+                return;
+            }
+            const cxxgpr::test_support::AllocationBytesScope scope;
+            auto res = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, P>(ard_dk)
+                           .with_noise_variance(1e-2)
+                           .value()
+                           .with_retain_distances(false)
+                           .factor(ard_src, data.y);
+            ASSERT_TRUE(res.has_value()) << res.error().message();
+            const auto summary = res->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision refinement summary is missing";
+            }
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_FALSE(summary->used_fallback());
+            EXPECT_LT(scope.max_single_allocation_bytes(), full_double_matrix_bytes);
+            if (check_alpha_parity)
+            {
+                EXPECT_LT(rel_diff(res->alpha(), ref_ard->alpha()), 1e-5);
+            }
+        };
+
+        verify_ard_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>(false, false);
+        verify_ard_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>(true, false);
+        verify_ard_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(false, true);
+        verify_ard_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(true, false);
+
+        // WithPoints kernel (ScalarDistance + coordinate Linear + White).
+        const cxxgpr::DistanceKernel<cxxgpr::WithPoints> wp_dk =
+            (cxxgpr::DistanceKernel<cxxgpr::DistanceOnly>(cxxgpr::ConstantKernel::create(1.1).value())
+                * scalar_slot.rbf(cxxgpr::RbfKernel::create(0.8).value()))
+                .with_points()
+            + cxxgpr::KernelSpec(cxxgpr::LinearKernel::create(0.4).value())
+            + cxxgpr::KernelSpec(cxxgpr::WhiteKernel::create(0.01).value());
+        const cxxgpr::MatrixRef<double> x_ref(data.x.data(), n, d, n);
+        const auto ref_wp =
+            cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision, cxxgpr::WithPoints>(wp_dk)
+                .with_noise_variance(1e-2)
+                .value()
+                .with_retain_distances(false)
+                .factor(scalar_src, x_ref, data.y);
+        ASSERT_TRUE(ref_wp.has_value()) << ref_wp.error().message();
+        {
+            const cxxgpr::test_support::AllocationBytesScope scope;
+            const auto res_wp = cxxgpr::DistanceGpr<
+                cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>, cxxgpr::WithPoints>(wp_dk)
+                                    .with_noise_variance(1e-2)
+                                    .value()
+                                    .with_retain_distances(false)
+                                    .factor(scalar_src, x_ref, data.y);
+            ASSERT_TRUE(res_wp.has_value()) << res_wp.error().message();
+            const auto summary = res_wp->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision refinement summary is missing";
+            }
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_FALSE(summary->used_fallback());
+            EXPECT_LT(scope.max_single_allocation_bytes(), full_double_matrix_bytes);
+            EXPECT_LT(rel_diff(res_wp->alpha(), ref_wp->alpha()), 1e-5);
+        }
+
+        // CustomKernel on ScalarDistance.
+        auto ck = cxxgpr::CustomKernel::create(
+            std::make_unique<BlockedAuditExpTerm<double>>(1.4), std::make_unique<BlockedAuditExpTerm<float>>(1.4F)
+        );
+        ASSERT_TRUE(ck.has_value());
+        const auto custom_dk = scalar_slot.custom(*ck);
+        const auto ref_custom = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed>(custom_dk)
+                                    .with_noise_variance(1e-2)
+                                    .value()
+                                    .with_retain_distances(false)
+                                    .factor(scalar_src, data.y);
+        ASSERT_TRUE(ref_custom.has_value()) << ref_custom.error().message();
+        {
+            const cxxgpr::test_support::AllocationBytesScope scope;
+            const auto res_custom =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(
+                    custom_dk
+                )
+                    .with_noise_variance(1e-2)
+                    .value()
+                    .with_retain_distances(false)
+                    .factor(scalar_src, data.y);
+            ASSERT_TRUE(res_custom.has_value()) << res_custom.error().message();
+            const auto summary = res_custom->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision refinement summary is missing";
+            }
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_FALSE(summary->used_fallback());
+            EXPECT_LT(scope.max_single_allocation_bytes(), full_double_matrix_bytes);
+            EXPECT_LT(rel_diff(res_custom->alpha(), ref_custom->alpha()), 1e-5);
+        }
+
+        // Negative control: WithPoints coordinates far from the origin lose precision when rounded to float,
+        // causing the exact kernel residual to exceed the PromoteStorage acceptance bound and trigger fallback.
+        std::vector<double> far_x(n * d);
+        std::vector<double> far_y(n);
+        cxxgpr::Xoshiro256PlusPlus far_rng(23);
+        for (double& v : far_x)
+        {
+            v = 1000.0 + far_rng.unit();
+        }
+        for (std::size_t i = 0U; i < n; ++i)
+        {
+            far_y[i] = std::sin(3.0 * (far_x[i] - 1000.0)) + (far_x[n + i] - 1000.0) + (0.05 * far_rng.unit_normal());
+        }
+        const cxxgpr::DistanceKernel<cxxgpr::WithPoints> far_dk =
+            (cxxgpr::DistanceKernel<cxxgpr::DistanceOnly>(cxxgpr::ConstantKernel::create(0.01).value())
+                * scalar_slot.rbf(cxxgpr::RbfKernel::create(1.0).value()))
+                .with_points()
+            + (cxxgpr::KernelSpec(cxxgpr::ConstantKernel::create(1.0).value())
+                * cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.05).value()));
+        const std::vector<double> far_train = table(far_x, n, far_x, n, d, d);
+        cxxgpr::DistanceSource far_src;
+        far_src.bind_scalar(scalar_slot.slot(), cxxgpr::MatrixRef<double>(far_train.data(), n, n)).assume_valid(true);
+        const cxxgpr::MatrixRef<double> far_x_ref(far_x.data(), n, d, n);
+        const auto ref_far =
+            cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision, cxxgpr::WithPoints>(far_dk)
+                .with_noise_variance(1e-2)
+                .value()
+                .with_retain_distances(false)
+                .factor(far_src, far_x_ref, far_y);
+        const auto promote_far = cxxgpr::DistanceGpr<
+            cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>, cxxgpr::WithPoints>(far_dk)
+                                     .with_noise_variance(1e-2)
+                                     .value()
+                                     .with_retain_distances(false)
+                                     .factor(far_src, far_x_ref, far_y);
+        ASSERT_TRUE(ref_far.has_value()) << ref_far.error().message();
+        ASSERT_TRUE(promote_far.has_value()) << promote_far.error().message();
+        const auto far_summary = promote_far->refinement_summary();
+        if (!far_summary.has_value())
+        {
+            FAIL() << "PromoteStorage refinement summary is missing";
+        }
+        EXPECT_EQ(far_summary->status, cxxgpr::RefinementStatus::RejectedByAccept);
+        EXPECT_TRUE(far_summary->used_fallback());
+        EXPECT_LT(rel_diff(promote_far->alpha(), ref_far->alpha()), 1e-10);
+    }
+
+    /// @brief Indefinite custom kernel term returning 1 on zero distance and 2 on positive distance.
+    /// @tparam T Evaluation scalar type (double or float).
+    template <typename T> class DistanceIndefiniteControlTerm final : public cxxgpr::KernelTerm<T>
+    {
+    public:
+        /// @brief Clones this custom distance kernel leaf.
+        /// @return Independent copy of this indefinite kernel leaf.
+        [[nodiscard]] std::unique_ptr<cxxgpr::KernelTerm<T>> clone() const override
+        {
+            return std::make_unique<DistanceIndefiniteControlTerm<T>>();
+        }
+
+        /// @brief Returns zero kernel parameters.
+        /// @return Always returns 0.
+        [[nodiscard]] std::size_t num_params() const noexcept override { return 0U; }
+
+        /// @brief Writes zero parameters when @p out is empty.
+        /// @param[out] out Destination parameter span.
+        /// @return Empty expected on success, or LengthMismatch.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
+        {
+            if (!out.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 params"));
+            }
+            return {};
+        }
+
+        /// @brief Accepts an empty parameter span.
+        /// @param[in] params Input parameter span.
+        /// @return Empty expected on success, or LengthMismatch.
+        std::expected<void, cxxgpr::GprError> set_params(std::span<const double> params) override
+        {
+            if (!params.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 params"));
+            }
+            return {};
+        }
+
+        /// @brief Writes zero parameter bounds when @p out is empty.
+        /// @param[out] out Destination interval span.
+        /// @return Empty expected on success, or LengthMismatch.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
+        {
+            if (!out.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 bounds"));
+            }
+            return {};
+        }
+
+        /// @brief Evaluates an indefinite square matrix (1 on diagonal, 2 where dist > 0).
+        /// @param[in] dist Square matrix of squared distances.
+        /// @param[out] out Destination matrix populated on @p uplo.
+        /// @param[in] uplo Triangle or full region to fill.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out, cxxgpr::Triangle uplo
+        ) const override
+        {
+            const std::size_t n = dist.rows();
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                const std::size_t r_begin = (uplo == cxxgpr::Triangle::Lower) ? col : 0U;
+                const std::size_t r_end = (uplo == cxxgpr::Triangle::Upper) ? (col + 1U) : n;
+                for (std::size_t row = r_begin; row < r_end; ++row)
+                {
+                    if (row == col)
+                    {
+                        out(row, col) = T{1};
+                    }
+                    else
+                    {
+                        out(row, col) = (dist(row, col) > T{0}) ? T{2} : T{1};
+                    }
+                }
+            }
+            return {};
+        }
+
+        /// @brief Evaluates rectangular cross entries matching apply().
+        /// @param[in] dist Rectangular squared-distance matrix.
+        /// @param[out] out Destination cross-kernel matrix.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply_cross(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out
+        ) const override
+        {
+            for (std::size_t col = 0U; col < dist.cols(); ++col)
+            {
+                for (std::size_t row = 0U; row < dist.rows(); ++row)
+                {
+                    out(row, col) = (dist(row, col) > T{0}) ? T{2} : T{1};
+                }
+            }
+            return {};
+        }
+
+        /// @brief Fills self-variances with 1.
+        /// @param[out] out Destination diagonal span.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
+        {
+            std::ranges::fill(out, T{1});
+            return {};
+        }
+
+        /// @brief Rejects gradient calls (no parameters).
+        /// @param[in] dist Unused.
+        /// @param[out] d_k Unused.
+        /// @param[in] param_idx Parameter index.
+        /// @param[in] uplo Unused.
+        /// @return IndexOutOfRange error.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> grad(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d_k, std::size_t param_idx, cxxgpr::Triangle uplo
+        ) const override
+        {
+            (void)dist;
+            (void)d_k;
+            (void)param_idx;
+            (void)uplo;
+            return std::unexpected(cxxgpr::GprError::index_out_of_range("no parameters"));
+        }
+
+        /// @brief Rejects Hessian calls (no parameters).
+        /// @param[in] dist Unused.
+        /// @param[out] d2_k Unused.
+        /// @param[in] i First parameter index.
+        /// @param[in] j Second parameter index.
+        /// @param[in] uplo Unused.
+        /// @return IndexOutOfRange error.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> hess(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d2_k, std::size_t i, std::size_t j, cxxgpr::Triangle uplo
+        ) const override
+        {
+            (void)dist;
+            (void)d2_k;
+            (void)i;
+            (void)j;
+            (void)uplo;
+            return std::unexpected(cxxgpr::GprError::index_out_of_range("no parameters"));
+        }
+    };
+
+    /// @brief Verifies shifted float preconditioning, Krylov refinement, jitter priority, and double cross mean for
+    /// DistanceGpr (DistanceOnly Scalar/ARD and WithPoints).
+    TEST(DistanceGprTest, MixedPrecisionReevaluateSolvesSmallNoiseWithShiftedPreconditionerAndDoubleMean)
+    {
+        // Spec: REQ-07, DES-04, DES-05, DES-21
+        const auto make_small_noise_likelihood = [](double noise)
+        {
+            auto lik = cxxgpr::GaussianLikelihood::create(1e-4)
+                           .value()
+                           .with_bounds(cxxgpr::Interval::create(1e-20, 1e5).value())
+                           .value();
+            EXPECT_TRUE(lik.set_params(std::array<double, 1>{std::log(noise)}).has_value());
+            return lik;
+        };
+
+        constexpr std::size_t n = 128U;
+        constexpr std::size_t m = 40U;
+        constexpr std::size_t m_small = 10U;
+        const std::size_t full_double_matrix_bytes = n * n * sizeof(double);
+        const auto small_lik = make_small_noise_likelihood(1e-10);
+        const auto zero_jitter = cxxgpr::JitterPolicy::fixed(0.0).value();
+
+        // 1. DistanceOnly Scalar RBF with unretained assume_valid double distance tables.
+        {
+            constexpr std::size_t d = 1U;
+            Data data;
+            data.n = n;
+            data.m = m;
+            data.d = d;
+            data.x.resize(n);
+            data.y.resize(n);
+            data.q.resize(m);
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                const double xi = static_cast<double>(i) / static_cast<double>(n - 1U);
+                data.x[i] = xi;
+                data.y[i] = std::sin(6.283185307179586 * xi) + (0.3 * std::cos(12.566370614359172 * xi));
+            }
+            for (std::size_t j = 0U; j < m; ++j)
+            {
+                data.q[j] = (static_cast<double>(j) + 0.35) / static_cast<double>(m);
+            }
+            const Tables t = euclid_tables(data);
+            const cxxgpr::ScalarDistance slot;
+            cxxgpr::DistanceSource train_src;
+            train_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(t.train.data(), n, n)).assume_valid(true);
+            cxxgpr::DistanceSource cross_src;
+            cross_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(t.cross.data(), n, m)).assume_valid(true);
+            cxxgpr::DistanceSource cross_small_src;
+            cross_small_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(t.cross.data(), n, m_small))
+                .assume_valid(true);
+
+            const auto dk = slot.rbf(cxxgpr::RbfKernel::create(0.25).value());
+
+            const auto single_res = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::SinglePrecision>(dk)
+                                        .with_likelihood(small_lik)
+                                        .with_jitter(zero_jitter)
+                                        .with_retain_distances(false)
+                                        .factor(train_src, data.y);
+            ASSERT_FALSE(single_res.has_value());
+            EXPECT_EQ(single_res.error().code(), cxxgpr::GprErrorCode::CholeskyFailed);
+
+            const auto ref_f64 = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(dk)
+                                     .with_likelihood(small_lik)
+                                     .with_jitter(zero_jitter)
+                                     .with_retain_distances(false)
+                                     .factor(train_src, data.y);
+            ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
+            const auto ref_pred = ref_f64->predict(cross_src);
+            const auto ref_pred_small = ref_f64->predict(cross_small_src);
+            ASSERT_TRUE(ref_pred.has_value());
+            ASSERT_TRUE(ref_pred_small.has_value());
+
+            const cxxgpr::test_support::AllocationBytesScope scope;
+            const auto mp =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(dk)
+                    .with_likelihood(small_lik)
+                    .with_jitter(zero_jitter)
+                    .with_retain_distances(false)
+                    .factor(train_src, data.y);
+            ASSERT_TRUE(mp.has_value()) << mp.error().message();
+            EXPECT_LT(scope.max_single_allocation_bytes(), full_double_matrix_bytes);
+            EXPECT_EQ(mp->factor_jitter(), 0.0);
+
+            const auto summary = mp->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision refinement summary is missing";
+                return;
+            }
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_FALSE(summary->used_fallback());
+            EXPECT_GT(summary->preconditioner_shift, 0.0);
+            EXPECT_TRUE(summary->used_krylov);
+            EXPECT_LT(summary->final_relative_residual, cxxgpr::refinement_tolerance(n));
+
+            constexpr double ell = 0.25;
+            constexpr double inv_2l2 = 1.0 / (2.0 * ell * ell);
+            double b_inf = 0.0;
+            double r_inf = 0.0;
+            double alpha_inf = 0.0;
+            double y_inf = 0.0;
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                alpha_inf = std::max(alpha_inf, std::abs(mp->alpha()[i]));
+                y_inf = std::max(y_inf, std::abs(data.y[i]));
+                double row_sum = 0.0;
+                double b_alpha_i = 0.0;
+                for (std::size_t j = 0U; j < n; ++j)
+                {
+                    const double entry = std::exp(-t.train[(j * n) + i] * inv_2l2) + (i == j ? 1e-10 : 0.0);
+                    row_sum += std::abs(entry);
+                    b_alpha_i += entry * mp->alpha()[j];
+                }
+                b_inf = std::max(b_inf, row_sum);
+                r_inf = std::max(r_inf, std::abs(data.y[i] - b_alpha_i));
+            }
+            const double rel_res = r_inf / ((b_inf * alpha_inf) + y_inf);
+            EXPECT_LT(rel_res, cxxgpr::refinement_tolerance(n));
+
+            cxxgpr::Prediction<double> out_pred;
+            ASSERT_TRUE(mp->predict_into(cross_src, out_pred).has_value());
+            {
+                const cxxgpr::test_support::NoAllocationScope no_alloc;
+                ASSERT_TRUE(mp->predict_into(cross_src, out_pred).has_value());
+            }
+            double max_mean_diff = 0.0;
+            for (std::size_t j = 0U; j < m; ++j)
+            {
+                max_mean_diff = std::max(max_mean_diff, std::abs(out_pred.mean[j] - ref_pred->mean[j]));
+            }
+            EXPECT_LT(max_mean_diff, 1e-10);
+
+            // Shrunk cross batch must reuse warmed double column-block buffers with zero allocations.
+            ASSERT_TRUE(mp->predict_into(cross_small_src, out_pred).has_value());
+            {
+                const cxxgpr::test_support::NoAllocationScope no_alloc;
+                ASSERT_TRUE(mp->predict_into(cross_small_src, out_pred).has_value());
+            }
+            double max_small_diff = 0.0;
+            for (std::size_t j = 0U; j < m_small; ++j)
+            {
+                max_small_diff = std::max(max_small_diff, std::abs(out_pred.mean[j] - ref_pred_small->mean[j]));
+            }
+            EXPECT_LT(max_small_diff, 1e-10);
+
+            // Pre-validated CheckedDistanceStore<float> cross supply must also deliver zero-alloc predictions.
+            const auto ck_f32 = dk.compile<float>();
+            const auto cross_store_f32 = ck_f32.prepare_cross(cross_src);
+            ASSERT_TRUE(cross_store_f32.has_value());
+            ASSERT_TRUE(mp->predict_into(*cross_store_f32, out_pred).has_value());
+            {
+                const cxxgpr::test_support::NoAllocationScope no_alloc;
+                ASSERT_TRUE(mp->predict_into(*cross_store_f32, out_pred).has_value());
+            }
+
+            // Adaptive jitter must wait behind preconditioner shifts + FGMRES-IR.
+            const auto adaptive_jit = cxxgpr::JitterPolicy::adaptive(1e-6, 10.0, 5U, 1.0).value();
+            const auto mp_adaptive =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(dk)
+                    .with_likelihood(small_lik)
+                    .with_jitter(adaptive_jit)
+                    .with_retain_distances(false)
+                    .factor(train_src, data.y);
+            ASSERT_TRUE(mp_adaptive.has_value()) << mp_adaptive.error().message();
+            EXPECT_EQ(mp_adaptive->factor_jitter(), 0.0);
+            const auto adaptive_summary = mp_adaptive->refinement_summary();
+            if (!adaptive_summary.has_value())
+            {
+                FAIL() << "mixed-precision adaptive refinement summary is missing";
+                return;
+            }
+            EXPECT_EQ(adaptive_summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_GT(adaptive_summary->preconditioner_shift, 0.0);
+        }
+
+        // 2. DistanceOnly ARD + WithPoints at small noise (1e-10).
+        {
+            constexpr std::size_t d = 2U;
+            Data data;
+            data.n = n;
+            data.m = m;
+            data.d = d;
+            data.x.resize(n * d);
+            data.y.resize(n);
+            data.q.resize(m * d);
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                const double t0 = static_cast<double>(i) / static_cast<double>(n - 1U);
+                const double t1 = 0.5 * std::sin(std::numbers::pi * t0);
+                data.x[i] = t0;
+                data.x[n + i] = t1;
+                data.y[i] = std::sin(5.0 * t0) + (0.4 * std::cos(3.0 * t1));
+            }
+            for (std::size_t j = 0U; j < m; ++j)
+            {
+                const double q0 = (static_cast<double>(j) + 0.25) / static_cast<double>(m);
+                data.q[j] = q0;
+                data.q[m + j] = 0.5 * std::sin(std::numbers::pi * q0);
+            }
+            const Tables tbl = euclid_tables(data);
+            const std::vector<double> ard_train0 = table(data.x, n, data.x, n, d, 0U);
+            const std::vector<double> ard_train1 = table(data.x, n, data.x, n, d, 1U);
+            const std::vector<double> ard_cross0 = table(data.x, n, data.q, m, d, 0U);
+            const std::vector<double> ard_cross1 = table(data.x, n, data.q, m, d, 1U);
+
+            const cxxgpr::ArdDistance ard_slot = cxxgpr::ArdDistance::create(d).value();
+            const std::array<cxxgpr::MatrixRef<double>, 2> ard_train_views{
+                cxxgpr::MatrixRef<double>(ard_train0.data(), n, n),
+                cxxgpr::MatrixRef<double>(ard_train1.data(), n, n),
+            };
+            const std::array<cxxgpr::MatrixRef<double>, 2> ard_cross_views{
+                cxxgpr::MatrixRef<double>(ard_cross0.data(), n, m),
+                cxxgpr::MatrixRef<double>(ard_cross1.data(), n, m),
+            };
+            cxxgpr::DistanceSource ard_train_src;
+            ard_train_src.bind_ard(ard_slot.slot(), ard_train_views).assume_valid(true);
+            cxxgpr::DistanceSource ard_cross_src;
+            ard_cross_src.bind_ard(ard_slot.slot(), ard_cross_views).assume_valid(true);
+
+            const auto ard_dk =
+                ard_slot.rbf_ard(cxxgpr::RbfArdKernel::create(std::array<double, 2>{0.25, 0.35}).value()).value();
+            const auto ref_ard = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(ard_dk)
+                                     .with_likelihood(small_lik)
+                                     .with_jitter(zero_jitter)
+                                     .with_retain_distances(false)
+                                     .factor(ard_train_src, data.y);
+            const auto mp_ard =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(ard_dk)
+                    .with_likelihood(small_lik)
+                    .with_jitter(zero_jitter)
+                    .with_retain_distances(false)
+                    .factor(ard_train_src, data.y);
+            ASSERT_TRUE(ref_ard.has_value()) << ref_ard.error().message();
+            ASSERT_TRUE(mp_ard.has_value()) << mp_ard.error().message();
+            EXPECT_EQ(mp_ard->factor_jitter(), 0.0);
+            const auto ard_summary = mp_ard->refinement_summary();
+            if (!ard_summary.has_value())
+            {
+                FAIL() << "mixed-precision ARD refinement summary is missing";
+                return;
+            }
+            EXPECT_EQ(ard_summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_TRUE(ard_summary->used_krylov);
+            const auto p_ref_ard = ref_ard->predict(ard_cross_src);
+            const auto p_mp_ard = mp_ard->predict(ard_cross_src);
+            ASSERT_TRUE(p_ref_ard.has_value());
+            ASSERT_TRUE(p_mp_ard.has_value());
+            double max_ard_diff = 0.0;
+            for (std::size_t j = 0U; j < m; ++j)
+            {
+                max_ard_diff = std::max(max_ard_diff, std::abs(p_mp_ard->mean[j] - p_ref_ard->mean[j]));
+            }
+            EXPECT_LT(max_ard_diff, 1e-10);
+
+            // WithPoints: scalar distance + LinearKernel on coordinates.
+            const cxxgpr::ScalarDistance s_slot;
+            cxxgpr::DistanceSource wp_train_src;
+            wp_train_src.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(tbl.train.data(), n, n))
+                .assume_valid(true);
+            cxxgpr::DistanceSource wp_cross_src;
+            wp_cross_src.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(tbl.cross.data(), n, m))
+                .assume_valid(true);
+            const auto wp_dk = s_slot.rbf(cxxgpr::RbfKernel::create(0.25).value()).with_points()
+                + cxxgpr::KernelSpec(cxxgpr::LinearKernel::create(0.05).value());
+            const cxxgpr::MatrixRef<double> x_wp_ref(data.x.data(), n, d, n);
+            const cxxgpr::MatrixRef<double> q_wp_ref(data.q.data(), m, d, m);
+
+            const auto single_wp =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::SinglePrecision, cxxgpr::WithPoints>(wp_dk)
+                    .with_likelihood(small_lik)
+                    .with_jitter(zero_jitter)
+                    .with_retain_distances(false)
+                    .factor(wp_train_src, x_wp_ref, data.y);
+            ASSERT_FALSE(single_wp.has_value());
+            EXPECT_EQ(single_wp.error().code(), cxxgpr::GprErrorCode::CholeskyFailed);
+
+            const auto ref_wp =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision, cxxgpr::WithPoints>(wp_dk)
+                    .with_likelihood(small_lik)
+                    .with_jitter(zero_jitter)
+                    .with_retain_distances(false)
+                    .factor(wp_train_src, x_wp_ref, data.y);
+            const auto mp_wp = cxxgpr::DistanceGpr<
+                cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>, cxxgpr::WithPoints>(wp_dk)
+                                   .with_likelihood(small_lik)
+                                   .with_jitter(zero_jitter)
+                                   .with_retain_distances(false)
+                                   .factor(wp_train_src, x_wp_ref, data.y);
+            ASSERT_TRUE(ref_wp.has_value()) << ref_wp.error().message();
+            ASSERT_TRUE(mp_wp.has_value()) << mp_wp.error().message();
+            EXPECT_EQ(mp_wp->factor_jitter(), 0.0);
+            const auto wp_summary = mp_wp->refinement_summary();
+            if (!wp_summary.has_value())
+            {
+                FAIL() << "mixed-precision WithPoints refinement summary is missing";
+                return;
+            }
+            EXPECT_EQ(wp_summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_GT(wp_summary->preconditioner_shift, 0.0);
+            EXPECT_TRUE(wp_summary->used_krylov);
+            EXPECT_LT(wp_summary->final_relative_residual, cxxgpr::refinement_tolerance(n));
+
+            const auto p_ref_wp = ref_wp->predict(wp_cross_src, q_wp_ref);
+            const auto p_mp_wp = mp_wp->predict(wp_cross_src, q_wp_ref);
+            ASSERT_TRUE(p_ref_wp.has_value());
+            ASSERT_TRUE(p_mp_wp.has_value());
+            double max_wp_diff = 0.0;
+            for (std::size_t j = 0U; j < m; ++j)
+            {
+                max_wp_diff = std::max(max_wp_diff, std::abs(p_mp_wp->mean[j] - p_ref_wp->mean[j]));
+            }
+            EXPECT_LT(max_wp_diff, 1e-8);
+        }
+
+        // 3. Negative control: genuinely indefinite distance matrix uses JitterPolicy.
+        {
+            const cxxgpr::ScalarDistance slot;
+            auto custom = cxxgpr::CustomKernel::create(
+                std::make_unique<DistanceIndefiniteControlTerm<double>>(),
+                std::make_unique<DistanceIndefiniteControlTerm<float>>()
+            );
+            ASSERT_TRUE(custom.has_value());
+            const auto indef_dk = slot.custom(*custom);
+            const std::vector<double> d2_indef{0.0, 1.0, 4.0, 1.0, 0.0, 1.0, 4.0, 1.0, 0.0};
+            const std::array<double, 3> y_indef{1.0, -0.5, 0.25};
+            cxxgpr::DistanceSource indef_src;
+            indef_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(d2_indef.data(), 3U, 3U));
+            const auto indef_lik = make_small_noise_likelihood(1e-4);
+
+            const auto trainer =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(
+                    indef_dk
+                )
+                    .with_likelihood(indef_lik);
+            const auto fail_fixed = trainer.with_jitter(zero_jitter).factor(indef_src, y_indef);
+            ASSERT_FALSE(fail_fixed.has_value());
+            EXPECT_EQ(fail_fixed.error().code(), cxxgpr::GprErrorCode::CholeskyFailed);
+
+            const auto indef_jit = cxxgpr::JitterPolicy::adaptive(4.0, 2.0, 4U, 32.0).value();
+            const auto rec = trainer.with_jitter(indef_jit).factor(indef_src, y_indef);
+            ASSERT_TRUE(rec.has_value()) << rec.error().message();
+            EXPECT_GT(rec->factor_jitter(), 0.0);
+        }
     }
 
 }  // namespace

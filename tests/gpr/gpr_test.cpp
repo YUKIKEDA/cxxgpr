@@ -1347,4 +1347,958 @@ namespace
         );
     }
 
+    /// @brief Verifies converged MixedPrecision refinement allocates no n x n double matrix and frees dead buffers.
+    TEST(GprModelsTest, MixedPrecisionConvergedRefinementAllocatesNoFullDoubleMatrix)
+    {
+        // Spec: DES-05, REQ-07, REQ-11
+        constexpr std::size_t n = 160;
+        constexpr std::size_t d = 3;
+        constexpr std::size_t full_double_matrix_bytes = n * n * sizeof(double);
+
+        std::vector<double> x(n * d);
+        std::vector<double> y(n);
+        cxxgpr::Xoshiro256PlusPlus rng(41);
+        for (double& v : x)
+        {
+            v = rng.unit();
+        }
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            y[i] = std::sin(2.5 * x[i]) + (0.4 * x[n + i]) + (0.05 * rng.unit_normal());
+        }
+
+        const auto spec = (cxxgpr::KernelSpec(cxxgpr::ConstantKernel::create(1.1).value())
+                              * cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.7).value()))
+            + cxxgpr::KernelSpec(cxxgpr::WhiteKernel::create(0.01).value());
+        const auto single_leaf_spec = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.7).value())
+            + cxxgpr::KernelSpec(cxxgpr::WhiteKernel::create(0.01).value());
+
+        const auto ref_factor =
+            cxxgpr::Gpr<cxxgpr::optimizer::Fixed>(spec).with_noise_variance(1e-2).value().factor(x, n, d, y);
+        ASSERT_TRUE(ref_factor.has_value());
+
+        const auto opt = cxxgpr::optimizer::Lbfgs{}.with_max_iterations(5U);
+        std::size_t ref_lbfgs_max_alloc = 0U;
+        std::size_t ref_lbfgs_total_bytes = 0U;
+        {
+            const cxxgpr::test_support::AllocationBytesScope ref_lbfgs_scope;
+            const auto ref_fit =
+                cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs>(spec, opt).with_noise_variance(1e-2).value().fit(x, n, d, y);
+            ASSERT_TRUE(ref_fit.has_value());
+            ref_lbfgs_max_alloc = ref_lbfgs_scope.max_single_allocation_bytes();
+            ref_lbfgs_total_bytes = ref_lbfgs_scope.delta_bytes();
+        }
+
+        auto verify_policy = [&]<typename P>(bool use_lbfgs, bool check_alpha_parity)
+        {
+            if (use_lbfgs)
+            {
+                {
+                    const cxxgpr::test_support::AllocationBytesScope scope;
+                    auto res =
+                        cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs, P>(spec, opt).with_noise_variance(1e-2).value().fit(
+                            x, n, d, y
+                        );
+                    ASSERT_TRUE(res.has_value()) << res.error().message();
+                    const auto summary = res->refinement_summary();
+                    if (!summary.has_value())
+                    {
+                        FAIL() << "mixed-precision refinement summary is missing";
+                    }
+                    EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+                    EXPECT_FALSE(summary->used_fallback());
+                    EXPECT_LT(scope.max_single_allocation_bytes(), ref_lbfgs_max_alloc);
+                    EXPECT_LT(scope.delta_bytes(), ref_lbfgs_total_bytes);
+                }
+
+                // Without multi-factor ProductTerms (weighted_buffers == 0), no single allocation reaches 8 * n * n.
+                const cxxgpr::test_support::AllocationBytesScope single_scope;
+                auto single_res = cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs, P>(single_leaf_spec, opt)
+                                      .with_noise_variance(1e-2)
+                                      .value()
+                                      .fit(x, n, d, y);
+                ASSERT_TRUE(single_res.has_value()) << single_res.error().message();
+                const auto single_summary = single_res->refinement_summary();
+                if (!single_summary.has_value())
+                {
+                    FAIL() << "mixed-precision refinement summary is missing";
+                }
+                EXPECT_EQ(single_summary->status, cxxgpr::RefinementStatus::Converged);
+                EXPECT_FALSE(single_summary->used_fallback());
+                EXPECT_LT(single_scope.max_single_allocation_bytes(), full_double_matrix_bytes);
+                return;
+            }
+
+            const cxxgpr::test_support::AllocationBytesScope scope;
+            auto res =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, P>(spec).with_noise_variance(1e-2).value().factor(x, n, d, y);
+            ASSERT_TRUE(res.has_value()) << res.error().message();
+            const auto summary = res->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision refinement summary is missing";
+            }
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_FALSE(summary->used_fallback());
+            EXPECT_LT(scope.max_single_allocation_bytes(), full_double_matrix_bytes);
+
+            if (check_alpha_parity)
+            {
+                double max_ref = 1.0;
+                double max_diff = 0.0;
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    max_ref = std::max(max_ref, std::abs(ref_factor->alpha()[i]));
+                    max_diff = std::max(max_diff, std::abs(ref_factor->alpha()[i] - res->alpha()[i]));
+                }
+                EXPECT_LT(max_diff / max_ref, 1e-5);
+            }
+        };
+
+        verify_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>(false, false);
+        verify_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>(true, false);
+        verify_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(false, true);
+        verify_policy.template operator()<cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(true, false);
+    }
+
+    /// @brief Indefinite custom kernel returning 1 on zero distance and 2 on positive distance by default.
+    /// @tparam T Evaluation scalar type (double or float).
+    template <typename T> class IndefiniteControlKernelTerm final : public cxxgpr::KernelTerm<T>
+    {
+    public:
+        /// @brief Constructs the two-value custom leaf from diagonal and off-diagonal entries.
+        /// @param[in] diag_val Value returned when squared distance is zero.
+        /// @param[in] off_val Value returned when squared distance is positive.
+        explicit IndefiniteControlKernelTerm(double diag_val = 1.0, double off_val = 2.0) noexcept :
+            diag_val_(static_cast<T>(diag_val)),
+            off_val_(static_cast<T>(off_val))
+        {
+        }
+
+        /// @brief Clones this custom kernel leaf.
+        /// @return Independent copy of this custom kernel leaf.
+        [[nodiscard]] std::unique_ptr<cxxgpr::KernelTerm<T>> clone() const override
+        {
+            return std::make_unique<IndefiniteControlKernelTerm<T>>(
+                static_cast<double>(diag_val_), static_cast<double>(off_val_)
+            );
+        }
+
+        /// @brief Returns zero kernel parameters.
+        /// @return Always returns 0.
+        [[nodiscard]] std::size_t num_params() const noexcept override { return 0U; }
+
+        /// @brief Writes zero parameters when @p out is empty.
+        /// @param[out] out Destination span (must be empty).
+        /// @return Empty expected on success, or LengthMismatch.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
+        {
+            if (!out.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 params"));
+            }
+            return {};
+        }
+
+        /// @brief Accepts an empty parameter span.
+        /// @param[in] params Input span (must be empty).
+        /// @return Empty expected on success, or LengthMismatch.
+        std::expected<void, cxxgpr::GprError> set_params(std::span<const double> params) override
+        {
+            if (!params.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 params"));
+            }
+            return {};
+        }
+
+        /// @brief Writes zero bounds when @p out is empty.
+        /// @param[out] out Destination span (must be empty).
+        /// @return Empty expected on success, or LengthMismatch.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
+        {
+            if (!out.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 bounds"));
+            }
+            return {};
+        }
+
+        /// @brief Writes 1 on diagonal (dist == 0) and 2 off-diagonal (dist > 0) so the matrix is indefinite.
+        /// @param[in] dist Square matrix of squared distances.
+        /// @param[out] out Output kernel matrix populated on @p uplo.
+        /// @param[in] uplo Triangle or full region to fill.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out, cxxgpr::Triangle uplo
+        ) const override
+        {
+            const std::size_t n = dist.rows();
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                const std::size_t r_begin = (uplo == cxxgpr::Triangle::Lower) ? col : 0U;
+                const std::size_t r_end = (uplo == cxxgpr::Triangle::Upper) ? (col + 1U) : n;
+                for (std::size_t row = r_begin; row < r_end; ++row)
+                {
+                    if (row == col)
+                    {
+                        out(row, col) = diag_val_;
+                    }
+                    else
+                    {
+                        out(row, col) = (dist(row, col) > T{0}) ? off_val_ : diag_val_;
+                    }
+                }
+            }
+            return {};
+        }
+
+        /// @brief Evaluates rectangular cross entries matching apply().
+        /// @param[in] dist Rectangular squared-distance matrix.
+        /// @param[out] out Destination cross-kernel matrix.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply_cross(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out
+        ) const override
+        {
+            for (std::size_t col = 0U; col < dist.cols(); ++col)
+            {
+                for (std::size_t row = 0U; row < dist.rows(); ++row)
+                {
+                    out(row, col) = (dist(row, col) > T{0}) ? off_val_ : diag_val_;
+                }
+            }
+            return {};
+        }
+
+        /// @brief Fills zero-distance self-variances with @c diag_val_.
+        /// @param[out] out Destination diagonal span.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
+        {
+            std::ranges::fill(out, diag_val_);
+            return {};
+        }
+
+        /// @brief Rejects gradient calls (no parameters).
+        /// @param[in] dist Unused.
+        /// @param[out] d_k Unused.
+        /// @param[in] param_idx Parameter index.
+        /// @param[in] uplo Unused.
+        /// @return IndexOutOfRange error.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> grad(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d_k, std::size_t param_idx, cxxgpr::Triangle uplo
+        ) const override
+        {
+            (void)dist;
+            (void)d_k;
+            (void)param_idx;
+            (void)uplo;
+            return std::unexpected(cxxgpr::GprError::index_out_of_range("no parameters"));
+        }
+
+        /// @brief Rejects Hessian calls (no parameters).
+        /// @param[in] dist Unused.
+        /// @param[out] d2_k Unused.
+        /// @param[in] i First parameter index.
+        /// @param[in] j Second parameter index.
+        /// @param[in] uplo Unused.
+        /// @return IndexOutOfRange error.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> hess(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d2_k, std::size_t i, std::size_t j, cxxgpr::Triangle uplo
+        ) const override
+        {
+            (void)dist;
+            (void)d2_k;
+            (void)i;
+            (void)j;
+            (void)uplo;
+            return std::unexpected(cxxgpr::GprError::index_out_of_range("no parameters"));
+        }
+
+    private:
+        /// @brief Kernel value on zero squared distance.
+        T diag_val_{T{1}};
+        /// @brief Kernel value on positive squared distance.
+        T off_val_{T{2}};
+    };
+
+    /// @brief Scaled RBF custom kernel leaf for platform-independent IR-to-Krylov escalation tests.
+    /// @details Evaluates scale * exp(-d^2 / 0.125) so float (scale = 0.5) and double (scale = 2.0) yield
+    /// positive-definite matrices whose preconditioned operator forces stationary IR stagnation into FGMRES-IR.
+    /// @tparam T Evaluation scalar type (double or float).
+    template <typename T> class ScaledRbfControlKernelTerm final : public cxxgpr::KernelTerm<T>
+    {
+    public:
+        /// @brief Constructs the scaled RBF leaf with a fixed output amplitude.
+        /// @param[in] scale Output variance multiplier applied to exp(-d^2 / 0.125).
+        explicit ScaledRbfControlKernelTerm(double scale) noexcept : scale_(static_cast<T>(scale)) {}
+
+        /// @brief Clones this custom kernel leaf.
+        /// @return Independent copy of this scaled RBF kernel leaf.
+        [[nodiscard]] std::unique_ptr<cxxgpr::KernelTerm<T>> clone() const override
+        {
+            return std::make_unique<ScaledRbfControlKernelTerm<T>>(static_cast<double>(scale_));
+        }
+
+        /// @brief Returns zero kernel parameters.
+        /// @return Always returns 0.
+        [[nodiscard]] std::size_t num_params() const noexcept override { return 0U; }
+
+        /// @brief Writes zero parameters when @p out is empty.
+        /// @param[out] out Destination span (must be empty).
+        /// @return Empty expected on success, or LengthMismatch.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
+        {
+            if (!out.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 params"));
+            }
+            return {};
+        }
+
+        /// @brief Accepts an empty parameter span.
+        /// @param[in] params Input span (must be empty).
+        /// @return Empty expected on success, or LengthMismatch.
+        std::expected<void, cxxgpr::GprError> set_params(std::span<const double> params) override
+        {
+            if (!params.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 params"));
+            }
+            return {};
+        }
+
+        /// @brief Writes zero bounds when @p out is empty.
+        /// @param[out] out Destination span (must be empty).
+        /// @return Empty expected on success, or LengthMismatch.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
+        {
+            if (!out.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 bounds"));
+            }
+            return {};
+        }
+
+        /// @brief Evaluates scale * exp(-dist / 0.125) on the requested triangle or full matrix.
+        /// @param[in] dist Square matrix of squared distances.
+        /// @param[out] out Destination matrix populated on @p uplo.
+        /// @param[in] uplo Triangle or full region to populate.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out, cxxgpr::Triangle uplo
+        ) const override
+        {
+            const std::size_t n = dist.rows();
+            constexpr T inv_denom = static_cast<T>(8.0);
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                const std::size_t r_begin = (uplo == cxxgpr::Triangle::Lower) ? col : 0U;
+                const std::size_t r_end = (uplo == cxxgpr::Triangle::Upper) ? (col + 1U) : n;
+                for (std::size_t row = r_begin; row < r_end; ++row)
+                {
+                    out(row, col) = scale_ * std::exp(-dist(row, col) * inv_denom);
+                }
+            }
+            return {};
+        }
+
+        /// @brief Evaluates scale * exp(-dist / 0.125) on a rectangular cross distance matrix.
+        /// @param[in] dist Rectangular squared-distance matrix (n x m).
+        /// @param[out] out Destination cross-kernel matrix (n x m).
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply_cross(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out
+        ) const override
+        {
+            constexpr T inv_denom = static_cast<T>(8.0);
+            for (std::size_t col = 0U; col < dist.cols(); ++col)
+            {
+                for (std::size_t row = 0U; row < dist.rows(); ++row)
+                {
+                    out(row, col) = scale_ * std::exp(-dist(row, col) * inv_denom);
+                }
+            }
+            return {};
+        }
+
+        /// @brief Writes constant diagonal variance scale into @p out.
+        /// @param[out] out Destination diagonal span.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
+        {
+            std::ranges::fill(out, scale_);
+            return {};
+        }
+
+        /// @brief Rejects gradient calls (no parameters).
+        /// @param[in] dist Unused.
+        /// @param[out] d_k Unused.
+        /// @param[in] param_idx Parameter index.
+        /// @param[in] uplo Unused.
+        /// @return IndexOutOfRange error.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> grad(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d_k, std::size_t param_idx, cxxgpr::Triangle uplo
+        ) const override
+        {
+            (void)dist;
+            (void)d_k;
+            (void)param_idx;
+            (void)uplo;
+            return std::unexpected(cxxgpr::GprError::index_out_of_range("no parameters"));
+        }
+
+        /// @brief Rejects Hessian calls (no parameters).
+        /// @param[in] dist Unused.
+        /// @param[out] d2_k Unused.
+        /// @param[in] i First parameter index.
+        /// @param[in] j Second parameter index.
+        /// @param[in] uplo Unused.
+        /// @return IndexOutOfRange error.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> hess(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d2_k, std::size_t i, std::size_t j, cxxgpr::Triangle uplo
+        ) const override
+        {
+            (void)dist;
+            (void)d2_k;
+            (void)i;
+            (void)j;
+            (void)uplo;
+            return std::unexpected(cxxgpr::GprError::index_out_of_range("no parameters"));
+        }
+
+    private:
+        /// @brief Scalar amplitude applied to the RBF evaluation.
+        T scale_{T{1}};
+    };
+
+    /// @brief Verifies shifted float preconditioning, Krylov refinement, jitter priority, and double mean accuracy.
+    /// @details Confirms SinglePrecision fails at noise = 1e-10 while MixedPrecision<ReevaluateKernel> converges
+    /// without equation jitter, stays under 8 * n * n bytes per allocation, matches DoublePrecision alpha and mean
+    /// across multi-block queries with zero post-warmup allocations, escalates to Krylov when unshifted IR stalls,
+    /// and delegates genuinely indefinite matrices to JitterPolicy.
+    TEST(GprModelsTest, MixedPrecisionReevaluateSolvesSmallNoiseWithShiftedPreconditionerAndDoubleMean)
+    {
+        // Spec: REQ-07, DES-04, DES-05, DES-16
+        const auto make_small_noise_likelihood = [](double noise)
+        {
+            auto lik = cxxgpr::GaussianLikelihood::create(1e-4)
+                           .value()
+                           .with_bounds(cxxgpr::Interval::create(1e-20, 1e5).value())
+                           .value();
+            EXPECT_TRUE(lik.set_params(std::array<double, 1>{std::log(noise)}).has_value());
+            return lik;
+        };
+
+        constexpr std::size_t n = 128U;
+        constexpr std::size_t d = 1U;
+        constexpr std::size_t m = 40U;
+        constexpr std::size_t m_small = 10U;
+        const std::size_t full_double_matrix_bytes = n * n * sizeof(double);
+
+        std::vector<double> x(n);
+        std::vector<double> y(n);
+        for (std::size_t i = 0U; i < n; ++i)
+        {
+            const double xi = static_cast<double>(i) / static_cast<double>(n - 1U);
+            x[i] = xi;
+            y[i] = std::sin(6.283185307179586 * xi) + (0.3 * std::cos(12.566370614359172 * xi));
+        }
+        std::vector<double> xq(m);
+        for (std::size_t j = 0U; j < m; ++j)
+        {
+            xq[j] = (static_cast<double>(j) + 0.35) / static_cast<double>(m);
+        }
+        const cxxgpr::MatrixRef<double> x_ref(x.data(), n, d, n);
+        const cxxgpr::MatrixRef<double> xq_ref(xq.data(), m, d, m);
+        const cxxgpr::MatrixRef<double> xq_small_ref(xq.data(), m_small, d, m_small);
+
+        const auto spec = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.25).value());
+        const auto small_lik = make_small_noise_likelihood(1e-10);
+        const auto zero_jitter = cxxgpr::JitterPolicy::fixed(0.0).value();
+
+        // Confirm SinglePrecision fails unshifted Cholesky on this small-noise system.
+        const auto single_res = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::SinglePrecision>(spec)
+                                    .with_likelihood(small_lik)
+                                    .with_jitter(zero_jitter)
+                                    .factor(x_ref, y);
+        ASSERT_FALSE(single_res.has_value());
+        EXPECT_EQ(single_res.error().code(), cxxgpr::GprErrorCode::CholeskyFailed);
+
+        const auto ref_f64 = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(spec)
+                                 .with_likelihood(small_lik)
+                                 .with_jitter(zero_jitter)
+                                 .factor(x_ref, y);
+        ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
+        const auto ref_pred = ref_f64->predict(xq_ref);
+        const auto ref_pred_small = ref_f64->predict(xq_small_ref);
+        ASSERT_TRUE(ref_pred.has_value());
+        ASSERT_TRUE(ref_pred_small.has_value());
+
+        {
+            const cxxgpr::test_support::AllocationBytesScope alloc_scope;
+            const auto mp_reev =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                    .with_likelihood(small_lik)
+                    .with_jitter(zero_jitter)
+                    .factor(x_ref, y);
+            ASSERT_TRUE(mp_reev.has_value()) << mp_reev.error().message();
+            EXPECT_LT(alloc_scope.max_single_allocation_bytes(), full_double_matrix_bytes);
+            EXPECT_EQ(mp_reev->factor_jitter(), 0.0);
+
+            const auto summary = mp_reev->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision refinement summary is missing";
+                return;
+            }
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_FALSE(summary->used_fallback());
+            EXPECT_GT(summary->preconditioner_shift, 0.0);
+            EXPECT_TRUE(summary->used_krylov);
+            EXPECT_LT(summary->final_relative_residual, cxxgpr::refinement_tolerance(n));
+
+            // Independent exact double backward-error verification against B * alpha = y.
+            constexpr double ell = 0.25;
+            constexpr double inv_2l2 = 1.0 / (2.0 * ell * ell);
+            double b_inf = 0.0;
+            double r_inf = 0.0;
+            double alpha_inf = 0.0;
+            double y_inf = 0.0;
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                alpha_inf = std::max(alpha_inf, std::abs(mp_reev->alpha()[i]));
+                y_inf = std::max(y_inf, std::abs(y[i]));
+                double row_sum = 0.0;
+                double b_alpha_i = 0.0;
+                for (std::size_t j = 0U; j < n; ++j)
+                {
+                    const double diff = x[i] - x[j];
+                    const double entry = std::exp(-diff * diff * inv_2l2) + (i == j ? 1e-10 : 0.0);
+                    row_sum += std::abs(entry);
+                    b_alpha_i += entry * mp_reev->alpha()[j];
+                }
+                b_inf = std::max(b_inf, row_sum);
+                r_inf = std::max(r_inf, std::abs(y[i] - b_alpha_i));
+            }
+            const double rel_res = r_inf / ((b_inf * alpha_inf) + y_inf);
+            EXPECT_LT(rel_res, cxxgpr::refinement_tolerance(n));
+
+            cxxgpr::Prediction<double> out_pred;
+            ASSERT_TRUE(mp_reev->predict_into(xq_ref, out_pred).has_value());
+            {
+                const cxxgpr::test_support::NoAllocationScope no_alloc;
+                ASSERT_TRUE(mp_reev->predict_into(xq_ref, out_pred).has_value());
+            }
+            double max_mean_diff = 0.0;
+            for (std::size_t j = 0U; j < m; ++j)
+            {
+                max_mean_diff = std::max(max_mean_diff, std::abs(out_pred.mean[j] - ref_pred->mean[j]));
+            }
+            EXPECT_LT(max_mean_diff, 1e-10);
+
+            // Shrunk query batch reuses warmed double column-block scratch with zero allocations.
+            ASSERT_TRUE(mp_reev->predict_into(xq_small_ref, out_pred).has_value());
+            {
+                const cxxgpr::test_support::NoAllocationScope no_alloc;
+                ASSERT_TRUE(mp_reev->predict_into(xq_small_ref, out_pred).has_value());
+            }
+            double max_small_diff = 0.0;
+            for (std::size_t j = 0U; j < m_small; ++j)
+            {
+                max_small_diff = std::max(max_small_diff, std::abs(out_pred.mean[j] - ref_pred_small->mean[j]));
+            }
+            EXPECT_LT(max_small_diff, 1e-10);
+
+            const auto cov = mp_reev->predict_covariance(xq_small_ref);
+            ASSERT_TRUE(cov.has_value());
+            double max_cov_mean_diff = 0.0;
+            for (std::size_t j = 0U; j < m_small; ++j)
+            {
+                max_cov_mean_diff = std::max(max_cov_mean_diff, std::abs(cov->mean[j] - ref_pred_small->mean[j]));
+            }
+            EXPECT_LT(max_cov_mean_diff, 1e-10);
+
+            const auto draws = mp_reev->sample(xq_small_ref, 3U, 77U);
+            ASSERT_TRUE(draws.has_value());
+            EXPECT_EQ(draws->size(), 3U * m_small);
+
+            // Copy construction and assignment must preserve compiled_kernel_f64 and x_train_f64 for double mean.
+            const auto orig_pred = mp_reev->predict(xq_ref);
+            auto copied = *mp_reev;
+            copied = *mp_reev;
+            const auto copied_pred = copied.predict(xq_ref);
+            ASSERT_TRUE(orig_pred.has_value());
+            ASSERT_TRUE(copied_pred.has_value());
+            EXPECT_EQ(*copied_pred, *orig_pred);
+            double max_copied_diff = 0.0;
+            for (std::size_t j = 0U; j < m; ++j)
+            {
+                max_copied_diff = std::max(max_copied_diff, std::abs(copied_pred->mean[j] - ref_pred->mean[j]));
+            }
+            EXPECT_LT(max_copied_diff, 1e-10);
+        }
+
+        // Preconditioner shift + FGMRES-IR must take precedence over Adaptive equation jitter.
+        {
+            const auto adaptive_jit = cxxgpr::JitterPolicy::adaptive(1e-6, 10.0, 5U, 1.0).value();
+            const auto mp_adaptive =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                    .with_likelihood(small_lik)
+                    .with_jitter(adaptive_jit)
+                    .factor(x_ref, y);
+            ASSERT_TRUE(mp_adaptive.has_value()) << mp_adaptive.error().message();
+            EXPECT_EQ(mp_adaptive->factor_jitter(), 0.0);
+            const auto summary = mp_adaptive->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision adaptive refinement summary is missing";
+                return;
+            }
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_FALSE(summary->used_fallback());
+            EXPECT_GT(summary->preconditioner_shift, 0.0);
+            EXPECT_TRUE(summary->used_krylov);
+
+            const auto pred = mp_adaptive->predict(xq_ref);
+            ASSERT_TRUE(pred.has_value());
+            double max_mean_diff = 0.0;
+            for (std::size_t j = 0U; j < m; ++j)
+            {
+                max_mean_diff = std::max(max_mean_diff, std::abs(pred->mean[j] - ref_pred->mean[j]));
+            }
+            EXPECT_LT(max_mean_diff, 1e-10);
+        }
+
+        // Well-conditioned unshifted float Cholesky (shift == 0) where stationary IR stagnates and escalates to
+        // FGMRES-IR deterministically across platforms.
+        {
+            constexpr std::size_t n_esc = 16U;
+            std::vector<double> x_esc(n_esc);
+            std::vector<double> y_esc(n_esc);
+            for (std::size_t i = 0U; i < n_esc; ++i)
+            {
+                const double xi = static_cast<double>(i) / static_cast<double>(n_esc - 1U);
+                x_esc[i] = xi;
+                y_esc[i] = std::sin(6.283185307179586 * xi) + (0.3 * std::cos(12.566370614359172 * xi));
+            }
+            const cxxgpr::MatrixRef<double> x_esc_ref(x_esc.data(), n_esc, d, n_esc);
+            auto esc_custom = cxxgpr::CustomKernel::create(
+                std::make_unique<ScaledRbfControlKernelTerm<double>>(2.0),
+                std::make_unique<ScaledRbfControlKernelTerm<float>>(0.5)
+            );
+            ASSERT_TRUE(esc_custom.has_value());
+            const cxxgpr::KernelSpec esc_spec(*esc_custom);
+            const auto esc_lik = make_small_noise_likelihood(0.1);
+
+            const auto esc_ref = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(esc_spec)
+                                     .with_likelihood(esc_lik)
+                                     .with_jitter(zero_jitter)
+                                     .factor(x_esc_ref, y_esc);
+            const auto esc_fit =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(esc_spec)
+                    .with_likelihood(esc_lik)
+                    .with_jitter(zero_jitter)
+                    .factor(x_esc_ref, y_esc);
+            ASSERT_TRUE(esc_ref.has_value()) << esc_ref.error().message();
+            ASSERT_TRUE(esc_fit.has_value()) << esc_fit.error().message();
+            EXPECT_EQ(esc_fit->factor_jitter(), 0.0);
+            const auto esc_summary = esc_fit->refinement_summary();
+            if (!esc_summary.has_value())
+            {
+                FAIL() << "mixed-precision escalation refinement summary is missing";
+                return;
+            }
+            EXPECT_EQ(esc_summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_FALSE(esc_summary->used_fallback());
+            EXPECT_EQ(esc_summary->preconditioner_shift, 0.0);
+            EXPECT_TRUE(esc_summary->used_krylov);
+
+            const auto esc_ref_pred = esc_ref->predict(xq_small_ref);
+            const auto esc_mp_pred = esc_fit->predict(xq_small_ref);
+            ASSERT_TRUE(esc_ref_pred.has_value());
+            ASSERT_TRUE(esc_mp_pred.has_value());
+            double max_esc_diff = 0.0;
+            for (std::size_t j = 0U; j < m_small; ++j)
+            {
+                max_esc_diff = std::max(max_esc_diff, std::abs(esc_mp_pred->mean[j] - esc_ref_pred->mean[j]));
+            }
+            EXPECT_LT(max_esc_diff, 1e-10);
+        }
+
+        // Negative control: genuinely indefinite system fails Fixed(0) and recovers only via Adaptive JitterPolicy.
+        {
+            auto custom = cxxgpr::CustomKernel::create(
+                std::make_unique<IndefiniteControlKernelTerm<double>>(),
+                std::make_unique<IndefiniteControlKernelTerm<float>>()
+            );
+            ASSERT_TRUE(custom.has_value());
+            const cxxgpr::KernelSpec indef_spec(*custom);
+            const std::array<double, 3> x_indef{0.0, 1.0, 2.0};
+            const std::array<double, 3> y_indef{1.0, -0.5, 0.25};
+            const auto indef_lik = make_small_noise_likelihood(1e-4);
+
+            const auto trainer =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(indef_spec)
+                    .with_likelihood(indef_lik);
+            const auto fail_fixed = trainer.with_jitter(zero_jitter).factor(x_indef, 3U, 1U, y_indef);
+            ASSERT_FALSE(fail_fixed.has_value());
+            EXPECT_EQ(fail_fixed.error().code(), cxxgpr::GprErrorCode::CholeskyFailed);
+
+            const auto indef_jit = cxxgpr::JitterPolicy::adaptive(4.0, 2.0, 4U, 32.0).value();
+            const auto rec = trainer.with_jitter(indef_jit).factor(x_indef, 3U, 1U, y_indef);
+            ASSERT_TRUE(rec.has_value()) << rec.error().message();
+            EXPECT_GT(rec->factor_jitter(), 0.0);
+        }
+    }
+
+    /// @brief Verifies zero-target and non-finite operator norms never claim convergence under ReevaluateKernel.
+    TEST(GprModelsTest, MixedPrecisionReevaluateRejectsZeroTargetAndNonFiniteNormConvergence)
+    {
+        // Spec: DES-05
+        const auto zero_jit = cxxgpr::JitterPolicy::fixed(0.0).value();
+        {
+            const std::array<double, 4> x{0.0, 0.3, 0.7, 1.0};
+            const std::array<double, 4> y{0.0, 0.0, 0.0, 0.0};
+            const auto lik = cxxgpr::GaussianLikelihood::create(1e-4).value();
+            const auto spec = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.5).value());
+
+            const auto fit =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                    .with_likelihood(lik)
+                    .with_jitter(zero_jit)
+                    .factor(x, 4U, 1U, y);
+            ASSERT_TRUE(fit.has_value()) << fit.error().message();
+            const auto summary = fit->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "missing refinement summary";
+                return;
+            }
+            EXPECT_TRUE(summary->used_fallback());
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Stagnated);
+            EXPECT_EQ(summary->final_relative_residual, 0.0);
+            const std::array<double, 2> xq{0.1, 0.9};
+            const auto pred = fit->predict(xq, 2U, 1U);
+            ASSERT_TRUE(pred.has_value());
+            EXPECT_EQ(pred->mean[0], 0.0);
+            EXPECT_EQ(pred->mean[1], 0.0);
+        }
+        {
+            auto overflow_kernel = cxxgpr::CustomKernel::create(
+                std::make_unique<IndefiniteControlKernelTerm<double>>(1e308, 1e308),
+                std::make_unique<IndefiniteControlKernelTerm<float>>(1.0, 0.0)
+            );
+            ASSERT_TRUE(overflow_kernel.has_value());
+            const std::array<double, 2> x{0.0, 1.0};
+            const std::array<double, 2> y{0.0, 0.0};
+            const auto lik = cxxgpr::GaussianLikelihood::create(1e-4).value();
+            const auto fit = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(
+                cxxgpr::KernelSpec(*overflow_kernel)
+            )
+                                 .with_likelihood(lik)
+                                 .with_jitter(zero_jit)
+                                 .factor(x, 2U, 1U, y);
+            ASSERT_FALSE(fit.has_value());
+            EXPECT_EQ(fit.error().code(), cxxgpr::GprErrorCode::CholeskyFailed);
+        }
+    }
+
+    /// @brief Verifies Krylov refinement aborts immediately when indefiniteness appears after step 0.
+    TEST(GprModelsTest, MixedPrecisionReevaluateAbortsKrylovOnIndefiniteDirectionAtSecondStep)
+    {
+        // Spec: DES-04, DES-05
+        auto lik = cxxgpr::GaussianLikelihood::create(1e-4)
+                       .value()
+                       .with_bounds(cxxgpr::Interval::create(1e-20, 1e5).value())
+                       .value();
+        ASSERT_TRUE(lik.set_params(std::array<double, 1>{std::log(1e-10)}).has_value());
+        auto custom = cxxgpr::CustomKernel::create(
+            std::make_unique<IndefiniteControlKernelTerm<double>>(1.0 - 1e-10, 2.0),
+            std::make_unique<IndefiniteControlKernelTerm<float>>(10.0 - 1e-10, 0.0)
+        );
+        ASSERT_TRUE(custom.has_value());
+        const cxxgpr::KernelSpec spec(*custom);
+
+        const std::array<double, 2> x{0.0, 1.0};
+        const std::array<double, 2> y{1.0, 1.0 + 1.1e-14};
+        const auto zero_jit = cxxgpr::JitterPolicy::fixed(0.0).value();
+
+        const auto trainer =
+            cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                .with_likelihood(lik);
+        const auto fail_fixed = trainer.with_jitter(zero_jit).factor(x, 2U, 1U, y);
+        ASSERT_FALSE(fail_fixed.has_value());
+        EXPECT_EQ(fail_fixed.error().code(), cxxgpr::GprErrorCode::CholeskyFailed);
+
+        const auto fixed_rec_jit = cxxgpr::JitterPolicy::fixed(2.0).value();
+        const auto ok_rec = trainer.with_jitter(fixed_rec_jit).factor(x, 2U, 1U, y);
+        ASSERT_TRUE(ok_rec.has_value()) << ok_rec.error().message();
+        EXPECT_EQ(ok_rec->factor_jitter(), 2.0);
+        const auto ref_f64 = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(spec)
+                                 .with_likelihood(lik)
+                                 .with_jitter(fixed_rec_jit)
+                                 .factor(x, 2U, 1U, y);
+        ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
+        const std::array<double, 2> xq{0.25, 0.75};
+        const auto pred_mp = ok_rec->predict(xq, 2U, 1U);
+        const auto pred_ref = ref_f64->predict(xq, 2U, 1U);
+        ASSERT_TRUE(pred_mp.has_value());
+        ASSERT_TRUE(pred_ref.has_value());
+        EXPECT_NEAR(pred_mp->mean[0], pred_ref->mean[0], 1e-12);
+        EXPECT_NEAR(pred_mp->mean[1], pred_ref->mean[1], 1e-12);
+    }
+
+    /// @brief Verifies subnormal vectors with zeros avoid reciprocal overflow in norm2 and Krylov scaling.
+    TEST(GprModelsTest, MixedPrecisionReevaluateHandlesSubnormalTargetsWithZeros)
+    {
+        // Spec: DES-02, DES-05
+        const auto make_small_lik = [](double noise)
+        {
+            auto lik = cxxgpr::GaussianLikelihood::create(1e-4)
+                           .value()
+                           .with_bounds(cxxgpr::Interval::create(1e-20, 1e5).value())
+                           .value();
+            EXPECT_TRUE(lik.set_params(std::array<double, 1>{std::log(noise)}).has_value());
+            return lik;
+        };
+
+        const auto zero_jit = cxxgpr::JitterPolicy::fixed(0.0).value();
+
+        // Stationary IR path where step-1 residual drops into subnormal (< 5.56e-309) with exact zero entries.
+        {
+            constexpr std::size_t n = 8U;
+            std::vector<double> x(n);
+            std::vector<double> y(n);
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                x[i] = static_cast<double>(i);
+                if ((i % 2U) == 0U)
+                {
+                    y[i] = 0.0;
+                }
+                else
+                {
+                    y[i] = ((i % 4U) == 1U) ? 1e-305 : -2e-305;
+                }
+            }
+            const std::array<double, 3> xq{1.0, 2.5, 5.0};
+            const auto lik = make_small_lik(1e-4);
+            const auto spec = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.02).value());
+            const auto ref_f64 = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(spec)
+                                     .with_likelihood(lik)
+                                     .with_jitter(zero_jit)
+                                     .factor(x, n, 1U, y);
+            const auto mp =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                    .with_likelihood(lik)
+                    .with_jitter(zero_jit)
+                    .factor(x, n, 1U, y);
+            ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
+            ASSERT_TRUE(mp.has_value()) << mp.error().message();
+            const auto summary = mp->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "missing refinement summary";
+                return;
+            }
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_FALSE(summary->used_fallback());
+            const auto p_ref = ref_f64->predict(xq, 3U, 1U);
+            const auto p_mp = mp->predict(xq, 3U, 1U);
+            ASSERT_TRUE(p_ref.has_value());
+            ASSERT_TRUE(p_mp.has_value());
+            for (std::size_t j = 0U; j < xq.size(); ++j)
+            {
+                EXPECT_TRUE(std::isfinite(p_mp->mean[j]));
+                EXPECT_LE(std::abs(p_mp->mean[j] - p_ref->mean[j]), 1e-318);
+            }
+        }
+
+        // Krylov FGMRES-IR path on strictly subnormal target (1e-315) with exact zeros:
+        // verifies norm2_f64 and Krylov normalization do not produce NaN or NonFiniteKernelValue.
+        {
+            const std::array<double, 4> x{0.0, 0.2, 10.0, 10.2};
+            const std::array<double, 4> y{1e-315, -2e-315, 0.0, 0.0};
+            const std::array<double, 2> xq{0.1, 10.1};
+            auto custom = cxxgpr::CustomKernel::create(
+                std::make_unique<ScaledRbfControlKernelTerm<double>>(2.0),
+                std::make_unique<ScaledRbfControlKernelTerm<float>>(0.5)
+            );
+            ASSERT_TRUE(custom.has_value());
+            const cxxgpr::KernelSpec spec(*custom);
+            const auto lik = make_small_lik(0.1);
+            const auto ref_f64 = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(spec)
+                                     .with_likelihood(lik)
+                                     .with_jitter(zero_jit)
+                                     .factor(x, 4U, 1U, y);
+            const auto mp =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                    .with_likelihood(lik)
+                    .with_jitter(zero_jit)
+                    .factor(x, 4U, 1U, y);
+            ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
+            ASSERT_TRUE(mp.has_value()) << mp.error().message();
+            const auto summary = mp->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "missing subnormal Krylov refinement summary";
+                return;
+            }
+            EXPECT_TRUE(summary->used_krylov);
+            const auto p_ref = ref_f64->predict(xq, 2U, 1U);
+            const auto p_mp = mp->predict(xq, 2U, 1U);
+            ASSERT_TRUE(p_ref.has_value());
+            ASSERT_TRUE(p_mp.has_value());
+            for (std::size_t j = 0U; j < xq.size(); ++j)
+            {
+                EXPECT_TRUE(std::isfinite(p_mp->mean[j]));
+                EXPECT_LE(std::abs(p_mp->mean[j] - p_ref->mean[j]), 1e-322);
+            }
+        }
+
+        // Krylov FGMRES-IR path converging when step residuals cross into subnormal range with zero components.
+        {
+            const std::array<double, 4> x{0.0, 0.2, 10.0, 10.2};
+            const std::array<double, 4> y{1e-305, -2e-305, 0.0, 0.0};
+            const std::array<double, 2> xq{0.1, 10.1};
+            auto custom = cxxgpr::CustomKernel::create(
+                std::make_unique<ScaledRbfControlKernelTerm<double>>(2.0),
+                std::make_unique<ScaledRbfControlKernelTerm<float>>(0.5)
+            );
+            ASSERT_TRUE(custom.has_value());
+            const cxxgpr::KernelSpec spec(*custom);
+            const auto lik = make_small_lik(0.1);
+            const auto ref_f64 = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(spec)
+                                     .with_likelihood(lik)
+                                     .with_jitter(zero_jit)
+                                     .factor(x, 4U, 1U, y);
+            const auto mp =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                    .with_likelihood(lik)
+                    .with_jitter(zero_jit)
+                    .factor(x, 4U, 1U, y);
+            ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
+            ASSERT_TRUE(mp.has_value()) << mp.error().message();
+            const auto summary = mp->refinement_summary();
+            if (!summary.has_value())
+            {
+                FAIL() << "missing Krylov refinement summary";
+                return;
+            }
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_TRUE(summary->used_krylov);
+            const auto p_ref = ref_f64->predict(xq, 2U, 1U);
+            const auto p_mp = mp->predict(xq, 2U, 1U);
+            ASSERT_TRUE(p_ref.has_value());
+            ASSERT_TRUE(p_mp.has_value());
+            for (std::size_t j = 0U; j < xq.size(); ++j)
+            {
+                EXPECT_TRUE(std::isfinite(p_mp->mean[j]));
+                EXPECT_LE(std::abs(p_mp->mean[j] - p_ref->mean[j]), 1e-318);
+            }
+        }
+    }
+
 }  // namespace

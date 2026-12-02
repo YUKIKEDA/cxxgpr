@@ -397,6 +397,159 @@ namespace
         std::string id_;
     };
 
+    /// @brief Persistable indefinite custom kernel returning 1 on diagonal and 1.005 off-diagonal.
+    /// @tparam T Evaluation scalar type (double or float).
+    template <typename T> class PersistIndefiniteKernel final : public cxxgpr::KernelTerm<T>
+    {
+    public:
+        /// @brief Clones this persistable indefinite kernel leaf.
+        /// @return Independent copy of this kernel leaf.
+        [[nodiscard]] std::unique_ptr<cxxgpr::KernelTerm<T>> clone() const override
+        {
+            return std::make_unique<PersistIndefiniteKernel<T>>();
+        }
+
+        /// @brief Returns zero kernel parameters.
+        /// @return Always returns 0.
+        [[nodiscard]] std::size_t num_params() const noexcept override { return 0U; }
+
+        /// @brief Writes zero parameters when @p out is empty.
+        /// @param[out] out Destination span (must be empty).
+        /// @return Empty expected on success, or LengthMismatch.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
+        {
+            if (!out.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 params"));
+            }
+            return {};
+        }
+
+        /// @brief Accepts an empty parameter span.
+        /// @param[in] params Input span (must be empty).
+        /// @return Empty expected on success, or LengthMismatch.
+        std::expected<void, cxxgpr::GprError> set_params(std::span<const double> params) override
+        {
+            if (!params.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 params"));
+            }
+            return {};
+        }
+
+        /// @brief Writes zero bounds when @p out is empty.
+        /// @param[out] out Destination span (must be empty).
+        /// @return Empty expected on success, or LengthMismatch.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
+        {
+            if (!out.empty())
+            {
+                return std::unexpected(cxxgpr::GprError::length_mismatch("expected 0 bounds"));
+            }
+            return {};
+        }
+
+        /// @brief Writes 1 on diagonal (dist == 0) and 1.005 on off-diagonal entries.
+        /// @param[in] dist Square matrix of squared distances.
+        /// @param[out] out Output kernel matrix populated on @p uplo.
+        /// @param[in] uplo Triangle or full region to populate.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out, cxxgpr::Triangle uplo
+        ) const override
+        {
+            const std::size_t n = dist.rows();
+            constexpr auto diag_v = static_cast<T>(1.0);
+            constexpr auto off_v = static_cast<T>(1.005);
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                const std::size_t r_begin = (uplo == cxxgpr::Triangle::Lower) ? col : 0U;
+                const std::size_t r_end = (uplo == cxxgpr::Triangle::Upper) ? (col + 1U) : n;
+                for (std::size_t row = r_begin; row < r_end; ++row)
+                {
+                    out(row, col) = (dist(row, col) > T{0}) ? off_v : diag_v;
+                }
+            }
+            return {};
+        }
+
+        /// @brief Evaluates rectangular cross entries matching apply().
+        /// @param[in] dist Rectangular squared-distance matrix.
+        /// @param[out] out Destination cross-kernel matrix.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply_cross(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out
+        ) const override
+        {
+            constexpr auto diag_v = static_cast<T>(1.0);
+            constexpr auto off_v = static_cast<T>(1.005);
+            for (std::size_t col = 0U; col < dist.cols(); ++col)
+            {
+                for (std::size_t row = 0U; row < dist.rows(); ++row)
+                {
+                    out(row, col) = (dist(row, col) > T{0}) ? off_v : diag_v;
+                }
+            }
+            return {};
+        }
+
+        /// @brief Fills diagonal variances with 1.
+        /// @param[out] out Destination diagonal span.
+        /// @return Empty expected on success.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
+        {
+            std::ranges::fill(out, static_cast<T>(1.0));
+            return {};
+        }
+
+        /// @brief Rejects gradient calls (no parameters).
+        /// @param[in] dist Unused.
+        /// @param[out] d_k Unused.
+        /// @param[in] param_idx Parameter index.
+        /// @param[in] uplo Unused.
+        /// @return IndexOutOfRange error.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> grad(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d_k, std::size_t param_idx, cxxgpr::Triangle uplo
+        ) const override
+        {
+            (void)dist;
+            (void)d_k;
+            (void)param_idx;
+            (void)uplo;
+            return std::unexpected(cxxgpr::GprError::index_out_of_range("no parameters"));
+        }
+
+        /// @brief Rejects Hessian calls (no parameters).
+        /// @param[in] dist Unused.
+        /// @param[out] d2_k Unused.
+        /// @param[in] i First parameter index.
+        /// @param[in] j Second parameter index.
+        /// @param[in] uplo Unused.
+        /// @return IndexOutOfRange error.
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> hess(
+            cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d2_k, std::size_t i, std::size_t j, cxxgpr::Triangle uplo
+        ) const override
+        {
+            (void)dist;
+            (void)d2_k;
+            (void)i;
+            (void)j;
+            (void)uplo;
+            return std::unexpected(cxxgpr::GprError::index_out_of_range("no parameters"));
+        }
+
+        /// @brief Returns the persistence identifier registered in test PersistRegistry instances.
+        /// @return View of `"user.indef_2x2"`.
+        [[nodiscard]] std::string_view persist_id() const noexcept override { return "user.indef_2x2"; }
+
+        /// @brief Emits empty JSON object state for checkpoint persistence.
+        /// @return Empty JSON object string `"{}"`.
+        [[nodiscard]] std::expected<std::string, cxxgpr::GprError> persist_state_json() const override
+        {
+            return std::string{"{}"};
+        }
+    };
+
     /// @brief Fitted input transform that changes nothing and persists a caller-supplied identifier and state text.
     class TextFittedInput final : public cxxgpr::transform::FittedInputTransform
     {
@@ -2528,6 +2681,338 @@ namespace
         const auto bad_samp = loaded->sample(std::span<const double>(xq_d), m + 1U, d, 3U, 42U, opts);
         ASSERT_FALSE(bad_samp.has_value());
         EXPECT_EQ(bad_samp.error().code(), cxxgpr::GprErrorCode::LengthMismatch);
+    }
+
+    /// @brief Verifies small-noise MixedPrecision<ReevaluateKernel> persistence roundtrip preserves double mean and
+    /// zero-alloc predict_into.
+    /// @details Confirms save_with_factor() and save() restore small-noise Krylov-refined models matching
+    /// DoublePrecision predictions within 1e-10 while maintaining bit identity and post-warmup zero heap allocation on
+    /// LoadedGpr.
+    TEST(PersistModelsTest, MixedPrecisionReevaluateSmallNoiseRoundTripPreservesDoubleMeanAndZeroAllocPredict)
+    {
+        // Spec: FMT-05, DES-05, DES-16
+        constexpr std::size_t n = 128U;
+        constexpr std::size_t d = 1U;
+        constexpr std::size_t m = 40U;
+        std::vector<double> x_train(n);
+        std::vector<double> y_train(n);
+        for (std::size_t i = 0U; i < n; ++i)
+        {
+            const double xi = static_cast<double>(i) / static_cast<double>(n - 1U);
+            x_train[i] = xi;
+            y_train[i] = std::sin(6.283185307179586 * xi) + (0.3 * std::cos(12.566370614359172 * xi));
+        }
+        std::vector<double> xq(m);
+        for (std::size_t j = 0U; j < m; ++j)
+        {
+            xq[j] = (static_cast<double>(j) + 0.35) / static_cast<double>(m);
+        }
+        const cxxgpr::MatrixRef<double> x_ref(x_train.data(), n, d, n);
+        const cxxgpr::MatrixRef<double> xq_ref(xq.data(), m, d, m);
+
+        auto lik = cxxgpr::GaussianLikelihood::create(1e-4)
+                       .value()
+                       .with_bounds(cxxgpr::Interval::create(1e-20, 1e5).value())
+                       .value();
+        ASSERT_TRUE(lik.set_params(std::array<double, 1>{std::log(1e-10)}).has_value());
+        const auto spec = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.25).value());
+
+        const auto ref_f64 =
+            cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(spec).with_likelihood(lik).factor(
+                x_ref, y_train
+            );
+        const auto mp = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                            .with_likelihood(lik)
+                            .factor(x_ref, y_train);
+        ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
+        ASSERT_TRUE(mp.has_value()) << mp.error().message();
+        const auto summary = mp->refinement_summary();
+        if (!summary.has_value())
+        {
+            FAIL() << "mixed-precision refinement summary is missing";
+            return;
+        }
+        EXPECT_GT(summary->preconditioner_shift, 0.0);
+        EXPECT_TRUE(summary->used_krylov);
+
+        const auto ref_pred = ref_f64->predict(xq_ref);
+        const auto orig_pred = mp->predict(xq_ref);
+        ASSERT_TRUE(ref_pred.has_value());
+        ASSERT_TRUE(orig_pred.has_value());
+
+        const TempDirGuard dir_wf("mp_small_noise_wf");
+        const TempDirGuard dir_nf("mp_small_noise_nf");
+        ASSERT_TRUE(cxxgpr::persist::save_with_factor(*mp, dir_wf.path).has_value());
+        ASSERT_TRUE(cxxgpr::persist::save(*mp, dir_nf.path).has_value());
+
+        const auto loaded_wf = cxxgpr::persist::LoadedGpr::load(dir_wf.path);
+        const auto loaded_nf = cxxgpr::persist::LoadedGpr::load(dir_nf.path);
+        ASSERT_TRUE(loaded_wf.has_value()) << loaded_wf.error().message();
+        ASSERT_TRUE(loaded_nf.has_value()) << loaded_nf.error().message();
+
+        cxxgpr::Prediction<double> out_wf;
+        ASSERT_TRUE(loaded_wf->predict_into(xq_ref, out_wf).has_value());
+        {
+            const cxxgpr::test_support::NoAllocationScope no_alloc;
+            ASSERT_TRUE(loaded_wf->predict_into(xq_ref, out_wf).has_value());
+        }
+        EXPECT_EQ(out_wf, *orig_pred);
+
+        const auto out_nf = loaded_nf->predict(xq_ref);
+        ASSERT_TRUE(out_nf.has_value());
+        double max_nf_diff = 0.0;
+        for (std::size_t j = 0U; j < m; ++j)
+        {
+            max_nf_diff = std::max(max_nf_diff, std::abs(out_nf->mean[j] - ref_pred->mean[j]));
+        }
+        EXPECT_LT(max_nf_diff, 1e-10);
+        EXPECT_EQ(loaded_nf->factor_jitter(), 0.0);
+    }
+
+    /// @brief Verifies factorless save/load preserves positive factor_jitter and saved fitted transforms for
+    /// MixedPrecision<ReevaluateKernel>.
+    TEST(PersistModelsTest, MixedReevaluateSaveWithoutFactorPreservesPositiveFactorJitterAndSavedTransforms)
+    {
+        // Spec: DES-04, FMT-03, FMT-05
+        {
+            cxxgpr::persist::PersistRegistry reg;
+            ASSERT_TRUE(
+                reg.register_kernel(
+                       "user.indef_2x2", [](std::string_view)
+            {
+                return cxxgpr::CustomKernel::create(
+                    std::make_unique<PersistIndefiniteKernel<double>>(),
+                    std::make_unique<PersistIndefiniteKernel<float>>()
+                );
+            }
+                ).has_value()
+            );
+
+            auto custom = cxxgpr::CustomKernel::create(
+                std::make_unique<PersistIndefiniteKernel<double>>(), std::make_unique<PersistIndefiniteKernel<float>>()
+            );
+            ASSERT_TRUE(custom.has_value());
+            const std::array<double, 2> x_train{0.0, 2.0};
+            const std::array<double, 2> y_train{1.0, 3.0};
+            const auto lik = cxxgpr::GaussianLikelihood::create(1e-4).value();
+            const auto jit = cxxgpr::JitterPolicy::fixed(0.05).value();
+
+            const auto model = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(
+                cxxgpr::KernelSpec(*custom)
+            )
+                                   .with_input_transform(cxxgpr::transform::StandardizeInput{})
+                                   .with_target_transform(cxxgpr::transform::StandardizeTarget{})
+                                   .with_likelihood(lik)
+                                   .with_jitter(jit)
+                                   .factor(x_train, 2U, 1U, y_train);
+            ASSERT_TRUE(model.has_value()) << model.error().message();
+            EXPECT_EQ(model->factor_jitter(), 0.05);
+
+            const TempDirGuard dir("mp_reeval_pos_jitter_nf");
+            ASSERT_TRUE(cxxgpr::persist::save(*model, dir.path, reg).has_value());
+
+            const auto loaded = cxxgpr::persist::LoadedGpr::load(dir.path, reg);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+            EXPECT_EQ(loaded->factor_jitter(), 0.05);
+
+            const std::array<double, 2> xq{0.4, 1.6};
+            const auto orig_pred = model->predict(xq, 2U, 1U);
+            const auto load_pred = loaded->predict(xq, 2U, 1U);
+            ASSERT_TRUE(orig_pred.has_value());
+            ASSERT_TRUE(load_pred.has_value());
+            for (std::size_t j = 0U; j < xq.size(); ++j)
+            {
+                EXPECT_NEAR(load_pred->mean[j], orig_pred->mean[j], 1e-10);
+                EXPECT_NEAR(load_pred->variance[j], orig_pred->variance[j], 1e-6);
+            }
+
+            auto extracted =
+                loaded->into_fitted<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>();
+            ASSERT_TRUE(extracted.has_value()) << extracted.error().message();
+            EXPECT_EQ(extracted->factor_jitter(), 0.05);
+            const auto ext_pred = extracted->predict(xq, 2U, 1U);
+            ASSERT_TRUE(ext_pred.has_value());
+            for (std::size_t j = 0U; j < xq.size(); ++j)
+            {
+                EXPECT_NEAR(ext_pred->mean[j], orig_pred->mean[j], 1e-10);
+            }
+        }
+
+        // Verify independent saved x_transform / y_transform and positive factor_jitter are both honored without
+        // re-fitting unfitted transforms or dropping back to j = 0.0.
+        {
+            const std::array<double, 4> x_a{0.0, 1.0, 2.0, 3.0};
+            const std::array<double, 4> y_a{1.0, 2.0, 1.5, 3.5};
+            const std::array<double, 4> x_b{100.0, 120.0, 140.0, 160.0};
+            const std::array<double, 4> y_b{-50.0, 50.0, 150.0, 250.0};
+
+            const auto spec = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(1.0).value());
+            const auto lik = cxxgpr::GaussianLikelihood::create(1e-4).value();
+            const auto trainer =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                    .with_input_transform(cxxgpr::transform::StandardizeInput{})
+                    .with_target_transform(cxxgpr::transform::StandardizeTarget{})
+                    .with_likelihood(lik)
+                    .with_jitter(cxxgpr::JitterPolicy::fixed(0.0).value());
+
+            const auto model_a = trainer.factor(x_a, 4U, 1U, y_a);
+            const auto model_b = trainer.factor(x_b, 4U, 1U, y_b);
+            ASSERT_TRUE(model_a.has_value()) << model_a.error().message();
+            ASSERT_TRUE(model_b.has_value()) << model_b.error().message();
+
+            const TempDirGuard dir_a("mp_reeval_saved_tf_a");
+            const TempDirGuard dir_b("mp_reeval_saved_tf_b");
+            ASSERT_TRUE(cxxgpr::persist::save(*model_a, dir_a.path).has_value());
+            ASSERT_TRUE(cxxgpr::persist::save(*model_b, dir_b.path).has_value());
+
+            const auto extract_json_object_field = [](const std::string& json_text,
+                                                       const std::string& key) -> std::string
+            {
+                const std::string needle = "\"" + key + "\":";
+                const std::size_t kpos = json_text.find(needle);
+                if (kpos == std::string::npos)
+                {
+                    return {};
+                }
+                const std::size_t open_brace = json_text.find('{', kpos + needle.size());
+                if (open_brace == std::string::npos)
+                {
+                    return {};
+                }
+                int depth = 0;
+                bool in_str = false;
+                bool escape = false;
+                for (std::size_t idx = open_brace; idx < json_text.size(); ++idx)
+                {
+                    const char ch = json_text[idx];
+                    if (in_str)
+                    {
+                        if (escape)
+                        {
+                            escape = false;
+                        }
+                        else if (ch == '\\')
+                        {
+                            escape = true;
+                        }
+                        else if (ch == '"')
+                        {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    if (ch == '"')
+                    {
+                        in_str = true;
+                    }
+                    else if (ch == '{')
+                    {
+                        ++depth;
+                    }
+                    else if (ch == '}')
+                    {
+                        --depth;
+                        if (depth == 0)
+                        {
+                            return json_text.substr(open_brace, (idx - open_brace) + 1U);
+                        }
+                    }
+                }
+                return {};
+            };
+
+            const std::string cfg_a = read_file_bytes(dir_a.path / "config.json");
+            const std::string cfg_b = read_file_bytes(dir_b.path / "config.json");
+            const std::string x_tf_b = extract_json_object_field(cfg_b, "x_transform");
+            const std::string y_tf_b = extract_json_object_field(cfg_b, "y_transform");
+            const std::string x_tf_a = extract_json_object_field(cfg_a, "x_transform");
+            const std::string y_tf_a = extract_json_object_field(cfg_a, "y_transform");
+            ASSERT_FALSE(x_tf_b.empty());
+            ASSERT_FALSE(y_tf_b.empty());
+            ASSERT_FALSE(x_tf_a.empty());
+            ASSERT_FALSE(y_tf_a.empty());
+
+            std::string mutated_cfg = mutate_config_save_id(cfg_a, "");
+            const std::size_t fj_pos = mutated_cfg.find("\"factor_jitter\": 0.0");
+            ASSERT_NE(fj_pos, std::string::npos);
+            mutated_cfg.replace(fj_pos, std::string("\"factor_jitter\": 0.0").size(), "\"factor_jitter\": 0.05");
+
+            const std::size_t x_pos = mutated_cfg.find(x_tf_a);
+            ASSERT_NE(x_pos, std::string::npos);
+            mutated_cfg.replace(x_pos, x_tf_a.size(), x_tf_b);
+
+            const std::size_t y_pos = mutated_cfg.find(y_tf_a);
+            ASSERT_NE(y_pos, std::string::npos);
+            mutated_cfg.replace(y_pos, y_tf_a.size(), y_tf_b);
+
+            {
+                std::ofstream ofs(dir_a.path / "config.json", std::ios::binary | std::ios::trunc);
+                ASSERT_TRUE(ofs.good());
+                ofs << mutated_cfg;
+            }
+            rewrite_safetensors_header_str(
+                dir_a.path / "model.safetensors", [](std::string hdr)
+            {
+                const std::size_t pos = hdr.find("\"__metadata__\":");
+                if (pos != std::string::npos)
+                {
+                    const std::size_t end = hdr.find("},", pos);
+                    if (end != std::string::npos)
+                    {
+                        hdr.erase(pos, (end + 2U) - pos);
+                    }
+                }
+                return hdr;
+            }
+            );
+
+            const auto loaded = cxxgpr::persist::LoadedGpr::load(dir_a.path);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+            EXPECT_EQ(loaded->factor_jitter(), 0.05);
+
+            // Compute exact double reference using model_b's fitted transforms and noise + factor_jitter = 0.05.
+            std::vector<double> xb_work(x_b.begin(), x_b.end());
+            std::vector<double> yb_work(y_b.begin(), y_b.end());
+            const auto tf_x_b = cxxgpr::transform::StandardizeInput{}.fit(xb_work, 4U, 1U);
+            const auto tf_y_b = cxxgpr::transform::StandardizeTarget{}.fit(yb_work);
+            ASSERT_TRUE(tf_x_b.has_value());
+            ASSERT_TRUE(tf_y_b.has_value());
+
+            std::vector<double> xa_scaled(x_a.begin(), x_a.end());
+            std::vector<double> ya_scaled(y_a.begin(), y_a.end());
+            ASSERT_TRUE((*tf_x_b)->apply(xa_scaled, 4U, 1U).has_value());
+            ASSERT_TRUE((*tf_y_b)->transform(ya_scaled).has_value());
+
+            const auto ref_lik = cxxgpr::GaussianLikelihood::create(1e-4 + 0.05).value();
+            const auto ref_f64 = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(spec)
+                                     .with_likelihood(ref_lik)
+                                     .with_jitter(cxxgpr::JitterPolicy::fixed(0.0).value())
+                                     .factor(xa_scaled, 4U, 1U, ya_scaled);
+            ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
+
+            const std::array<double, 2> xq{0.5, 2.5};
+            std::vector<double> xq_scaled(xq.begin(), xq.end());
+            ASSERT_TRUE((*tf_x_b)->apply(xq_scaled, 2U, 1U).has_value());
+            const cxxgpr::PredictOptions latent_opts{.variance_kind = cxxgpr::VarianceKind::Latent};
+            auto ref_pred = ref_f64->predict(xq_scaled, 2U, 1U, latent_opts);
+            ASSERT_TRUE(ref_pred.has_value());
+            ASSERT_TRUE((*tf_y_b)->inverse_transform_mean(ref_pred->mean).has_value());
+            ASSERT_TRUE((*tf_y_b)->inverse_transform_variance(ref_pred->variance).has_value());
+
+            const auto load_pred = loaded->predict(xq, 2U, 1U, latent_opts);
+            const auto load_obs_pred = loaded->predict(xq, 2U, 1U);
+            const auto orig_a_pred = model_a->predict(xq, 2U, 1U);
+            ASSERT_TRUE(load_pred.has_value());
+            ASSERT_TRUE(load_obs_pred.has_value());
+            ASSERT_TRUE(orig_a_pred.has_value());
+            for (std::size_t j = 0U; j < xq.size(); ++j)
+            {
+                EXPECT_NEAR(load_pred->mean[j], ref_pred->mean[j], 1e-10);
+                EXPECT_NEAR(load_pred->variance[j], ref_pred->variance[j], 1e-2);
+                EXPECT_NEAR(load_obs_pred->variance[j] - load_pred->variance[j], 1e-4 * 12500.0, 1e-2);
+                EXPECT_GT(std::abs(load_pred->mean[j] - orig_a_pred->mean[j]), 1.0);
+            }
+        }
     }
 
 }  // namespace
