@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
+### 追加
+
+- `GaussianLikelihood::create(double noise_variance, Interval bounds)` オーバーロードを追加。
+- `MixedPrecision<ReevaluateKernel>`（`Gpr` / `FittedGpr` / `LoadedGpr` / `DistanceGpr` / `FittedDistanceGpr` / `LoadedDistanceGpr`）において、無シフト単精度コレスキー失敗時の対角スケーリング付き前処理シフト（$\delta \in [10^{-6}, 1.0]$）と再開型倍精度 FGMRES-IR ソルバ（最大 100 反復・再起動次元 25・二段階 MGS・$z^\top B z > 0$ 正定値検知）、および推論時の列ブロック倍精度事後平均評価（ウォームアップ後確保ゼロ）を追加。
+- `RefinementSummary` に `preconditioner_shift` と `used_krylov` フィールドを追加し、公開定数 `max_krylov_iterations`（100）および `krylov_restart_dim`（25）を追加。
+- `release` ワークフローの `workflow_dispatch` 実行で、全プラットフォーム試験・文書検査通過後に `main` 上で注釈付きタグおよび Draft Release を自動作成できるオプションを追加。
+
+### 変更
+
+- `MixedPrecision<ReevaluateKernel>` の定常反復改良から FGMRES-IR への早期エスカレーション、対称下三角パネル・OpenMP 並列残差評価、および前処理因子変換の並列化により、ピークメモリを単精度水準に抑えたまま反復改良性能を高速化。
+
+### 修正
+
+- `DistanceGpr` 混合精度反復改良が全列 $n \times n$ 倍精度行列を一括確保して倍精度経路と同等のピークメモリになっていた不具合を、列ブロック残差評価の導入および学習時の一時領域早期解放により修正。
+- `Gpr` の列ブロック残差評価で `WhiteKernel` の対角分散が脱落していた不具合を修正し、`FittedGpr` のコピーコンストラクタで `ReevaluateKernel` 用倍精度カーネルと倍精度訓練特徴量を複製するよう修正。
+- `MixedPrecision<ReevaluateKernel>` 反復改良における零ターゲット・非有限ノルムでの誤収束判定、非正定値検知時の即時フォールバック漏れ、非正規化数ベクトルでの逆数スケーリング溢れ、および `LoadedGpr::load`（因子なし保存）時の `factor_jitter`・保存済み fitted transform の不整合を修正。
+
 ## [0.3.0] - 2026-11-26
 
 ### 追加
