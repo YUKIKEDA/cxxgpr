@@ -1481,7 +1481,7 @@ namespace
         /// @brief Writes zero parameters when @p out is empty.
         /// @param[out] out Destination span (must be empty).
         /// @return Empty expected on success, or LengthMismatch.
-        std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
         {
             if (!out.empty())
             {
@@ -1505,7 +1505,7 @@ namespace
         /// @brief Writes zero bounds when @p out is empty.
         /// @param[out] out Destination span (must be empty).
         /// @return Empty expected on success, or LengthMismatch.
-        std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
         {
             if (!out.empty())
             {
@@ -1519,7 +1519,7 @@ namespace
         /// @param[out] out Output kernel matrix populated on @p uplo.
         /// @param[in] uplo Triangle or full region to fill.
         /// @return Empty expected on success.
-        std::expected<void, cxxgpr::GprError> apply(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out, cxxgpr::Triangle uplo
         ) const override
         {
@@ -1530,7 +1530,14 @@ namespace
                 const std::size_t r_end = (uplo == cxxgpr::Triangle::Upper) ? (col + 1U) : n;
                 for (std::size_t row = r_begin; row < r_end; ++row)
                 {
-                    out(row, col) = (row == col) ? T{1} : (dist(row, col) > T{0} ? T{2} : T{1});
+                    if (row == col)
+                    {
+                        out(row, col) = T{1};
+                    }
+                    else
+                    {
+                        out(row, col) = (dist(row, col) > T{0}) ? T{2} : T{1};
+                    }
                 }
             }
             return {};
@@ -1540,7 +1547,7 @@ namespace
         /// @param[in] dist Rectangular squared-distance matrix.
         /// @param[out] out Destination cross-kernel matrix.
         /// @return Empty expected on success.
-        std::expected<void, cxxgpr::GprError> apply_cross(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply_cross(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out
         ) const override
         {
@@ -1557,7 +1564,7 @@ namespace
         /// @brief Fills zero-distance self-variances with 1.
         /// @param[out] out Destination diagonal span.
         /// @return Empty expected on success.
-        std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
         {
             std::ranges::fill(out, T{1});
             return {};
@@ -1569,7 +1576,7 @@ namespace
         /// @param[in] param_idx Parameter index.
         /// @param[in] uplo Unused.
         /// @return IndexOutOfRange error.
-        std::expected<void, cxxgpr::GprError> grad(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> grad(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d_k, std::size_t param_idx, cxxgpr::Triangle uplo
         ) const override
         {
@@ -1587,7 +1594,7 @@ namespace
         /// @param[in] j Second parameter index.
         /// @param[in] uplo Unused.
         /// @return IndexOutOfRange error.
-        std::expected<void, cxxgpr::GprError> hess(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> hess(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d2_k, std::size_t i, std::size_t j, cxxgpr::Triangle uplo
         ) const override
         {
@@ -1625,7 +1632,7 @@ namespace
         /// @brief Writes zero parameters when @p out is empty.
         /// @param[out] out Destination span (must be empty).
         /// @return Empty expected on success, or LengthMismatch.
-        std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
         {
             if (!out.empty())
             {
@@ -1649,7 +1656,7 @@ namespace
         /// @brief Writes zero bounds when @p out is empty.
         /// @param[out] out Destination span (must be empty).
         /// @return Empty expected on success, or LengthMismatch.
-        std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
         {
             if (!out.empty())
             {
@@ -1663,7 +1670,7 @@ namespace
         /// @param[out] out Destination matrix populated on @p uplo.
         /// @param[in] uplo Triangle or full region to populate.
         /// @return Empty expected on success.
-        std::expected<void, cxxgpr::GprError> apply(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out, cxxgpr::Triangle uplo
         ) const override
         {
@@ -1685,7 +1692,7 @@ namespace
         /// @param[in] dist Rectangular squared-distance matrix (n x m).
         /// @param[out] out Destination cross-kernel matrix (n x m).
         /// @return Empty expected on success.
-        std::expected<void, cxxgpr::GprError> apply_cross(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply_cross(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out
         ) const override
         {
@@ -1703,7 +1710,7 @@ namespace
         /// @brief Writes constant diagonal variance scale into @p out.
         /// @param[out] out Destination diagonal span.
         /// @return Empty expected on success.
-        std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
         {
             std::ranges::fill(out, scale_);
             return {};
@@ -1715,7 +1722,7 @@ namespace
         /// @param[in] param_idx Parameter index.
         /// @param[in] uplo Unused.
         /// @return IndexOutOfRange error.
-        std::expected<void, cxxgpr::GprError> grad(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> grad(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d_k, std::size_t param_idx, cxxgpr::Triangle uplo
         ) const override
         {
@@ -1733,7 +1740,7 @@ namespace
         /// @param[in] j Second parameter index.
         /// @param[in] uplo Unused.
         /// @return IndexOutOfRange error.
-        std::expected<void, cxxgpr::GprError> hess(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> hess(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d2_k, std::size_t i, std::size_t j, cxxgpr::Triangle uplo
         ) const override
         {
@@ -1825,7 +1832,11 @@ namespace
             EXPECT_EQ(mp_reev->factor_jitter(), 0.0);
 
             const auto summary = mp_reev->refinement_summary();
-            ASSERT_TRUE(summary.has_value());
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision refinement summary is missing";
+                return;
+            }
             EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
             EXPECT_FALSE(summary->used_fallback());
             EXPECT_GT(summary->preconditioner_shift, 0.0);
@@ -1897,9 +1908,10 @@ namespace
             ASSERT_TRUE(draws.has_value());
             EXPECT_EQ(draws->size(), 3U * m_small);
 
-            // Copy construction must preserve compiled_kernel_f64 and x_train_f64 for double mean prediction.
+            // Copy construction and assignment must preserve compiled_kernel_f64 and x_train_f64 for double mean.
             const auto orig_pred = mp_reev->predict(xq_ref);
-            const auto copied = *mp_reev;
+            auto copied = *mp_reev;
+            copied = *mp_reev;
             const auto copied_pred = copied.predict(xq_ref);
             ASSERT_TRUE(orig_pred.has_value());
             ASSERT_TRUE(copied_pred.has_value());
@@ -1923,7 +1935,11 @@ namespace
             ASSERT_TRUE(mp_adaptive.has_value()) << mp_adaptive.error().message();
             EXPECT_EQ(mp_adaptive->factor_jitter(), 0.0);
             const auto summary = mp_adaptive->refinement_summary();
-            ASSERT_TRUE(summary.has_value());
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision adaptive refinement summary is missing";
+                return;
+            }
             EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
             EXPECT_FALSE(summary->used_fallback());
             EXPECT_GT(summary->preconditioner_shift, 0.0);
@@ -1973,7 +1989,11 @@ namespace
             ASSERT_TRUE(esc_fit.has_value()) << esc_fit.error().message();
             EXPECT_EQ(esc_fit->factor_jitter(), 0.0);
             const auto esc_summary = esc_fit->refinement_summary();
-            ASSERT_TRUE(esc_summary.has_value());
+            if (!esc_summary.has_value())
+            {
+                FAIL() << "mixed-precision escalation refinement summary is missing";
+                return;
+            }
             EXPECT_EQ(esc_summary->status, cxxgpr::RefinementStatus::Converged);
             EXPECT_FALSE(esc_summary->used_fallback());
             EXPECT_EQ(esc_summary->preconditioner_shift, 0.0);

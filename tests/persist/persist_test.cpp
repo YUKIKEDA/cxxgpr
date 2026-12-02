@@ -2573,9 +2573,14 @@ namespace
                             .factor(x_ref, y_train);
         ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
         ASSERT_TRUE(mp.has_value()) << mp.error().message();
-        ASSERT_TRUE(mp->refinement_summary().has_value());
-        EXPECT_GT(mp->refinement_summary()->preconditioner_shift, 0.0);
-        EXPECT_TRUE(mp->refinement_summary()->used_krylov);
+        const auto summary = mp->refinement_summary();
+        if (!summary.has_value())
+        {
+            FAIL() << "mixed-precision refinement summary is missing";
+            return;
+        }
+        EXPECT_GT(summary->preconditioner_shift, 0.0);
+        EXPECT_TRUE(summary->used_krylov);
 
         const auto ref_pred = ref_f64->predict(xq_ref);
         const auto orig_pred = mp->predict(xq_ref);

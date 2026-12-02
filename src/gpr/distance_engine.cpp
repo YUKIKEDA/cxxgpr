@@ -1157,7 +1157,11 @@ namespace cxxgpr
                 diag_offset_(diag_offset),
                 r_f32_(y64.size(), 0.0F),
                 row_abs_(y64.size(), 0.0),
-                sum_(y64.size(), 0.0)
+                sum_(y64.size(), 0.0),
+                upper_sum_(y64.size(), 0.0),
+                diag_term_(y64.size(), 0.0),
+                upper_abs_(y64.size(), 0.0),
+                diag_abs_(y64.size(), 0.0)
             {
             }
 
@@ -1197,7 +1201,7 @@ namespace cxxgpr
                 {
                     return std::unexpected(GprError::empty_input());
                 }
-                const std::size_t block_cols = std::min(refinement_column_block, n);
+                const std::size_t block_cols = detail::refinement_sym_block_cols(n);
                 if (k_block_.size() < n * block_cols)
                 {
                     k_block_.resize(n * block_cols);
@@ -1212,46 +1216,37 @@ namespace cxxgpr
                     nested64_.resize(need_depth, n, block_cols);
                 }
 
-                std::ranges::fill(out_bv, 0.0);
+                std::ranges::fill(sum_, 0.0);
+                std::ranges::fill(upper_sum_, 0.0);
+                std::ranges::fill(diag_term_, 0.0);
                 if (compute_b_inf)
                 {
                     std::ranges::fill(row_abs_, 0.0);
+                    std::ranges::fill(upper_abs_, 0.0);
+                    std::ranges::fill(diag_abs_, 0.0);
                 }
                 for (std::size_t col_begin = 0U; col_begin < n; col_begin += block_cols)
                 {
-                    const std::size_t cols_cur = std::min(block_cols, n - col_begin);
-                    MatrixMut<double> kb_mut(k_block_.data(), n, cols_cur, n);
-                    MatrixMut<double> sb_mut(scratch_block_.data(), n, cols_cur, n);
+                    const std::size_t rows_cur = n - col_begin;
+                    const std::size_t cols_cur = std::min(block_cols, rows_cur);
+                    MatrixMut<double> kb_mut(k_block_.data(), rows_cur, cols_cur, rows_cur);
+                    MatrixMut<double> sb_mut(scratch_block_.data(), rows_cur, cols_cur, rows_cur);
                     if (auto res = detail::distance_apply_square_col_block(
                             kernel64_, store64_, x64_, col_begin, col_begin + cols_cur, kb_mut, sb_mut, nested64_,
-                            dist_block_, x_block_
+                            dist_block_
                         );
                         !res.has_value())
                     {
                         return std::unexpected(std::move(res).error());
                     }
-                    // Accumulate B_f64 * v and row l1 sums in ascending column order for deterministic totals.
-                    for (std::size_t c = 0U; c < cols_cur; ++c)
-                    {
-                        const std::size_t global_col = col_begin + c;
-                        const double v_col = v[global_col];
-                        const double* const col_ptr = k_block_.data() + (c * n);
-                        for (std::size_t row = 0U; row < n; ++row)
-                        {
-                            double entry = col_ptr[row];
-                            if (row == global_col)
-                            {
-                                entry += diag_offset_;
-                            }
-                            out_bv[row] += entry * v_col;
-                            if (compute_b_inf)
-                            {
-                                row_abs_[row] += std::abs(entry);
-                            }
-                        }
-                    }
+                    detail::accumulate_sym_lower_panel(
+                        k_block_.data(), col_begin, rows_cur, cols_cur, diag_offset_, {}, v, compute_b_inf, sum_,
+                        upper_sum_, diag_term_, row_abs_, upper_abs_, diag_abs_
+                    );
                 }
-                return compute_b_inf ? inf_norm(row_abs_) : 0.0;
+                return detail::combine_sym_matvec(
+                    sum_, diag_term_, upper_sum_, row_abs_, diag_abs_, upper_abs_, out_bv, row_abs_, compute_b_inf
+                );
             }
 
             /// @brief Applies scaled float Cholesky preconditioning z = (L_f32 L_f32^T)^{-1} r.
@@ -1322,11 +1317,14 @@ namespace cxxgpr
                 std::vector<double>{}.swap(k_block_);
                 std::vector<double>{}.swap(scratch_block_);
                 std::vector<double>{}.swap(dist_block_);
-                std::vector<double>{}.swap(x_block_);
                 nested64_ = NestedBuffers<double>{};
                 std::vector<float>{}.swap(r_f32_);
                 std::vector<double>{}.swap(row_abs_);
                 std::vector<double>{}.swap(sum_);
+                std::vector<double>{}.swap(upper_sum_);
+                std::vector<double>{}.swap(diag_term_);
+                std::vector<double>{}.swap(upper_abs_);
+                std::vector<double>{}.swap(diag_abs_);
 
                 const std::size_t n = y64_.size();
                 std::vector<double> gram(n * n);
@@ -1410,16 +1408,22 @@ namespace cxxgpr
             std::vector<float> r_f32_;
             /// @brief Row absolute sums of the exact matrix.
             std::vector<double> row_abs_;
-            /// @brief Accumulator of the exact matrix-vector product.
+            /// @brief Accumulator of the exact matrix-vector product (and lower symmetric partial sums).
             std::vector<double> sum_;
+            /// @brief Strictly upper symmetric matvec accumulator.
+            std::vector<double> upper_sum_;
+            /// @brief Diagonal contribution accumulator for symmetric matvec.
+            std::vector<double> diag_term_;
+            /// @brief Strictly upper row l1-norm accumulator.
+            std::vector<double> upper_abs_;
+            /// @brief Diagonal absolute-value accumulator.
+            std::vector<double> diag_abs_;
             /// @brief Reusable `n x block_cols` double Gram block buffer.
             std::vector<double> k_block_;
             /// @brief Reusable `n x block_cols` double kernel scratch buffer.
             std::vector<double> scratch_block_;
             /// @brief Reusable `n x block_cols` double squared-distance block scratch.
             std::vector<double> dist_block_;
-            /// @brief Reusable `block_cols x d` double coordinate block scratch.
-            std::vector<double> x_block_;
             /// @brief Cached nested buffers sized `n x block_cols` for block residual checks.
             NestedBuffers<double> nested64_;
             /// @brief Set true once fallback() overwrote w and l_f32_ from double Cholesky.

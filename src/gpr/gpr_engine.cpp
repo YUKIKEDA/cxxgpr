@@ -445,9 +445,10 @@ namespace cxxgpr::detail
             bool has_valid_factor_{false};
         };
 
-        /// @brief Computes double-precision B_f64 * v (and optionally ||B_f64||_inf) in width-32 column blocks.
-        /// @details Evaluates diagonal entries explicitly via fill_diag() once per solve and streams cross-kernel
-        /// column slices of width at most refinement_column_block without materializing the full n x n matrix.
+        /// @brief Computes double-precision B_f64 * v (and optionally ||B_f64||_inf) in lower-triangle symmetric
+        /// column panels.
+        /// @details Evaluates diagonal entries explicitly via fill_diag() once per solve and streams lower-triangle
+        /// kernel panels of width detail::refinement_sym_block_cols(n) without materializing the full n x n matrix.
         /// @param[in] kernel_f64 Double-precision compiled kernel evaluator.
         /// @param[in] x_f64 Double-precision transformed training features (n x d).
         /// @param[in] diag_offset Combined observation noise variance and accepted jitter added to diagonal entries.
@@ -456,11 +457,15 @@ namespace cxxgpr::detail
         /// @param[in] compute_b_inf True to compute and return ||B_f64||_inf alongside B_f64 * v.
         /// @param[in,out] diag_k Cached kernel diagonal vector (populated on first call when empty).
         /// @param[in,out] diag_scratch Scratch buffer for fill_diag().
-        /// @param[in,out] x_block Reusable block_cols x d coordinate slice buffer.
-        /// @param[in,out] k_block Reusable n x block_cols cross-kernel block buffer.
+        /// @param[in,out] k_block Reusable n x block_cols cross-kernel panel buffer.
         /// @param[in,out] scratch_block Reusable n x block_cols kernel scratch buffer.
         /// @param[in,out] nested Reusable double-precision nested evaluation buffers.
+        /// @param[in,out] lower_sum Reusable n-element buffer accumulating strictly lower matvec sums.
+        /// @param[in,out] upper_sum Reusable n-element buffer accumulating strictly upper matvec sums.
+        /// @param[in,out] diag_term Reusable n-element buffer holding diagonal matvec terms.
         /// @param[in,out] row_abs_sum Reusable n-element buffer accumulating row l1 sums when compute_b_inf is true.
+        /// @param[in,out] upper_abs Reusable n-element buffer accumulating strictly upper l1 sums.
+        /// @param[in,out] diag_abs Reusable n-element buffer holding diagonal absolute entries.
         /// @return ||B_f64||_inf when compute_b_inf is true, or 0.0 otherwise.
         [[nodiscard]] std::expected<double, GprError> block_reeval_matvec(
             const CompiledKernel<double>& kernel_f64,
@@ -471,16 +476,20 @@ namespace cxxgpr::detail
             bool compute_b_inf,
             std::vector<double>& diag_k,
             std::vector<double>& diag_scratch,
-            std::vector<double>& x_block,
             std::vector<double>& k_block,
             std::vector<double>& scratch_block,
             NestedBuffers<double>& nested,
-            std::vector<double>& row_abs_sum
+            std::vector<double>& lower_sum,
+            std::vector<double>& upper_sum,
+            std::vector<double>& diag_term,
+            std::vector<double>& row_abs_sum,
+            std::vector<double>& upper_abs,
+            std::vector<double>& diag_abs
         )
         {
             const std::size_t n = x_f64.rows();
             const std::size_t d = x_f64.cols();
-            const std::size_t block_cols = std::min(refinement_column_block, n);
+            const std::size_t block_cols = detail::refinement_sym_block_cols(n);
 
             // Evaluate main kernel diagonal once so diagonal-only leaves such as WhiteKernel are included.
             if (diag_k.size() < n)
@@ -493,10 +502,6 @@ namespace cxxgpr::detail
                 }
             }
 
-            if (x_block.size() < block_cols * d)
-            {
-                x_block.resize(block_cols * d);
-            }
             if (k_block.size() < n * block_cols)
             {
                 k_block.resize(n * block_cols);
@@ -510,51 +515,42 @@ namespace cxxgpr::detail
                 nested.resize(kernel_f64.nested_depth(), n, block_cols);
             }
 
-            std::ranges::fill(out_bv, 0.0);
+            lower_sum.assign(n, 0.0);
+            upper_sum.assign(n, 0.0);
+            diag_term.assign(n, 0.0);
             if (compute_b_inf)
             {
                 row_abs_sum.assign(n, 0.0);
+                upper_abs.assign(n, 0.0);
+                diag_abs.assign(n, 0.0);
             }
 
-            for (std::size_t col_begin = 0; col_begin < n; col_begin += block_cols)
+            for (std::size_t col_begin = 0U; col_begin < n; col_begin += block_cols)
             {
-                const std::size_t cols_cur = std::min(block_cols, n - col_begin);
-                // Pack the current block of training points contiguously for column-major cross evaluation.
-                for (std::size_t feat = 0; feat < d; ++feat)
-                {
-                    for (std::size_t c = 0; c < cols_cur; ++c)
-                    {
-                        x_block[(feat * cols_cur) + c] = x_f64(col_begin + c, feat);
-                    }
-                }
-                MatrixRef<double> xb_ref(x_block.data(), cols_cur, d, cols_cur);
-                MatrixMut<double> kb_mut(k_block.data(), n, cols_cur, n);
-                MatrixMut<double> sb_mut(scratch_block.data(), n, cols_cur, n);
-                if (auto res = kernel_f64.apply_cross_points(x_f64, xb_ref, kb_mut, sb_mut, nested); !res.has_value())
+                const std::size_t rows_cur = n - col_begin;
+                const std::size_t cols_cur = std::min(block_cols, rows_cur);
+                MatrixRef<double> x_rows_ref(&x_f64(col_begin, 0U), rows_cur, d, x_f64.col_stride());
+                MatrixRef<double> x_cols_ref(&x_f64(col_begin, 0U), cols_cur, d, x_f64.col_stride());
+                MatrixMut<double> kb_mut(k_block.data(), rows_cur, cols_cur, rows_cur);
+                MatrixMut<double> sb_mut(scratch_block.data(), rows_cur, cols_cur, rows_cur);
+                if (auto res = kernel_f64.apply_cross_points(x_rows_ref, x_cols_ref, kb_mut, sb_mut, nested);
+                    !res.has_value())
                 {
                     return std::unexpected(std::move(res).error());
                 }
-                for (std::size_t c = 0; c < cols_cur; ++c)
-                {
-                    const std::size_t global_col = col_begin + c;
-                    const double v_col = v[global_col];
-                    for (std::size_t row = 0; row < n; ++row)
-                    {
-                        const double entry = (row == global_col) ? (diag_k[row] + diag_offset) : k_block[(c * n) + row];
-                        out_bv[row] += entry * v_col;
-                        if (compute_b_inf)
-                        {
-                            row_abs_sum[row] += std::abs(entry);
-                        }
-                    }
-                }
+                detail::accumulate_sym_lower_panel(
+                    k_block.data(), col_begin, rows_cur, cols_cur, diag_offset, diag_k, v, compute_b_inf, lower_sum,
+                    upper_sum, diag_term, row_abs_sum, upper_abs, diag_abs
+                );
             }
 
-            return compute_b_inf ? inf_norm(row_abs_sum) : 0.0;
+            return detail::combine_sym_matvec(
+                lower_sum, diag_term, upper_sum, row_abs_sum, diag_abs, upper_abs, out_bv, row_abs_sum, compute_b_inf
+            );
         }
 
-        /// @brief Computes double-precision residual r = y_f64 - B_f64 * w and ||B_f64||_inf using column
-        /// blocks of width 32 without materializing the full n x n double matrix.
+        /// @brief Computes double-precision residual r = y_f64 - B_f64 * w and ||B_f64||_inf using lower-triangle
+        /// symmetric panels without materializing the full n x n double matrix.
         /// @param[in] kernel_f64 Double-precision compiled kernel evaluator.
         /// @param[in] x_f64 Double-precision transformed training features (n x d).
         /// @param[in] y_f64 Double-precision transformed training targets of length n.
@@ -574,16 +570,20 @@ namespace cxxgpr::detail
             const std::size_t n = x_f64.rows();
             std::vector<double> diag_k;
             std::vector<double> diag_scratch;
-            std::vector<double> x_block;
             std::vector<double> k_block;
             std::vector<double> scratch_block;
             NestedBuffers<double> nested;
+            std::vector<double> lower_sum;
+            std::vector<double> upper_sum;
+            std::vector<double> diag_term;
             std::vector<double> matvec(n, 0.0);
             std::vector<double> row_abs_sum;
+            std::vector<double> upper_abs;
+            std::vector<double> diag_abs;
 
             auto b_inf = block_reeval_matvec(
-                kernel_f64, x_f64, diag_offset, w, matvec, true, diag_k, diag_scratch, x_block, k_block, scratch_block,
-                nested, row_abs_sum
+                kernel_f64, x_f64, diag_offset, w, matvec, true, diag_k, diag_scratch, k_block, scratch_block, nested,
+                lower_sum, upper_sum, diag_term, row_abs_sum, upper_abs, diag_abs
             );
             if (!b_inf.has_value())
             {
@@ -628,7 +628,12 @@ namespace cxxgpr::detail
                 diag_offset_(diag_offset),
                 r_f32_buf_(x_f64.rows(), 0.0F),
                 row_abs_buf_(x_f64.rows(), 0.0),
-                sum_buf_(x_f64.rows(), 0.0)
+                sum_buf_(x_f64.rows(), 0.0),
+                lower_sum_(x_f64.rows(), 0.0),
+                upper_sum_(x_f64.rows(), 0.0),
+                diag_term_(x_f64.rows(), 0.0),
+                upper_abs_(x_f64.rows(), 0.0),
+                diag_abs_(x_f64.rows(), 0.0)
             {
                 kernel_f64_.set_kernel_exp(kernel_exp);
             }
@@ -674,8 +679,8 @@ namespace cxxgpr::detail
             )
             {
                 return block_reeval_matvec(
-                    kernel_f64_, x_f64_, diag_offset_, v, out_bv, compute_b_inf, diag_k_, diag_scratch_, x_block_,
-                    k_block_, scratch_block_, nested_, row_abs_buf_
+                    kernel_f64_, x_f64_, diag_offset_, v, out_bv, compute_b_inf, diag_k_, diag_scratch_, k_block_,
+                    scratch_block_, nested_, lower_sum_, upper_sum_, diag_term_, row_abs_buf_, upper_abs_, diag_abs_
                 );
             }
 
@@ -747,13 +752,17 @@ namespace cxxgpr::detail
             {
                 std::vector<double>{}.swap(diag_k_);
                 std::vector<double>{}.swap(diag_scratch_);
-                std::vector<double>{}.swap(x_block_);
                 std::vector<double>{}.swap(k_block_);
                 std::vector<double>{}.swap(scratch_block_);
                 nested_ = NestedBuffers<double>{};
                 std::vector<float>{}.swap(r_f32_buf_);
                 std::vector<double>{}.swap(row_abs_buf_);
                 std::vector<double>{}.swap(sum_buf_);
+                std::vector<double>{}.swap(lower_sum_);
+                std::vector<double>{}.swap(upper_sum_);
+                std::vector<double>{}.swap(diag_term_);
+                std::vector<double>{}.swap(upper_abs_);
+                std::vector<double>{}.swap(diag_abs_);
 
                 const std::size_t n = x_f64_.rows();
                 std::vector<double> a_f64(n * n);
@@ -818,12 +827,20 @@ namespace cxxgpr::detail
             std::vector<double> row_abs_buf_;
             /// @brief Reusable double-precision matrix-vector accumulator buffer.
             std::vector<double> sum_buf_;
+            /// @brief Reusable strictly lower symmetric matvec accumulator.
+            std::vector<double> lower_sum_;
+            /// @brief Reusable strictly upper symmetric matvec accumulator.
+            std::vector<double> upper_sum_;
+            /// @brief Reusable diagonal contribution accumulator for symmetric matvec.
+            std::vector<double> diag_term_;
+            /// @brief Reusable strictly upper row l1-norm accumulator.
+            std::vector<double> upper_abs_;
+            /// @brief Reusable diagonal absolute-value accumulator.
+            std::vector<double> diag_abs_;
             /// @brief Cached double-precision kernel diagonal vector of length n.
             std::vector<double> diag_k_;
             /// @brief Scratch vector for double-precision fill_diag().
             std::vector<double> diag_scratch_;
-            /// @brief Reusable coordinate block buffer for blocked matvecs.
-            std::vector<double> x_block_;
             /// @brief Reusable cross-kernel block buffer for blocked matvecs.
             std::vector<double> k_block_;
             /// @brief Reusable kernel evaluation scratch block for blocked matvecs.

@@ -25,6 +25,7 @@
 #include <expected>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <string>
@@ -3149,7 +3150,7 @@ namespace
         /// @brief Writes zero parameters when @p out is empty.
         /// @param[out] out Destination parameter span.
         /// @return Empty expected on success, or LengthMismatch.
-        std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> get_params(std::span<double> out) const override
         {
             if (!out.empty())
             {
@@ -3173,7 +3174,7 @@ namespace
         /// @brief Writes zero parameter bounds when @p out is empty.
         /// @param[out] out Destination interval span.
         /// @return Empty expected on success, or LengthMismatch.
-        std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> bounds_into(std::span<cxxgpr::Interval> out) const override
         {
             if (!out.empty())
             {
@@ -3187,7 +3188,7 @@ namespace
         /// @param[out] out Destination matrix populated on @p uplo.
         /// @param[in] uplo Triangle or full region to fill.
         /// @return Empty expected on success.
-        std::expected<void, cxxgpr::GprError> apply(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out, cxxgpr::Triangle uplo
         ) const override
         {
@@ -3198,7 +3199,14 @@ namespace
                 const std::size_t r_end = (uplo == cxxgpr::Triangle::Upper) ? (col + 1U) : n;
                 for (std::size_t row = r_begin; row < r_end; ++row)
                 {
-                    out(row, col) = (row == col) ? T{1} : (dist(row, col) > T{0} ? T{2} : T{1});
+                    if (row == col)
+                    {
+                        out(row, col) = T{1};
+                    }
+                    else
+                    {
+                        out(row, col) = (dist(row, col) > T{0}) ? T{2} : T{1};
+                    }
                 }
             }
             return {};
@@ -3208,7 +3216,7 @@ namespace
         /// @param[in] dist Rectangular squared-distance matrix.
         /// @param[out] out Destination cross-kernel matrix.
         /// @return Empty expected on success.
-        std::expected<void, cxxgpr::GprError> apply_cross(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> apply_cross(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> out
         ) const override
         {
@@ -3225,7 +3233,7 @@ namespace
         /// @brief Fills self-variances with 1.
         /// @param[out] out Destination diagonal span.
         /// @return Empty expected on success.
-        std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> fill_diag(std::span<T> out) const override
         {
             std::ranges::fill(out, T{1});
             return {};
@@ -3237,7 +3245,7 @@ namespace
         /// @param[in] param_idx Parameter index.
         /// @param[in] uplo Unused.
         /// @return IndexOutOfRange error.
-        std::expected<void, cxxgpr::GprError> grad(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> grad(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d_k, std::size_t param_idx, cxxgpr::Triangle uplo
         ) const override
         {
@@ -3255,7 +3263,7 @@ namespace
         /// @param[in] j Second parameter index.
         /// @param[in] uplo Unused.
         /// @return IndexOutOfRange error.
-        std::expected<void, cxxgpr::GprError> hess(
+        [[nodiscard]] std::expected<void, cxxgpr::GprError> hess(
             cxxgpr::MatrixRef<T> dist, cxxgpr::MatrixMut<T> d2_k, std::size_t i, std::size_t j, cxxgpr::Triangle uplo
         ) const override
         {
@@ -3353,7 +3361,11 @@ namespace
             EXPECT_EQ(mp->factor_jitter(), 0.0);
 
             const auto summary = mp->refinement_summary();
-            ASSERT_TRUE(summary.has_value());
+            if (!summary.has_value())
+            {
+                FAIL() << "mixed-precision refinement summary is missing";
+                return;
+            }
             EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
             EXPECT_FALSE(summary->used_fallback());
             EXPECT_GT(summary->preconditioner_shift, 0.0);
@@ -3430,9 +3442,14 @@ namespace
                     .factor(train_src, data.y);
             ASSERT_TRUE(mp_adaptive.has_value()) << mp_adaptive.error().message();
             EXPECT_EQ(mp_adaptive->factor_jitter(), 0.0);
-            ASSERT_TRUE(mp_adaptive->refinement_summary().has_value());
-            EXPECT_EQ(mp_adaptive->refinement_summary()->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_GT(mp_adaptive->refinement_summary()->preconditioner_shift, 0.0);
+            const auto adaptive_summary = mp_adaptive->refinement_summary();
+            if (!adaptive_summary.has_value())
+            {
+                FAIL() << "mixed-precision adaptive refinement summary is missing";
+                return;
+            }
+            EXPECT_EQ(adaptive_summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_GT(adaptive_summary->preconditioner_shift, 0.0);
         }
 
         // 2. DistanceOnly ARD + WithPoints at small noise (1e-10).
@@ -3448,7 +3465,7 @@ namespace
             for (std::size_t i = 0U; i < n; ++i)
             {
                 const double t0 = static_cast<double>(i) / static_cast<double>(n - 1U);
-                const double t1 = 0.5 * std::sin(3.141592653589793 * t0);
+                const double t1 = 0.5 * std::sin(std::numbers::pi * t0);
                 data.x[i] = t0;
                 data.x[n + i] = t1;
                 data.y[i] = std::sin(5.0 * t0) + (0.4 * std::cos(3.0 * t1));
@@ -3457,7 +3474,7 @@ namespace
             {
                 const double q0 = (static_cast<double>(j) + 0.25) / static_cast<double>(m);
                 data.q[j] = q0;
-                data.q[m + j] = 0.5 * std::sin(3.141592653589793 * q0);
+                data.q[m + j] = 0.5 * std::sin(std::numbers::pi * q0);
             }
             const Tables tbl = euclid_tables(data);
             const std::vector<double> ard_train0 = table(data.x, n, data.x, n, d, 0U);
@@ -3495,9 +3512,14 @@ namespace
             ASSERT_TRUE(ref_ard.has_value()) << ref_ard.error().message();
             ASSERT_TRUE(mp_ard.has_value()) << mp_ard.error().message();
             EXPECT_EQ(mp_ard->factor_jitter(), 0.0);
-            ASSERT_TRUE(mp_ard->refinement_summary().has_value());
-            EXPECT_EQ(mp_ard->refinement_summary()->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_TRUE(mp_ard->refinement_summary()->used_krylov);
+            const auto ard_summary = mp_ard->refinement_summary();
+            if (!ard_summary.has_value())
+            {
+                FAIL() << "mixed-precision ARD refinement summary is missing";
+                return;
+            }
+            EXPECT_EQ(ard_summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_TRUE(ard_summary->used_krylov);
             const auto p_ref_ard = ref_ard->predict(ard_cross_src);
             const auto p_mp_ard = mp_ard->predict(ard_cross_src);
             ASSERT_TRUE(p_ref_ard.has_value());
@@ -3546,11 +3568,16 @@ namespace
             ASSERT_TRUE(ref_wp.has_value()) << ref_wp.error().message();
             ASSERT_TRUE(mp_wp.has_value()) << mp_wp.error().message();
             EXPECT_EQ(mp_wp->factor_jitter(), 0.0);
-            ASSERT_TRUE(mp_wp->refinement_summary().has_value());
-            EXPECT_EQ(mp_wp->refinement_summary()->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_GT(mp_wp->refinement_summary()->preconditioner_shift, 0.0);
-            EXPECT_TRUE(mp_wp->refinement_summary()->used_krylov);
-            EXPECT_LT(mp_wp->refinement_summary()->final_relative_residual, cxxgpr::refinement_tolerance(n));
+            const auto wp_summary = mp_wp->refinement_summary();
+            if (!wp_summary.has_value())
+            {
+                FAIL() << "mixed-precision WithPoints refinement summary is missing";
+                return;
+            }
+            EXPECT_EQ(wp_summary->status, cxxgpr::RefinementStatus::Converged);
+            EXPECT_GT(wp_summary->preconditioner_shift, 0.0);
+            EXPECT_TRUE(wp_summary->used_krylov);
+            EXPECT_LT(wp_summary->final_relative_residual, cxxgpr::refinement_tolerance(n));
 
             const auto p_ref_wp = ref_wp->predict(wp_cross_src, q_wp_ref);
             const auto p_mp_wp = mp_wp->predict(wp_cross_src, q_wp_ref);

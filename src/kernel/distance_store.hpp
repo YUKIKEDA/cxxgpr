@@ -321,21 +321,20 @@ namespace cxxgpr::detail
         std::size_t& inc_steps
     );
 
-    /// @brief Evaluates columns `[col_begin, col_end)` of the square training Gram matrix into @p out.
-    /// @details Reads only the lower triangle of @p store for symmetry, writes zero everywhere except
-    /// `(col_begin + c, c)` for `WhiteKernel` diagonals, and uses @p dist_block / @p x_block scratch
-    /// buffers so repeated block evaluations perform zero extra allocations once sized.
+    /// @brief Evaluates lower-triangle square columns `[col_begin, col_end)` over rows `[col_begin, n)` into @p out.
+    /// @details Reads only the lower triangle of @p store symmetrically, writes zero on upper corner entries
+    /// (`row < col`), writes `(col, col)` for `WhiteKernel` diagonals, and uses @p dist_block scratch so
+    /// repeated block evaluations perform zero extra allocations once sized.
     /// @tparam T Storage scalar type.
     /// @param[in] kernel Compiled distance kernel.
     /// @param[in] store Pre-validated square supplied-distance store.
     /// @param[in] x Optional training coordinates for `WithPoints` trees.
     /// @param[in] col_begin Inclusive starting column index in `[0, store.rows())`.
     /// @param[in] col_end Exclusive ending column index in `(col_begin, store.rows()]`.
-    /// @param[out] out Destination `n x (col_end - col_begin)` block view.
-    /// @param[in,out] scratch Non-aliasing `n x (col_end - col_begin)` scratch view.
+    /// @param[out] out Destination `(n - col_begin) x (col_end - col_begin)` panel view.
+    /// @param[in,out] scratch Non-aliasing `(n - col_begin) x (col_end - col_begin)` scratch view.
     /// @param[in,out] nested Pre-allocated intermediate buffer pool for composite/custom nodes.
-    /// @param[in,out] dist_block Grow-only scratch vector for contiguous squared-distance blocks.
-    /// @param[in,out] x_block Grow-only scratch vector for packed coordinate column blocks.
+    /// @param[in,out] dist_block Grow-only scratch vector for contiguous squared-distance panel entries.
     /// @return Empty expected on success, or `GprError` on validation or evaluation failure.
     template <KernelScalarConcept T>
     [[nodiscard]] std::expected<void, GprError> distance_apply_square_col_block(
@@ -347,8 +346,7 @@ namespace cxxgpr::detail
         MatrixMut<T> out,
         MatrixMut<T> scratch,
         NestedBuffers<T>& nested,
-        std::vector<T>& dist_block,
-        std::vector<T>& x_block
+        std::vector<T>& dist_block
     );
 
     /// @brief Evaluates columns `[col_begin, col_end)` of a rectangular cross Gram matrix into @p out.
