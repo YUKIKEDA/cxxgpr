@@ -170,6 +170,7 @@ namespace cxxgpr::persist
         /// @param[in] x_raw Raw column-major training features in double precision (n * d).
         /// @param[in] y_raw Raw training targets in double precision (n).
         /// @param[out] out_is_mmap Output flag set true iff L is backed directly by zero-copy mmap.
+        /// @param[out] out_factor_jitter Output adopted diagonal jitter matching the built factor.
         /// @return Constructed LoadedTypedState<P> on success, or GprError on transform, tensor, or factor failure.
         /// @retval GprErrorCode::PersistFailed When transforms fail, tensor validation fails, or L_ii <= 0.
         /// @retval GprErrorCode::CholeskyFailed When factor reconstruction fails when has_factor is false.
@@ -179,7 +180,8 @@ namespace cxxgpr::persist
             const std::shared_ptr<const detail::MappedSafetensors>& st,
             std::span<const double> x_raw,
             std::span<const double> y_raw,
-            bool& out_is_mmap
+            bool& out_is_mmap,
+            double& out_factor_jitter
         )
         {
             using Storage = P::Storage;
@@ -320,10 +322,11 @@ namespace cxxgpr::persist
                     state.compiled_kernel_f64 = std::move(ck64);
                     state.x_train_f64 = std::move(x_trans);
                 }
+                out_factor_jitter = cfg.factor_jitter;
                 return state;
             }
 
-            // Reconstruct L and alpha from raw data and saved configuration (has_factor == false).
+            // Reconstruct L and alpha from transformed data and saved configuration (has_factor == false).
             out_is_mmap = false;
             auto jitter_to_use = cfg.jitter;
             if (cfg.factor_jitter > 0.0)
@@ -336,42 +339,24 @@ namespace cxxgpr::persist
             }
             if constexpr (std::same_as<P, MixedPrecision<ReevaluateKernel>>)
             {
-                if (!cfg.x_unfitted || !cfg.y_unfitted)
-                {
-                    return std::unexpected(
-                        GprError::persist_failed(PersistErrorKind::Config, "missing transform prototype for load")
-                    );
-                }
-                const cxxgpr::detail::TrainConfig<P> train_cfg{
-                    .kernel_spec = *cfg.kernel_spec,
-                    .likelihood = *cfg.likelihood,
-                    .jitter = jitter_to_use,
-                    .input_transform = *cfg.x_unfitted,
-                    .target_transform = *cfg.y_unfitted,
-                    .kernel_exp = cfg.kernel_exp,
-                    .fit_policy = FitPolicy::prefer_memory(),
-                    .optimize = false,
-                    .use_change_indices = false,
-                    .value_only = true,
-                };
-                auto payload = cxxgpr::detail::train_or_factor_payload<P>(
-                    train_cfg, cxxgpr::detail::PointMatrixRef(MatrixRef<double>(x_raw.data(), n, d, n)),
-                    cxxgpr::detail::TargetSpanRef(y_raw), nullptr, nullptr
+                const MatrixRef<double> x_f64_ref(x_trans.data(), n, d, n);
+                const MatrixRef<float> x_f32_ref(state.x_train.data(), n, d, n);
+                auto res = cxxgpr::detail::factor_mixed_reevaluate_transformed(
+                    *cfg.kernel_spec, *cfg.likelihood, jitter_to_use, cfg.kernel_exp, cfg.factor_jitter, x_f64_ref,
+                    x_f32_ref, y_trans, *state.compiled_kernel
                 );
-                if (!payload.has_value())
+                if (!res.has_value())
                 {
-                    return std::unexpected(std::move(payload).error());
+                    return std::unexpected(std::move(res).error());
                 }
-                state.compiled_kernel = std::move(payload->compiled_kernel);
-                state.compiled_kernel_f64 = std::move(payload->compiled_kernel_f64);
-                state.x_train = std::move(payload->x_train);
-                state.x_train_f64 = std::move(payload->x_train_f64);
-                state.y_transformed = std::move(payload->y_transformed);
-                state.l_owned = std::move(payload->l_factor);
+                state.compiled_kernel_f64 = std::move(res->compiled_kernel_f64);
+                state.x_train_f64 = std::move(x_trans);
+                state.l_owned = std::move(res->l_factor);
                 state.l_view = state.l_owned;
-                state.alpha_owned = std::move(payload->alpha);
+                state.alpha_owned = std::move(res->alpha);
                 state.alpha_view = state.alpha_owned;
-                state.neg_log_marginal_likelihood = payload->neg_log_marginal_likelihood;
+                state.neg_log_marginal_likelihood = res->neg_log_marginal_likelihood;
+                out_factor_jitter = res->factor_jitter;
                 return state;
             }
             else
@@ -413,6 +398,7 @@ namespace cxxgpr::persist
                     state.alpha_owned[i] = static_cast<Refine>(buffers->core.rhs[i]);
                 }
                 state.alpha_view = state.alpha_owned;
+                out_factor_jitter = buffers->core.factor_jitter;
                 return state;
             }
         }
@@ -1071,8 +1057,9 @@ namespace cxxgpr::persist
         {
             case PersistPrecisionKind::Double:
             {
-                auto s =
-                    build_typed_state<DoublePrecision>(cfg_view, *st, impl->x_raw, impl->y_raw, impl->has_mmap_factor);
+                auto s = build_typed_state<DoublePrecision>(
+                    cfg_view, *st, impl->x_raw, impl->y_raw, impl->has_mmap_factor, impl->factor_jitter
+                );
                 if (!s.has_value())
                 {
                     return std::unexpected(std::move(s).error());
@@ -1082,8 +1069,9 @@ namespace cxxgpr::persist
             }
             case PersistPrecisionKind::Single:
             {
-                auto s =
-                    build_typed_state<SinglePrecision>(cfg_view, *st, impl->x_raw, impl->y_raw, impl->has_mmap_factor);
+                auto s = build_typed_state<SinglePrecision>(
+                    cfg_view, *st, impl->x_raw, impl->y_raw, impl->has_mmap_factor, impl->factor_jitter
+                );
                 if (!s.has_value())
                 {
                     return std::unexpected(std::move(s).error());
@@ -1094,7 +1082,7 @@ namespace cxxgpr::persist
             case PersistPrecisionKind::MixedPromote:
             {
                 auto s = build_typed_state<MixedPrecision<PromoteStorage>>(
-                    cfg_view, *st, impl->x_raw, impl->y_raw, impl->has_mmap_factor
+                    cfg_view, *st, impl->x_raw, impl->y_raw, impl->has_mmap_factor, impl->factor_jitter
                 );
                 if (!s.has_value())
                 {
@@ -1106,7 +1094,7 @@ namespace cxxgpr::persist
             case PersistPrecisionKind::MixedReevaluate:
             {
                 auto s = build_typed_state<MixedPrecision<ReevaluateKernel>>(
-                    cfg_view, *st, impl->x_raw, impl->y_raw, impl->has_mmap_factor
+                    cfg_view, *st, impl->x_raw, impl->y_raw, impl->has_mmap_factor, impl->factor_jitter
                 );
                 if (!s.has_value())
                 {

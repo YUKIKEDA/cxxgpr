@@ -1799,9 +1799,10 @@ namespace cxxgpr
 
             std::vector<double> alpha64(n, 0.0);
             bool solved = false;
+            const bool ran_fast_path = cfg.optimize && has_unshifted_opt_factor;
             GprError last_chol_err = GprError::cholesky_failed(0.0, n, CholeskyStage::Fit);
 
-            if (cfg.optimize && has_unshifted_opt_factor)
+            if (ran_fast_path)
             {
                 for (std::size_t i = 0; i < n; ++i)
                 {
@@ -1850,6 +1851,10 @@ namespace cxxgpr
                 {
                     return std::unexpected(std::move(summary).error());
                 }
+                else
+                {
+                    last_chol_err = std::move(summary).error();
+                }
             }
             else
             {
@@ -1858,7 +1863,11 @@ namespace cxxgpr
 
             if (!solved)
             {
-                std::vector<double> jitter_candidates{0.0};
+                std::vector<double> jitter_candidates;
+                if (!ran_fast_path)
+                {
+                    jitter_candidates.push_back(0.0);
+                }
                 JitterSchedule retry_sched = cfg.jitter.retry_schedule();
                 while (auto next_j = retry_sched.next())
                 {

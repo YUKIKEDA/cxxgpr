@@ -965,6 +965,7 @@ namespace cxxgpr::detail
         /// @param[out] out_alpha Output double-precision solved weights of length n.
         /// @param[out] out_summary Output optional populated with refinement and Krylov diagnostics.
         /// @param[in,out] in_out_mll Negative marginal log-likelihood updated if re-factored or fallen back.
+        /// @param[in] exact_jitter Optional fixed equation jitter bypassing j = 0 probing and retry escalation.
         /// @return Empty expected on success, or GprError if all retries and fallback fail.
         template <PrecisionPolicyConcept P>
         [[nodiscard]] std::expected<void, GprError> solve_mixed_reevaluate_payload(
@@ -980,7 +981,8 @@ namespace cxxgpr::detail
             bool existing_unshifted_factor_ready,
             std::vector<double>& out_alpha,
             std::optional<RefinementSummary>& out_summary,
-            double& in_out_mll
+            double& in_out_mll,
+            std::optional<double> exact_jitter = std::nullopt
         )
         {
             const std::size_t n = x_f64.rows();
@@ -995,8 +997,10 @@ namespace cxxgpr::detail
             buffers.core.hessian = HessianScratch<float>{};
             std::vector<float>{}.swap(buffers.core.kernel_scratch);
 
+            GprError last_chol_err = GprError::cholesky_failed(0.0, n, CholeskyStage::Fit);
+
             // Fast path: reuse an already factored j = 0 unshifted float Cholesky when available.
-            if (existing_unshifted_factor_ready)
+            if (existing_unshifted_factor_ready && !exact_jitter.has_value())
             {
                 for (std::size_t i = 0; i < n; ++i)
                 {
@@ -1030,21 +1034,32 @@ namespace cxxgpr::detail
                 {
                     return std::unexpected(std::move(summary).error());
                 }
+                last_chol_err = std::move(summary).error();
             }
             else
             {
                 std::vector<float>{}.swap(buffers.core.rhs);
             }
 
-            std::vector<double> jitter_candidates{0.0};
-            JitterSchedule retry_sched = jitter_policy.retry_schedule();
-            while (auto next_j = retry_sched.next())
+            std::vector<double> jitter_candidates;
+            if (exact_jitter.has_value())
             {
-                jitter_candidates.push_back(*next_j);
+                jitter_candidates.push_back(*exact_jitter);
+            }
+            else
+            {
+                if (!existing_unshifted_factor_ready)
+                {
+                    jitter_candidates.push_back(0.0);
+                }
+                JitterSchedule retry_sched = jitter_policy.retry_schedule();
+                while (auto next_j = retry_sched.next())
+                {
+                    jitter_candidates.push_back(*next_j);
+                }
             }
 
             std::vector<float> init_tmp_f32(n, 0.0F);
-            GprError last_chol_err = GprError::cholesky_failed(0.0, n, CholeskyStage::Fit);
 
             for (const double j : jitter_candidates)
             {
@@ -1520,6 +1535,65 @@ namespace cxxgpr::detail
             .neg_log_marginal_likelihood = final_mll,
             .refinement_summary = ref_summary,
             .optimizer_result = std::move(opt_res),
+        };
+    }
+
+    /// @brief Factors and refines a MixedPrecision<ReevaluateKernel> system directly from pre-transformed data.
+    /// @details Preserves a positive checkpoint factor jitter when given or delegates to @p jitter otherwise,
+    /// without re-fitting transforms on raw inputs.
+    /// @param[in] spec Fitted kernel specification.
+    /// @param[in] likelihood Observation noise likelihood.
+    /// @param[in] jitter Jitter policy used when @p required_jitter is zero.
+    /// @param[in] kernel_exp Exponential backend mode.
+    /// @param[in] required_jitter Positive saved factor jitter to apply directly, or 0.0 to probe from zero.
+    /// @param[in] x_f64 Transformed double-precision training features (n x d, column-major).
+    /// @param[in] x_f32 Transformed single-precision training features (n x d, column-major).
+    /// @param[in] y_f64 Transformed double-precision training targets of length n.
+    /// @param[in] kernel_f32 Compiled single-precision kernel evaluator.
+    /// @return Reconstructed factor, weights, MLL, and adopted jitter on success, or GprError on failure.
+    std::expected<MixedReevaluateFactorResult, GprError> factor_mixed_reevaluate_transformed(
+        const KernelSpec& spec,
+        const GaussianLikelihood& likelihood,
+        const JitterPolicy& jitter,
+        KernelExp kernel_exp,
+        double required_jitter,
+        MatrixRef<double> x_f64,
+        MatrixRef<float> x_f32,
+        std::span<const double> y_f64,
+        const CompiledKernel<float>& kernel_f32
+    )
+    {
+        const std::size_t n = x_f64.rows();
+        if (n == 0U || x_f64.cols() == 0U || y_f64.size() != n)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        auto buffers = FitBuffers<MixedPrecision<ReevaluateKernel>>::create(n, FitPolicy::prefer_memory());
+        if (!buffers.has_value())
+        {
+            return std::unexpected(std::move(buffers).error());
+        }
+        std::vector<double> alpha_out(n, 0.0);
+        std::optional<RefinementSummary> ref_summary;
+        double final_mll = 0.0;
+        const std::optional<double> exact_jitter =
+            (required_jitter > 0.0) ? std::optional<double>(required_jitter) : std::nullopt;
+        if (auto res = solve_mixed_reevaluate_payload<MixedPrecision<ReevaluateKernel>>(
+                spec, kernel_exp, kernel_f32, likelihood, jitter, x_f64, x_f32, y_f64, *buffers, false, alpha_out,
+                ref_summary, final_mll, exact_jitter
+            );
+            !res.has_value())
+        {
+            return std::unexpected(std::move(res).error());
+        }
+        auto ck64 = std::make_shared<CompiledKernel<double>>(CompiledKernel<double>::from_spec(spec));
+        ck64->set_kernel_exp(kernel_exp);
+        return MixedReevaluateFactorResult{
+            .compiled_kernel_f64 = std::move(ck64),
+            .l_factor = std::move(buffers->core.k_matrix),
+            .alpha = std::move(alpha_out),
+            .neg_log_marginal_likelihood = final_mll,
+            .factor_jitter = buffers->core.factor_jitter,
         };
     }
 

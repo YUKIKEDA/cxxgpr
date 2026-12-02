@@ -174,8 +174,6 @@ namespace cxxgpr
             std::vector<double> k_block64;
             /// @brief Reusable double kernel scratch block (n x min(m, 32)) for ReevaluateKernel predictions.
             std::vector<double> scratch_block64;
-            /// @brief Reusable double distance block scratch (n x min(m, 32)) for ReevaluateKernel predictions.
-            std::vector<double> dist_block64;
             /// @brief Reusable double query coordinate block (min(m, 32) x d) for ReevaluateKernel predictions.
             std::vector<double> xq_block64;
             /// @brief Reusable double nested tree buffers (depth x n x min(m, 32)) for ReevaluateKernel predictions.

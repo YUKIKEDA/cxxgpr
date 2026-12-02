@@ -279,6 +279,46 @@ namespace cxxgpr
             std::span<double> out_mean
         );
 
+        /// @brief Reconstructed factor and refinement state produced from pre-transformed training data.
+        struct MixedReevaluateFactorResult
+        {
+            /// @brief Double-precision compiled kernel used during re-evaluating refinement and prediction.
+            std::shared_ptr<const CompiledKernel<double>> compiled_kernel_f64;
+            /// @brief Lower-triangular float Cholesky (or shifted preconditioner) factor (n x n, column-major).
+            std::vector<float> l_factor;
+            /// @brief Double-precision solution weights of length n.
+            std::vector<double> alpha;
+            /// @brief Negative marginal log-likelihood matching the reconstructed factor and weights.
+            double neg_log_marginal_likelihood = 0.0;
+            /// @brief Adopted diagonal equation jitter offset applied to the system matrix.
+            double factor_jitter = 0.0;
+        };
+
+        /// @brief Factors and refines a MixedPrecision<ReevaluateKernel> system from pre-transformed data.
+        /// @details Used during checkpoint reconstruction after saved fitted transforms have already been applied,
+        /// preserving a positive saved @p required_jitter or probing via @p jitter when zero.
+        /// @param[in] spec Fitted kernel specification.
+        /// @param[in] likelihood Observation noise likelihood.
+        /// @param[in] jitter Jitter policy used when @p required_jitter is zero.
+        /// @param[in] kernel_exp Exponential backend mode.
+        /// @param[in] required_jitter Positive saved factor jitter to apply directly, or 0.0 to probe from zero.
+        /// @param[in] x_f64 Transformed double-precision training features (n x d, column-major).
+        /// @param[in] x_f32 Transformed single-precision training features (n x d, column-major).
+        /// @param[in] y_f64 Transformed double-precision training targets of length n.
+        /// @param[in] kernel_f32 Compiled single-precision kernel evaluator.
+        /// @return Reconstructed factor, weights, MLL, and adopted jitter on success, or GprError on failure.
+        [[nodiscard]] std::expected<MixedReevaluateFactorResult, GprError> factor_mixed_reevaluate_transformed(
+            const KernelSpec& spec,
+            const GaussianLikelihood& likelihood,
+            const JitterPolicy& jitter,
+            KernelExp kernel_exp,
+            double required_jitter,
+            MatrixRef<double> x_f64,
+            MatrixRef<float> x_f32,
+            std::span<const double> y_f64,
+            const CompiledKernel<float>& kernel_f32
+        );
+
         /// @brief Dispatches hyperparameter optimization to the concrete optimizer policy O.
         /// @details Keeps all optimizer call sites uniform while preserving static dispatch per optimizer type.
         /// @tparam O Optimizer type providing optimize(TwiceDifferentiable&, std::span<const double>).

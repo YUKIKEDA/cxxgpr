@@ -7,6 +7,7 @@
 #include "cxxgpr/workspace/buffers.hpp"
 
 #include "cxxgpr/core/checked.hpp"
+#include "cxxgpr/precision/refine.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -462,7 +463,7 @@ namespace cxxgpr
         }
 
         constexpr bool needs_reeval_f64 = std::same_as<P, MixedPrecision<ReevaluateKernel>>;
-        const std::size_t block_cols = std::min(m, std::size_t{32});
+        const std::size_t block_cols = std::min(m, refinement_column_block);
         std::size_t block_xd_len = 0U;
         std::size_t block_nm_len = 0U;
         if constexpr (needs_reeval_f64)

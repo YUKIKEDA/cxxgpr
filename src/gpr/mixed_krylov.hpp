@@ -510,11 +510,10 @@ namespace cxxgpr::detail
         {
             return max_abs;
         }
-        const double inv_scale = 1.0 / max_abs;
         double sum_sq = 0.0;
         for (const double x : v)
         {
-            const double scaled = x * inv_scale;
+            const double scaled = x / max_abs;
             sum_sq += scaled * scaled;
         }
         return max_abs * std::sqrt(sum_sq);
@@ -802,10 +801,9 @@ namespace cxxgpr::detail
             std::ranges::fill(out_z, 0.0);
             return {};
         }
-        const double inv_scale = 1.0 / scale;
         for (std::size_t i = 0; i < n; ++i)
         {
-            tmp_f32[i] = static_cast<float>(r[i] * inv_scale);
+            tmp_f32[i] = static_cast<float>(r[i] / scale);
         }
         if (auto sv = linalg::solve_llt_in_place(l_f32, tmp_f32); !sv.has_value())
         {
@@ -823,26 +821,46 @@ namespace cxxgpr::detail
         return {};
     }
 
-    /// @brief Evaluates backward-error relative residual ||r||_inf / (b_inf * ||w||_inf + ||b||_inf).
+    /// @brief Outcome of evaluating the scaled infinity-norm convergence criterion for Krylov refinement.
+    struct KrylovResidualEvaluation
+    {
+        /// @brief Scaled relative residual ||r||_inf / (||B||_inf * ||w||_inf + ||b||_inf), or +Inf when invalid.
+        double relative_residual = 0.0;
+        /// @brief True iff all operands are finite, denominator > 0, and relative_residual < tol.
+        bool converged = false;
+    };
+
+    /// @brief Evaluates backward-error convergence ||r||_inf / (b_inf * ||w||_inf + ||b||_inf) < tol.
+    /// @details Rejects non-finite operands, negative operator norms, non-positive tolerances, and zero denominators
+    /// even when r_inf == 0.0.
     /// @param[in] b_inf Matrix infinity norm ||B||_inf.
     /// @param[in] r_inf Residual infinity norm ||r||_inf.
     /// @param[in] w Candidate solution vector.
     /// @param[in] b_norm_inf Right-hand side infinity norm ||b||_inf.
-    /// @return Scaled relative residual (or +infinity if denominator is zero or norms are non-finite).
-    [[nodiscard]] inline double compute_relative_residual_value(
-        double b_inf, double r_inf, std::span<const double> w, double b_norm_inf
+    /// @param[in] tol Convergence tolerance strictly greater than zero.
+    /// @return Evaluation containing relative_residual and converged verdict.
+    [[nodiscard]] inline KrylovResidualEvaluation evaluate_krylov_residual(
+        double b_inf, double r_inf, std::span<const double> w, double b_norm_inf, double tol
     ) noexcept
     {
-        if (!std::isfinite(b_inf) || b_inf < 0.0 || !std::isfinite(r_inf) || !std::isfinite(b_norm_inf))
+        if (!std::isfinite(b_inf) || b_inf < 0.0 || !std::isfinite(tol) || tol <= 0.0 || !std::isfinite(r_inf)
+            || !std::isfinite(b_norm_inf))
         {
-            return (r_inf == 0.0) ? 0.0 : std::numeric_limits<double>::infinity();
+            return {
+                .relative_residual = (r_inf == 0.0) ? 0.0 : std::numeric_limits<double>::infinity(),
+                .converged = false,
+            };
         }
         const double denom = (b_inf * inf_norm(w)) + b_norm_inf;
         if (!std::isfinite(denom) || denom <= 0.0)
         {
-            return (r_inf == 0.0) ? 0.0 : std::numeric_limits<double>::infinity();
+            return {
+                .relative_residual = (r_inf == 0.0) ? 0.0 : std::numeric_limits<double>::infinity(),
+                .converged = false,
+            };
         }
-        return r_inf / denom;
+        const double rel = r_inf / denom;
+        return {.relative_residual = rel, .converged = rel < tol};
     }
 
     /// @brief Refines alpha under MixedPrecision<ReevaluateKernel> using hybrid IR and restarted double FGMRES-IR.
@@ -889,11 +907,29 @@ namespace cxxgpr::detail
         }
 
         double r_inf = inf_norm(resid);
-        double rel = compute_relative_residual_value(b_inf, r_inf, w, b_norm_inf);
-        if (std::isfinite(rel) && rel < tol)
+        const KrylovResidualEvaluation init_eval = evaluate_krylov_residual(b_inf, r_inf, w, b_norm_inf, tol);
+        double rel = init_eval.relative_residual;
+        if (init_eval.converged)
         {
             return RefinementSummary{
                 .status = RefinementStatus::Converged,
+                .iterations = 0U,
+                .final_relative_residual = rel,
+                .preconditioner_shift = preconditioner_shift,
+                .used_krylov = false,
+            };
+        }
+        if (!std::isfinite(b_inf) || b_inf < 0.0 || !std::isfinite(b_norm_inf) || r_inf == 0.0)
+        {
+            std::vector<double>{}.swap(bv);
+            std::vector<double>{}.swap(resid);
+            std::vector<double>{}.swap(corr);
+            if (auto fb = ops.fallback(w); !fb.has_value())
+            {
+                return std::unexpected(std::move(fb).error());
+            }
+            return RefinementSummary{
+                .status = RefinementStatus::Stagnated,
                 .iterations = 0U,
                 .final_relative_residual = rel,
                 .preconditioner_shift = preconditioner_shift,
@@ -911,8 +947,7 @@ namespace cxxgpr::detail
         // Phase 1: classic stationary iterative refinement when unshifted float Cholesky succeeded.
         if (preconditioner_shift == 0.0)
         {
-            std::optional<double> prev_r_inf = r_inf;
-            std::size_t streak = 0U;
+            double prev_r_inf = r_inf;
             for (std::size_t step = 0; step < max_refinement_corrections; ++step)
             {
                 if (auto pc = ops.apply_preconditioner(resid, corr); !pc.has_value())
@@ -935,7 +970,8 @@ namespace cxxgpr::detail
                     resid[i] = b[i] - bv[i];
                 }
                 r_inf = inf_norm(resid);
-                rel = compute_relative_residual_value(b_inf, r_inf, w, b_norm_inf);
+                const KrylovResidualEvaluation step_eval = evaluate_krylov_residual(b_inf, r_inf, w, b_norm_inf, tol);
+                rel = step_eval.relative_residual;
                 if (std::isfinite(r_inf) && r_inf < best_r_inf)
                 {
                     best_r_inf = r_inf;
@@ -943,7 +979,7 @@ namespace cxxgpr::detail
                     std::ranges::copy(w, w_best.begin());
                     std::ranges::copy(resid, r_best.begin());
                 }
-                if (std::isfinite(rel) && rel < tol)
+                if (step_eval.converged)
                 {
                     return RefinementSummary{
                         .status = RefinementStatus::Converged,
@@ -954,27 +990,11 @@ namespace cxxgpr::detail
                     };
                 }
 
-                if (prev_r_inf.has_value())
+                const bool non_finite = !std::isfinite(r_inf) || !std::isfinite(prev_r_inf);
+                const double ratio = (!non_finite && (prev_r_inf > 0.0)) ? (r_inf / prev_r_inf) : 0.0;
+                if (non_finite || !std::isfinite(ratio) || ratio > refinement_slow_contraction_ratio || r_inf == 0.0)
                 {
-                    const bool non_finite = !std::isfinite(r_inf) || !std::isfinite(*prev_r_inf);
-                    const double ratio = (!non_finite && (*prev_r_inf > 0.0)) ? (r_inf / *prev_r_inf) : 0.0;
-                    if (non_finite || !std::isfinite(ratio) || ratio > refinement_stagnation_ratio)
-                    {
-                        ++streak;
-                        if (streak >= refinement_stagnation_steps)
-                        {
-                            stagnated = true;
-                            break;
-                        }
-                    }
-                    else
-                    {
-                        streak = 0U;
-                    }
-                    if (non_finite || !std::isfinite(ratio) || ratio > refinement_slow_contraction_ratio)
-                    {
-                        break;
-                    }
+                    break;
                 }
                 prev_r_inf = r_inf;
             }
@@ -1016,13 +1036,19 @@ namespace cxxgpr::detail
             }
             if (beta == 0.0)
             {
-                return RefinementSummary{
-                    .status = RefinementStatus::Converged,
-                    .iterations = ir_iters + krylov_iters,
-                    .final_relative_residual = 0.0,
-                    .preconditioner_shift = preconditioner_shift,
-                    .used_krylov = true,
-                };
+                const KrylovResidualEvaluation zero_eval = evaluate_krylov_residual(b_inf, 0.0, w, b_norm_inf, tol);
+                if (zero_eval.converged)
+                {
+                    return RefinementSummary{
+                        .status = RefinementStatus::Converged,
+                        .iterations = ir_iters + krylov_iters,
+                        .final_relative_residual = zero_eval.relative_residual,
+                        .preconditioner_shift = preconditioner_shift,
+                        .used_krylov = true,
+                    };
+                }
+                stagnated = true;
+                break;
             }
 
             std::ranges::fill(hess_h, 0.0);
@@ -1031,10 +1057,9 @@ namespace cxxgpr::detail
             std::ranges::fill(g_vec, 0.0);
             g_vec[0] = beta;
 
-            const double inv_beta = 1.0 / beta;
             for (std::size_t i = 0; i < n; ++i)
             {
-                basis_v[0][i] = resid[i] * inv_beta;
+                basis_v[0][i] = resid[i] / beta;
             }
 
             std::size_t k_sub = 0U;
@@ -1077,10 +1102,9 @@ namespace cxxgpr::detail
                 h_at(j + 1U, j) = h_next;
                 if (h_next > 0.0 && std::isfinite(h_next))
                 {
-                    const double inv_h = 1.0 / h_next;
                     for (std::size_t row = 0; row < n; ++row)
                     {
-                        basis_v[j + 1U][row] = u[row] * inv_h;
+                        basis_v[j + 1U][row] = u[row] / h_next;
                     }
                 }
 
@@ -1096,6 +1120,10 @@ namespace cxxgpr::detail
                 const double radius = std::hypot(diag_val, sub_val);
                 if (!(radius > 0.0) || !std::isfinite(radius))
                 {
+                    if (!std::isfinite(radius))
+                    {
+                        stagnated = true;
+                    }
                     break;
                 }
                 cs[j] = diag_val / radius;
@@ -1117,7 +1145,7 @@ namespace cxxgpr::detail
                 }
             }
 
-            if (k_sub == 0U)
+            if (indefinite_detected || stagnated || k_sub == 0U)
             {
                 break;
             }
@@ -1165,8 +1193,9 @@ namespace cxxgpr::detail
                 resid[i] = b[i] - bv[i];
             }
             r_inf = inf_norm(resid);
-            rel = compute_relative_residual_value(b_inf, r_inf, w, b_norm_inf);
-            if (std::isfinite(rel) && rel < tol)
+            const KrylovResidualEvaluation cycle_eval = evaluate_krylov_residual(b_inf, r_inf, w, b_norm_inf, tol);
+            rel = cycle_eval.relative_residual;
+            if (cycle_eval.converged)
             {
                 return RefinementSummary{
                     .status = RefinementStatus::Converged,
@@ -1177,10 +1206,6 @@ namespace cxxgpr::detail
                 };
             }
 
-            if (indefinite_detected)
-            {
-                break;
-            }
             const double new_beta = norm2_f64(resid);
             if (!std::isfinite(new_beta) || (prev_cycle_beta > 0.0 && new_beta >= 0.99 * prev_cycle_beta))
             {
