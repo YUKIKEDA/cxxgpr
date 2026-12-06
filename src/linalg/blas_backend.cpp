@@ -745,7 +745,7 @@ namespace cxxgpr::detail
                         {
                             const std::size_t r_begin = row_start + (static_cast<std::size_t>(s) * k_blas3_mc);
                             const std::size_t r_end = std::min(r_begin + k_blas3_mc, n);
-                            solve_panel_rows_packed(a, k, bs, r_begin, r_end);
+                            solve_panel_rows_packed(a, k, bs, r_begin, r_end, packed_a.data(), packed_b.data());
                         }
 
                         const std::size_t tile = (tail >= 384U) ? k_blas3_mc : 24U;
@@ -782,7 +782,7 @@ namespace cxxgpr::detail
                     }
                     const std::size_t row_start = k + bs;
                     const std::size_t tail = n - row_start;
-                    solve_panel_rows_packed(a, k, bs, row_start, n);
+                    solve_panel_rows_packed(a, k, bs, row_start, n, packed_a.data(), packed_b.data());
 
                     const std::size_t tile = (tail >= 384U) ? k_blas3_mc : 24U;
                     const std::size_t n_blocks = (tail + tile - 1U) / tile;
@@ -1157,7 +1157,15 @@ namespace cxxgpr::detail
                         }
                         return;
                     }
-                    const std::size_t col_block = (n >= 512U) ? 24U : ((n >= 192U) ? 12U : 4U);
+                    std::size_t col_block = 4U;
+                    if (n >= 512U)
+                    {
+                        col_block = 24U;
+                    }
+                    else if (n >= 192U)
+                    {
+                        col_block = 12U;
+                    }
                     const std::size_t n_blocks = (n + col_block - 1U) / col_block;
                     const auto n_blocks_s = static_cast<std::ptrdiff_t>(n_blocks);
 #            pragma omp parallel for schedule(dynamic, 1) if (linalg::openmp_max_threads() > 1U)

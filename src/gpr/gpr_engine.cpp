@@ -26,6 +26,7 @@
 
 #include "gpr/mixed_krylov.hpp"
 #include "gpr/refine_constants.hpp"
+#include "linalg/factor_validation.hpp"
 #include "workspace/predict_diagonal.hpp"
 #include "workspace/sample_draws.hpp"
 
@@ -76,6 +77,7 @@ namespace cxxgpr::detail
                 if (enable_leaf_cache_)
                 {
                     (void)leaf_cache_.resize(kernel_.num_leaves(), x_train_.rows(), kernel_.ard_dims_per_leaf());
+                    leaf_gram_views_.resize(kernel_.num_leaves(), MatrixRef<Storage>{});
                 }
             }
 
@@ -169,7 +171,7 @@ namespace cxxgpr::detail
                 {
                     return std::unexpected(std::move(primed).error());
                 }
-                return factor_from_assembled_k_and_mll(params);
+                return factor_from_assembled_k_and_mll(params, [this]() { return rebuild_k_from_leaf_cache(); });
             }
 
             /// @brief Evaluates negative MLL incrementally when only changed_indices moved since the last step.
@@ -206,7 +208,7 @@ namespace cxxgpr::detail
                 {
                     return std::unexpected(std::move(inc).error());
                 }
-                return factor_from_assembled_k_and_mll(params);
+                return factor_from_assembled_k_and_mll(params, [this]() { return rebuild_k_from_leaf_cache(); });
             }
 
             /// @brief Commits or discards the pending LeafCache trial based on optimizer acceptance.
@@ -342,11 +344,28 @@ namespace cxxgpr::detail
             }
 
         private:
+            /// @brief Recombines clean `K` from cached per-leaf Grams on rare unjittered Cholesky failure.
+            /// @return Empty expected on success, or `GprError` on tree combination failure.
+            [[nodiscard]] std::expected<void, GprError> rebuild_k_from_leaf_cache()
+            {
+                for (std::size_t i = 0U; i < leaf_gram_views_.size(); ++i)
+                {
+                    leaf_gram_views_[i] = leaf_cache_.leaf_gram(i);
+                }
+                return kernel_.combine_from_leaf_grams(
+                    leaf_gram_views_, buffers_.core.k_mut(), Triangle::Lower, buffers_.core.exp_mut(),
+                    buffers_.core.nested
+                );
+            }
+
             /// @brief Adds observation noise, factors L with jitter, solves alpha, and computes negative MLL from K.
+            /// @tparam RebuildKFn Callable reassembling clean `K` into `k_mut()` if unjittered Cholesky fails.
             /// @param[in] params Hyperparameter vector corresponding to the lower triangle assembled in `k_mut()`.
+            /// @param[in] rebuild_k Zero-allocation callable restoring `K` on rare jitter escalation.
             /// @return Negative marginal log-likelihood scalar, or GprError on factorization or solve failure.
+            template <typename RebuildKFn>
             [[nodiscard]] std::expected<double, GprError> factor_from_assembled_k_and_mll(
-                std::span<const double> params
+                std::span<const double> params, RebuildKFn&& rebuild_k
             )
             {
                 const std::size_t n = x_train_.rows();
@@ -355,14 +374,22 @@ namespace cxxgpr::detail
                 {
                     return std::unexpected(std::move(diag).error());
                 }
-                auto jit = linalg::cholesky_lower_with_jitter(
-                    buffers_.core.k_mut(), buffers_.core.exp_mut(), jitter_, CholeskyStage::Fit
+                auto rebuild_a = [&]() -> std::expected<void, GprError>
+                {
+                    if (auto ok = rebuild_k(); !ok.has_value())
+                    {
+                        return ok;
+                    }
+                    return linalg::add_to_diag(buffers_.core.k_mut(), noise_var);
+                };
+                auto jit = linalg::detail::factor_with_jitter_hysteresis(
+                    buffers_.core.k_mut(), buffers_.core.exp_mut(), buffers_.core.factor_jitter, jitter_,
+                    CholeskyStage::Fit, rebuild_a
                 );
                 if (!jit.has_value())
                 {
                     return std::unexpected(std::move(jit).error());
                 }
-                buffers_.core.factor_jitter = *jit;
 
                 std::ranges::copy(y_train_, buffers_.core.rhs.begin());
                 if (auto solve =
@@ -371,7 +398,9 @@ namespace cxxgpr::detail
                 {
                     return std::unexpected(std::move(solve).error());
                 }
-                auto logdet = linalg::log_det_from_l(buffers_.core.k_ref());
+                auto logdet = linalg::detail::log_det_from_l(
+                    buffers_.core.k_ref(), linalg::detail::FactorValidation::AlreadyValidated
+                );
                 if (!logdet.has_value())
                 {
                     return std::unexpected(std::move(logdet).error());
@@ -437,6 +466,8 @@ namespace cxxgpr::detail
             bool enable_leaf_cache_{false};
             /// @brief Per-leaf cached kernel blocks supporting incremental parameter evaluation.
             LeafCache<Storage> leaf_cache_;
+            /// @brief Scratch span table mirroring leaf_cache_.leaf_gram(i) for zero-allocation rebuilds.
+            std::vector<MatrixRef<Storage>> leaf_gram_views_;
             /// @brief Pre-allocated parameter snapshot matching the last successful objective factorization.
             std::vector<double> last_factored_params_;
             /// @brief Cached negative marginal log-likelihood corresponding to last_factored_params_.
