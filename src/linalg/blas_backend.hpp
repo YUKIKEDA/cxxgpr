@@ -117,6 +117,50 @@ namespace cxxgpr::detail
         std::size_t ldc
     ) noexcept;
 
+    /// @brief Updates upper triangle C = alpha * op(A) * op(A)^T + beta * C for column-major symmetric matrices.
+    /// @param[in] trans_a If true uses A^T * A, else A * A^T.
+    /// @param[in] n Order of symmetric matrix C.
+    /// @param[in] k Number of columns (or rows if transposed) summed in the rank-k update.
+    /// @param[in] alpha Scalar multiplier for the rank-k term.
+    /// @param[in] a Pointer to factor matrix A.
+    /// @param[in] lda Leading dimension of A.
+    /// @param[in] beta Scalar multiplier for existing entries of C.
+    /// @param[in,out] c Pointer to symmetric matrix C updated only in its upper triangle.
+    /// @param[in] ldc Leading dimension of C.
+    void blas_syrk_upper(
+        bool trans_a,
+        std::size_t n,
+        std::size_t k,
+        double alpha,
+        const double* a,
+        std::size_t lda,
+        double beta,
+        double* c,
+        std::size_t ldc
+    ) noexcept;
+
+    /// @brief Single-precision overload of `blas_syrk_upper`.
+    /// @param[in] trans_a If true uses A^T * A, else A * A^T.
+    /// @param[in] n Order of symmetric matrix C.
+    /// @param[in] k Number of columns (or rows if transposed) summed in the rank-k update.
+    /// @param[in] alpha Scalar multiplier for the rank-k term.
+    /// @param[in] a Pointer to factor matrix A.
+    /// @param[in] lda Leading dimension of A.
+    /// @param[in] beta Scalar multiplier for existing entries of C.
+    /// @param[in,out] c Pointer to symmetric matrix C updated only in its upper triangle.
+    /// @param[in] ldc Leading dimension of C.
+    void blas_syrk_upper(
+        bool trans_a,
+        std::size_t n,
+        std::size_t k,
+        float alpha,
+        const float* a,
+        std::size_t lda,
+        float beta,
+        float* c,
+        std::size_t ldc
+    ) noexcept;
+
     /// @brief Applies symmetric rank-1 update C += alpha * x * x^T on the lower triangle of C.
     /// @param[in] n Order of symmetric matrix C and length of x.
     /// @param[in] alpha Scalar multiplier.
@@ -154,6 +198,30 @@ namespace cxxgpr::detail
     /// @param[in] beta Scalar multiplier for y.
     /// @param[in,out] y Contiguous output vector of length n.
     void blas_symv_lower(
+        std::size_t n, float alpha, const float* a, std::size_t lda, const float* x, float beta, float* y
+    ) noexcept;
+
+    /// @brief Computes y = alpha * A * x + beta * y reading only the upper triangle of symmetric matrix A.
+    /// @param[in] n Order of symmetric matrix A and vectors x, y.
+    /// @param[in] alpha Scalar multiplier for A * x.
+    /// @param[in] a Column-major symmetric matrix A.
+    /// @param[in] lda Leading dimension of A.
+    /// @param[in] x Contiguous input vector of length n.
+    /// @param[in] beta Scalar multiplier for y.
+    /// @param[in,out] y Contiguous output vector of length n.
+    void blas_symv_upper(
+        std::size_t n, double alpha, const double* a, std::size_t lda, const double* x, double beta, double* y
+    ) noexcept;
+
+    /// @brief Single-precision overload of `blas_symv_upper`.
+    /// @param[in] n Order of symmetric matrix A and vectors x, y.
+    /// @param[in] alpha Scalar multiplier for A * x.
+    /// @param[in] a Column-major symmetric matrix A.
+    /// @param[in] lda Leading dimension of A.
+    /// @param[in] x Contiguous input vector of length n.
+    /// @param[in] beta Scalar multiplier for y.
+    /// @param[in,out] y Contiguous output vector of length n.
+    void blas_symv_upper(
         std::size_t n, float alpha, const float* a, std::size_t lda, const float* x, float beta, float* y
     ) noexcept;
 
@@ -225,6 +293,172 @@ namespace cxxgpr::detail
     /// @param[in,out] x Contiguous vector overwritten with the triangular solve result.
     void blas_trsv_lower(
         bool trans_a, bool unit_diag, std::size_t n, const float* a, std::size_t lda, float* x
+    ) noexcept;
+
+    /// @brief Solves B <- op(U)^{-1} B or B <- B op(U)^{-T} in place for upper-triangular U.
+    /// @param[in] right_side If true solves X * op(U) = alpha * B; else op(U) * X = alpha * B.
+    /// @param[in] trans_a Transpose flag for triangular matrix U.
+    /// @param[in] unit_diag True if diagonal of U is assumed to be unit ones.
+    /// @param[in] m Number of rows of B.
+    /// @param[in] n Number of columns of B.
+    /// @param[in] alpha Scalar multiplier applied to B prior to solve.
+    /// @param[in] a Pointer to column-major upper-triangular matrix U.
+    /// @param[in] lda Leading dimension of U.
+    /// @param[in,out] b Column-major matrix B overwritten with the solution.
+    /// @param[in] ldb Leading dimension of B.
+    void blas_trsm_upper(
+        bool right_side,
+        bool trans_a,
+        bool unit_diag,
+        std::size_t m,
+        std::size_t n,
+        double alpha,
+        const double* a,
+        std::size_t lda,
+        double* b,
+        std::size_t ldb
+    ) noexcept;
+
+    /// @brief Single-precision overload of `blas_trsm_upper`.
+    /// @param[in] right_side If true solves X * op(U) = alpha * B; else op(U) * X = alpha * B.
+    /// @param[in] trans_a Transpose flag for triangular matrix U.
+    /// @param[in] unit_diag True if diagonal of U is assumed to be unit ones.
+    /// @param[in] m Number of rows of B.
+    /// @param[in] n Number of columns of B.
+    /// @param[in] alpha Scalar multiplier applied to B prior to solve.
+    /// @param[in] a Pointer to column-major upper-triangular matrix U.
+    /// @param[in] lda Leading dimension of U.
+    /// @param[in,out] b Column-major matrix B overwritten with the solution.
+    /// @param[in] ldb Leading dimension of B.
+    void blas_trsm_upper(
+        bool right_side,
+        bool trans_a,
+        bool unit_diag,
+        std::size_t m,
+        std::size_t n,
+        float alpha,
+        const float* a,
+        std::size_t lda,
+        float* b,
+        std::size_t ldb
+    ) noexcept;
+
+    /// @brief Solves x <- op(U)^{-1} x in place for upper-triangular U and contiguous vector x.
+    /// @param[in] trans_a Transpose flag for upper-triangular matrix U.
+    /// @param[in] unit_diag True if diagonal of U is assumed to be unit ones.
+    /// @param[in] n Matrix order and vector length.
+    /// @param[in] a Pointer to column-major upper-triangular matrix U.
+    /// @param[in] lda Leading dimension of U.
+    /// @param[in,out] x Contiguous vector overwritten with the triangular solve result.
+    void blas_trsv_upper(
+        bool trans_a, bool unit_diag, std::size_t n, const double* a, std::size_t lda, double* x
+    ) noexcept;
+
+    /// @brief Single-precision overload of `blas_trsv_upper`.
+    /// @param[in] trans_a Transpose flag for upper-triangular matrix U.
+    /// @param[in] unit_diag True if diagonal of U is assumed to be unit ones.
+    /// @param[in] n Matrix order and vector length.
+    /// @param[in] a Pointer to column-major upper-triangular matrix U.
+    /// @param[in] lda Leading dimension of U.
+    /// @param[in,out] x Contiguous vector overwritten with the triangular solve result.
+    void blas_trsv_upper(
+        bool trans_a, bool unit_diag, std::size_t n, const float* a, std::size_t lda, float* x
+    ) noexcept;
+
+    /// @brief Multiplies B <- alpha * op(L) * B or alpha * B * op(L) in place for lower-triangular L.
+    /// @param[in] right_side If true computes alpha * B * op(L); else alpha * op(L) * B.
+    /// @param[in] trans_a Transpose flag for lower-triangular matrix L.
+    /// @param[in] unit_diag True if diagonal of L is assumed to be unit ones.
+    /// @param[in] m Number of rows of B.
+    /// @param[in] n Number of columns of B.
+    /// @param[in] alpha Scalar multiplier applied to product.
+    /// @param[in] a Pointer to column-major lower-triangular matrix L.
+    /// @param[in] lda Leading dimension of L.
+    /// @param[in,out] b Column-major matrix B overwritten with the product.
+    /// @param[in] ldb Leading dimension of B.
+    void blas_trmm_lower(
+        bool right_side,
+        bool trans_a,
+        bool unit_diag,
+        std::size_t m,
+        std::size_t n,
+        double alpha,
+        const double* a,
+        std::size_t lda,
+        double* b,
+        std::size_t ldb
+    ) noexcept;
+
+    /// @brief Single-precision overload of `blas_trmm_lower`.
+    /// @param[in] right_side If true computes alpha * B * op(L); else alpha * op(L) * B.
+    /// @param[in] trans_a Transpose flag for lower-triangular matrix L.
+    /// @param[in] unit_diag True if diagonal of L is assumed to be unit ones.
+    /// @param[in] m Number of rows of B.
+    /// @param[in] n Number of columns of B.
+    /// @param[in] alpha Scalar multiplier applied to product.
+    /// @param[in] a Pointer to column-major lower-triangular matrix L.
+    /// @param[in] lda Leading dimension of L.
+    /// @param[in,out] b Column-major matrix B overwritten with the product.
+    /// @param[in] ldb Leading dimension of B.
+    void blas_trmm_lower(
+        bool right_side,
+        bool trans_a,
+        bool unit_diag,
+        std::size_t m,
+        std::size_t n,
+        float alpha,
+        const float* a,
+        std::size_t lda,
+        float* b,
+        std::size_t ldb
+    ) noexcept;
+
+    /// @brief Multiplies B <- alpha * op(U) * B or alpha * B * op(U) in place for upper-triangular U.
+    /// @param[in] right_side If true computes alpha * B * op(U); else alpha * op(U) * B.
+    /// @param[in] trans_a Transpose flag for upper-triangular matrix U.
+    /// @param[in] unit_diag True if diagonal of U is assumed to be unit ones.
+    /// @param[in] m Number of rows of B.
+    /// @param[in] n Number of columns of B.
+    /// @param[in] alpha Scalar multiplier applied to product.
+    /// @param[in] a Pointer to column-major upper-triangular matrix U.
+    /// @param[in] lda Leading dimension of U.
+    /// @param[in,out] b Column-major matrix B overwritten with the product.
+    /// @param[in] ldb Leading dimension of B.
+    void blas_trmm_upper(
+        bool right_side,
+        bool trans_a,
+        bool unit_diag,
+        std::size_t m,
+        std::size_t n,
+        double alpha,
+        const double* a,
+        std::size_t lda,
+        double* b,
+        std::size_t ldb
+    ) noexcept;
+
+    /// @brief Single-precision overload of `blas_trmm_upper`.
+    /// @param[in] right_side If true computes alpha * B * op(U); else alpha * op(U) * B.
+    /// @param[in] trans_a Transpose flag for upper-triangular matrix U.
+    /// @param[in] unit_diag True if diagonal of U is assumed to be unit ones.
+    /// @param[in] m Number of rows of B.
+    /// @param[in] n Number of columns of B.
+    /// @param[in] alpha Scalar multiplier applied to product.
+    /// @param[in] a Pointer to column-major upper-triangular matrix U.
+    /// @param[in] lda Leading dimension of U.
+    /// @param[in,out] b Column-major matrix B overwritten with the product.
+    /// @param[in] ldb Leading dimension of B.
+    void blas_trmm_upper(
+        bool right_side,
+        bool trans_a,
+        bool unit_diag,
+        std::size_t m,
+        std::size_t n,
+        float alpha,
+        const float* a,
+        std::size_t lda,
+        float* b,
+        std::size_t ldb
     ) noexcept;
 
     /// @brief Computes y = alpha * op(A) * x + beta * y for a column-major matrix A.
@@ -300,6 +534,78 @@ namespace cxxgpr::detail
     /// @return Zero on success, the 1-based failing pivot index on non-SPD failure, or
     /// std::numeric_limits<std::size_t>::max() on backend argument/size error.
     [[nodiscard]] std::size_t blas_cholesky_lower(std::size_t n, float* a, std::size_t lda) noexcept;
+
+    /// @brief Computes dense upper-triangular Cholesky factorization A = U^T U preserving lower triangle.
+    /// @param[in] n Order of symmetric matrix A.
+    /// @param[in,out] a Column-major symmetric matrix overwritten in upper triangle with U.
+    /// @param[in] lda Leading dimension of A.
+    /// @return Zero on success, the 1-based failing pivot index on non-SPD failure, or
+    /// std::numeric_limits<std::size_t>::max() on backend argument/size error.
+    [[nodiscard]] std::size_t blas_cholesky_upper(std::size_t n, double* a, std::size_t lda) noexcept;
+
+    /// @brief Single-precision overload of `blas_cholesky_upper`.
+    /// @param[in] n Order of symmetric matrix A.
+    /// @param[in,out] a Column-major symmetric matrix overwritten in upper triangle with U.
+    /// @param[in] lda Leading dimension of A.
+    /// @return Zero on success, the 1-based failing pivot index on non-SPD failure, or
+    /// std::numeric_limits<std::size_t>::max() on backend argument/size error.
+    [[nodiscard]] std::size_t blas_cholesky_upper(std::size_t n, float* a, std::size_t lda) noexcept;
+
+    /// @brief Inverts a column-major lower-triangular matrix L <- L^{-1} in place.
+    /// @param[in] unit_diag True if diagonal of L is assumed to be unit ones.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] a Lower-triangular matrix overwritten with its lower-triangular inverse.
+    /// @param[in] lda Leading dimension of A.
+    /// @return True on success, false if singular or backend extents overflow.
+    [[nodiscard]] bool blas_trtri_lower(bool unit_diag, std::size_t n, double* a, std::size_t lda) noexcept;
+
+    /// @brief Single-precision overload of `blas_trtri_lower`.
+    /// @param[in] unit_diag True if diagonal of L is assumed to be unit ones.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] a Lower-triangular matrix overwritten with its lower-triangular inverse.
+    /// @param[in] lda Leading dimension of A.
+    /// @return True on success, false if singular or backend extents overflow.
+    [[nodiscard]] bool blas_trtri_lower(bool unit_diag, std::size_t n, float* a, std::size_t lda) noexcept;
+
+    /// @brief Inverts a column-major upper-triangular matrix U <- U^{-1} in place.
+    /// @param[in] unit_diag True if diagonal of U is assumed to be unit ones.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] a Upper-triangular matrix overwritten with its upper-triangular inverse.
+    /// @param[in] lda Leading dimension of A.
+    /// @return True on success, false if singular or backend extents overflow.
+    [[nodiscard]] bool blas_trtri_upper(bool unit_diag, std::size_t n, double* a, std::size_t lda) noexcept;
+
+    /// @brief Single-precision overload of `blas_trtri_upper`.
+    /// @param[in] unit_diag True if diagonal of U is assumed to be unit ones.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] a Upper-triangular matrix overwritten with its upper-triangular inverse.
+    /// @param[in] lda Leading dimension of A.
+    /// @return True on success, false if singular or backend extents overflow.
+    [[nodiscard]] bool blas_trtri_upper(bool unit_diag, std::size_t n, float* a, std::size_t lda) noexcept;
+
+    /// @brief Computes L <- L^T * L in place on the lower triangle of A.
+    /// @param[in] n Order of lower-triangular matrix L.
+    /// @param[in,out] a Column-major lower-triangular matrix L overwritten in lower triangle with L^T * L.
+    /// @param[in] lda Leading dimension of A.
+    void blas_lauum_lower(std::size_t n, double* a, std::size_t lda) noexcept;
+
+    /// @brief Single-precision overload of `blas_lauum_lower`.
+    /// @param[in] n Order of lower-triangular matrix L.
+    /// @param[in,out] a Column-major lower-triangular matrix L overwritten in lower triangle with L^T * L.
+    /// @param[in] lda Leading dimension of A.
+    void blas_lauum_lower(std::size_t n, float* a, std::size_t lda) noexcept;
+
+    /// @brief Computes U <- U * U^T in place on the upper triangle of A.
+    /// @param[in] n Order of upper-triangular matrix U.
+    /// @param[in,out] a Column-major upper-triangular matrix U overwritten in upper triangle with U * U^T.
+    /// @param[in] lda Leading dimension of A.
+    void blas_lauum_upper(std::size_t n, double* a, std::size_t lda) noexcept;
+
+    /// @brief Single-precision overload of `blas_lauum_upper`.
+    /// @param[in] n Order of upper-triangular matrix U.
+    /// @param[in,out] a Column-major upper-triangular matrix U overwritten in upper triangle with U * U^T.
+    /// @param[in] lda Leading dimension of A.
+    void blas_lauum_upper(std::size_t n, float* a, std::size_t lda) noexcept;
 
     /// @brief Forms lower triangle of posterior covariance `kss + noise_var * I - V^T * V` in double precision.
     /// @details Executes a fused parallel tile pass on `BuiltIn` (`m >= 64 && n >= 64`) or initializes `cov_ptr` from
@@ -400,6 +706,52 @@ namespace cxxgpr::detail
         float* w_out,
         std::size_t ldw
     ) noexcept;
+
+    /// @brief Inverts a column-major lower Rectangular Full Packed Cholesky factor `L <- L^{-1}` in place.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] arf Contiguous buffer of length `n * (n + 1) / 2` in normal lower RFP layout overwritten with
+    /// `L^{-1}`.
+    /// @return True on success, false if any sub-block inversion fails or extents overflow backend integer limits.
+    [[nodiscard]] bool blas_rfp_invert_in_place(std::size_t n, double* arf) noexcept;
+
+    /// @brief Single-precision overload of `blas_rfp_invert_in_place`.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] arf Contiguous buffer of length `n * (n + 1) / 2` in normal lower RFP layout overwritten with
+    /// `L^{-1}`.
+    /// @return True on success, false if any sub-block inversion fails or extents overflow backend integer limits.
+    [[nodiscard]] bool blas_rfp_invert_in_place(std::size_t n, float* arf) noexcept;
+
+    /// @brief Computes normal lower RFP Cholesky factorization `A = L L^T` in place.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] arf Contiguous buffer of length `n * (n + 1) / 2` in normal lower RFP layout overwritten with
+    /// `L`.
+    /// @return Zero on success, 1-based failing pivot column index, or `std::numeric_limits<std::size_t>::max()` on
+    /// argument/backend overflow.
+    [[nodiscard]] std::size_t blas_rfp_cholesky_in_place(std::size_t n, double* arf) noexcept;
+
+    /// @brief Single-precision overload of `blas_rfp_cholesky_in_place`.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] arf Contiguous buffer of length `n * (n + 1) / 2` in normal lower RFP layout overwritten with
+    /// `L`.
+    /// @return Zero on success, 1-based failing pivot column index, or `std::numeric_limits<std::size_t>::max()` on
+    /// argument/backend overflow.
+    [[nodiscard]] std::size_t blas_rfp_cholesky_in_place(std::size_t n, float* arf) noexcept;
+
+    /// @brief Computes `W = alpha * alpha^T - (L L^T)^{-1}` in place on a normal lower RFP Cholesky factor.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] w_rfp Contiguous buffer of length `n * (n + 1) / 2` holding RFP Cholesky factor `L` on entry and
+    /// symmetric matrix `W` on exit.
+    /// @param[in] alpha Solved weight vector `A^{-1} y` of length `n`.
+    /// @return True on success, false if triangular inversion fails or extents overflow backend integer limits.
+    [[nodiscard]] bool blas_rfp_compute_w(std::size_t n, double* w_rfp, const double* alpha) noexcept;
+
+    /// @brief Single-precision overload of `blas_rfp_compute_w`.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] w_rfp Contiguous buffer of length `n * (n + 1) / 2` holding RFP Cholesky factor `L` on entry and
+    /// symmetric matrix `W` on exit.
+    /// @param[in] alpha Solved weight vector `A^{-1} y` of length `n`.
+    /// @return True on success, false if triangular inversion fails or extents overflow backend integer limits.
+    [[nodiscard]] bool blas_rfp_compute_w(std::size_t n, float* w_rfp, const float* alpha) noexcept;
 
     /// @brief Accumulates the inner product sum_k static_cast<Accum>(a[k]) * static_cast<Accum>(b[k]).
     /// @details Safe inside OpenMP regions and bitwise deterministic across thread counts via fixed index order.

@@ -64,6 +64,7 @@ add_library(cxxgpr STATIC
     src/linalg/dense.cpp
     src/linalg/jitter.cpp
     src/linalg/parallel.cpp
+    src/linalg/rfp.cpp
     src/optimizer/bounds.cpp
     src/optimizer/fixed.cpp
     src/optimizer/fsa.cpp

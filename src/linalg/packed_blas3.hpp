@@ -187,6 +187,48 @@ namespace cxxgpr::detail
         std::size_t m, std::size_t k, const T* packed_a, const T* packed_b, T* c, std::size_t ldc
     ) noexcept;
 
+    /// @brief Computes lower-triangle-only `C += A_packed * B_packed` on a square diagonal block without touching upper
+    /// entries.
+    /// @tparam T Floating-point scalar type (`double` or `float`).
+    /// @param[in] m Square diagonal tile order (`m <= k_blas3_mc`).
+    /// @param[in] k Inner reduction dimension (`k <= k_blas3_kc`).
+    /// @param[in] packed_a Micro-panel packed `A` block for rows `[0, m)`.
+    /// @param[in] packed_b Micro-panel packed `B` block for columns `[0, m)`.
+    /// @param[in,out] c Pointer to top-left element `(0, 0)` of the square diagonal destination block.
+    /// @param[in] ldc Leading dimension (column stride in elements) of `c`.
+    template <SimdBlasScalar T>
+    void syrk_packed_lower_diag_add(
+        std::size_t m, std::size_t k, const T* packed_a, const T* packed_b, T* c, std::size_t ldc
+    ) noexcept;
+
+    /// @brief Computes upper-triangle-only `C -= A_packed * B_packed` on a square diagonal block without touching lower
+    /// entries.
+    /// @tparam T Floating-point scalar type (`double` or `float`).
+    /// @param[in] m Square diagonal tile order (`m <= k_blas3_mc`).
+    /// @param[in] k Inner reduction dimension (`k <= k_blas3_kc`).
+    /// @param[in] packed_a Micro-panel packed `A` block for rows `[0, m)`.
+    /// @param[in] packed_b Micro-panel packed `B` block for columns `[0, m)`.
+    /// @param[in,out] c Pointer to top-left element `(0, 0)` of the square diagonal destination block.
+    /// @param[in] ldc Leading dimension (column stride in elements) of `c`.
+    template <SimdBlasScalar T>
+    void syrk_packed_upper_diag_sub(
+        std::size_t m, std::size_t k, const T* packed_a, const T* packed_b, T* c, std::size_t ldc
+    ) noexcept;
+
+    /// @brief Computes upper-triangle-only `C += A_packed * B_packed` on a square diagonal block without touching lower
+    /// entries.
+    /// @tparam T Floating-point scalar type (`double` or `float`).
+    /// @param[in] m Square diagonal tile order (`m <= k_blas3_mc`).
+    /// @param[in] k Inner reduction dimension (`k <= k_blas3_kc`).
+    /// @param[in] packed_a Micro-panel packed `A` block for rows `[0, m)`.
+    /// @param[in] packed_b Micro-panel packed `B` block for columns `[0, m)`.
+    /// @param[in,out] c Pointer to top-left element `(0, 0)` of the square diagonal destination block.
+    /// @param[in] ldc Leading dimension (column stride in elements) of `c`.
+    template <SimdBlasScalar T>
+    void syrk_packed_upper_diag_add(
+        std::size_t m, std::size_t k, const T* packed_a, const T* packed_b, T* c, std::size_t ldc
+    ) noexcept;
+
     /// @brief Solves trailing Cholesky panel rows `A[r_begin:r_end, k:k+bs]` in stack-packed L1 strips.
     /// @tparam T Floating-point scalar type (`double` or `float`).
     /// @param[in,out] a Target symmetric matrix view holding factored `L[k:k+bs, k:k+bs]` and trailing panel rows.

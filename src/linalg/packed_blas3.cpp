@@ -1042,6 +1042,100 @@ namespace cxxgpr::detail
             }
         }
 
+        /// @brief Computes one triangle (`Lower` or `Upper`) of `C (+/-)= A_packed * B_packed` on a square diagonal
+        /// block without touching opposite entries.
+        /// @tparam Op Accumulation sign selector (`GemmOp::Add` or `GemmOp::Sub`).
+        /// @tparam Upper True to update upper triangle only; false to update lower triangle only.
+        /// @tparam T Floating-point scalar type (`double` or `float`).
+        /// @param[in] m Square diagonal tile order (`m <= k_blas3_mc`).
+        /// @param[in] k Inner reduction dimension (`k <= k_blas3_kc`).
+        /// @param[in] packed_a Micro-panel packed `A` block for rows `[0, m)`.
+        /// @param[in] packed_b Micro-panel packed `B` block for columns `[0, m)`.
+        /// @param[in,out] c Pointer to top-left element `(0, 0)` of the square diagonal destination block.
+        /// @param[in] ldc Leading dimension (column stride in elements) of `c`.
+        template <GemmOp Op, bool Upper, SimdBlasScalar T>
+        void syrk_packed_diag_impl(
+            std::size_t m, std::size_t k, const T* packed_a, const T* packed_b, T* c, std::size_t ldc
+        ) noexcept
+        {
+            if (m == 0U || k == 0U)
+            {
+                return;
+            }
+            constexpr std::size_t mr = Blas3Layout<T>::mr;
+            constexpr std::size_t nr = Blas3Layout<T>::nr;
+            const std::size_t a_panel_stride = mr * k;
+            const std::size_t b_panel_stride = nr * k;
+
+            for (std::size_t jb = 0U; jb < m; jb += nr)
+            {
+                const std::size_t cn = std::min(nr, m - jb);
+                const T* const pb = packed_b + ((jb / nr) * b_panel_stride);
+                for (std::size_t ib = 0U; ib < m; ib += mr)
+                {
+                    const std::size_t rm = std::min(mr, m - ib);
+                    if constexpr (Upper)
+                    {
+                        if (ib >= jb + cn)
+                        {
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        if (ib + rm <= jb)
+                        {
+                            continue;
+                        }
+                    }
+                    const T* const pa = packed_a + ((ib / mr) * a_panel_stride);
+                    const bool full_inside = Upper ? ((ib + rm - 1U) <= jb) : (ib >= (jb + cn) - 1U);
+                    if (full_inside)
+                    {
+                        update_micro_tile<Op, T>(rm, cn, k, pa, pb, c + (jb * ldc) + ib, ldc);
+                    }
+                    else
+                    {
+                        for (std::size_t cc = 0U; cc < cn; ++cc)
+                        {
+                            const std::size_t col = jb + cc;
+                            if constexpr (Upper)
+                            {
+                                if (col < ib)
+                                {
+                                    continue;
+                                }
+                            }
+                            std::size_t rr_start = 0U;
+                            if constexpr (!Upper)
+                            {
+                                rr_start = (col > ib) ? (col - ib) : 0U;
+                            }
+                            const std::size_t rr_end = Upper ? std::min(rm, (col - ib) + 1U) : rm;
+                            T* const dst_col = c + (col * ldc);
+                            for (std::size_t rr = rr_start; rr < rr_end; ++rr)
+                            {
+                                const std::size_t row = ib + rr;
+                                T acc = dst_col[row];
+                                for (std::size_t p = 0U; p < k; ++p)
+                                {
+                                    if constexpr (Op == GemmOp::Add)
+                                    {
+                                        acc = scalar_fmadd(pa[(p * mr) + rr], pb[(p * nr) + cc], acc);
+                                    }
+                                    else
+                                    {
+                                        acc = scalar_fnmadd(pa[(p * mr) + rr], pb[(p * nr) + cc], acc);
+                                    }
+                                }
+                                dst_col[row] = acc;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         /// @brief Solves `L[row_start:n, row_start:n] * X[row_start:n, col_begin:col_end] = B` in place via
         /// cache-packed BLAS-3.
         /// @tparam Strips Number of consecutive nonempty RHS strips sharing each packed factor panel.
@@ -1228,54 +1322,58 @@ namespace cxxgpr::detail
         std::size_t m, std::size_t k, const T* packed_a, const T* packed_b, T* c, std::size_t ldc
     ) noexcept
     {
-        if (m == 0U || k == 0U)
-        {
-            return;
-        }
-        constexpr std::size_t mr = Blas3Layout<T>::mr;
-        constexpr std::size_t nr = Blas3Layout<T>::nr;
-        const std::size_t a_panel_stride = mr * k;
-        const std::size_t b_panel_stride = nr * k;
+        syrk_packed_diag_impl<GemmOp::Sub, false, T>(m, k, packed_a, packed_b, c, ldc);
+    }
 
-        for (std::size_t jb = 0U; jb < m; jb += nr)
-        {
-            const std::size_t cn = std::min(nr, m - jb);
-            const T* const pb = packed_b + ((jb / nr) * b_panel_stride);
-            for (std::size_t ib = 0U; ib < m; ib += mr)
-            {
-                if (ib + mr <= jb)
-                {
-                    continue;
-                }
-                const std::size_t rm = std::min(mr, m - ib);
-                const T* const pa = packed_a + ((ib / mr) * a_panel_stride);
-                if (ib >= (jb + cn) - 1U)
-                {
-                    // Micro-tile lies completely on or below the diagonal: safe to use full BLAS-3 microkernel.
-                    update_micro_tile<GemmOp::Sub, T>(rm, cn, k, pa, pb, c + (jb * ldc) + ib, ldc);
-                }
-                else
-                {
-                    // Diagonal-straddling tile: update only lower entries in ascending p order via scalar_fnmadd.
-                    for (std::size_t cc = 0U; cc < cn; ++cc)
-                    {
-                        const std::size_t col = jb + cc;
-                        const std::size_t rr_start = (col > ib) ? (col - ib) : 0U;
-                        T* const dst_col = c + (col * ldc);
-                        for (std::size_t rr = rr_start; rr < rm; ++rr)
-                        {
-                            const std::size_t row = ib + rr;
-                            T acc = dst_col[row];
-                            for (std::size_t p = 0U; p < k; ++p)
-                            {
-                                acc = scalar_fnmadd(pa[(p * mr) + rr], pb[(p * nr) + cc], acc);
-                            }
-                            dst_col[row] = acc;
-                        }
-                    }
-                }
-            }
-        }
+    /// @brief Computes lower-triangle-only `C += A_packed * B_packed` on a square diagonal block without touching upper
+    /// entries.
+    /// @tparam T Floating-point scalar type (`double` or `float`).
+    /// @param[in] m Square diagonal tile order (`m <= k_blas3_mc`).
+    /// @param[in] k Inner reduction dimension (`k <= k_blas3_kc`).
+    /// @param[in] packed_a Micro-panel packed `A` block for rows `[0, m)`.
+    /// @param[in] packed_b Micro-panel packed `B` block for columns `[0, m)`.
+    /// @param[in,out] c Pointer to top-left element `(0, 0)` of the square diagonal destination block.
+    /// @param[in] ldc Leading dimension (column stride in elements) of `c`.
+    template <SimdBlasScalar T>
+    void syrk_packed_lower_diag_add(
+        std::size_t m, std::size_t k, const T* packed_a, const T* packed_b, T* c, std::size_t ldc
+    ) noexcept
+    {
+        syrk_packed_diag_impl<GemmOp::Add, false, T>(m, k, packed_a, packed_b, c, ldc);
+    }
+
+    /// @brief Computes upper-triangle-only `C -= A_packed * B_packed` on a square diagonal block without touching lower
+    /// entries.
+    /// @tparam T Floating-point scalar type (`double` or `float`).
+    /// @param[in] m Square diagonal tile order (`m <= k_blas3_mc`).
+    /// @param[in] k Inner reduction dimension (`k <= k_blas3_kc`).
+    /// @param[in] packed_a Micro-panel packed `A` block for rows `[0, m)`.
+    /// @param[in] packed_b Micro-panel packed `B` block for columns `[0, m)`.
+    /// @param[in,out] c Pointer to top-left element `(0, 0)` of the square diagonal destination block.
+    /// @param[in] ldc Leading dimension (column stride in elements) of `c`.
+    template <SimdBlasScalar T>
+    void syrk_packed_upper_diag_sub(
+        std::size_t m, std::size_t k, const T* packed_a, const T* packed_b, T* c, std::size_t ldc
+    ) noexcept
+    {
+        syrk_packed_diag_impl<GemmOp::Sub, true, T>(m, k, packed_a, packed_b, c, ldc);
+    }
+
+    /// @brief Computes upper-triangle-only `C += A_packed * B_packed` on a square diagonal block without touching lower
+    /// entries.
+    /// @tparam T Floating-point scalar type (`double` or `float`).
+    /// @param[in] m Square diagonal tile order (`m <= k_blas3_mc`).
+    /// @param[in] k Inner reduction dimension (`k <= k_blas3_kc`).
+    /// @param[in] packed_a Micro-panel packed `A` block for rows `[0, m)`.
+    /// @param[in] packed_b Micro-panel packed `B` block for columns `[0, m)`.
+    /// @param[in,out] c Pointer to top-left element `(0, 0)` of the square diagonal destination block.
+    /// @param[in] ldc Leading dimension (column stride in elements) of `c`.
+    template <SimdBlasScalar T>
+    void syrk_packed_upper_diag_add(
+        std::size_t m, std::size_t k, const T* packed_a, const T* packed_b, T* c, std::size_t ldc
+    ) noexcept
+    {
+        syrk_packed_diag_impl<GemmOp::Add, true, T>(m, k, packed_a, packed_b, c, ldc);
     }
 
     /// @brief Solves trailing Cholesky panel rows `A[r_begin:r_end, k:k+bs]` in stack-packed L1 strips.
@@ -1499,6 +1597,27 @@ namespace cxxgpr::detail
         std::size_t, std::size_t, const double*, const double*, double*, std::size_t
     ) noexcept;
     template void syrk_packed_lower_diag_sub<float>(
+        std::size_t, std::size_t, const float*, const float*, float*, std::size_t
+    ) noexcept;
+
+    template void syrk_packed_lower_diag_add<double>(
+        std::size_t, std::size_t, const double*, const double*, double*, std::size_t
+    ) noexcept;
+    template void syrk_packed_lower_diag_add<float>(
+        std::size_t, std::size_t, const float*, const float*, float*, std::size_t
+    ) noexcept;
+
+    template void syrk_packed_upper_diag_sub<double>(
+        std::size_t, std::size_t, const double*, const double*, double*, std::size_t
+    ) noexcept;
+    template void syrk_packed_upper_diag_sub<float>(
+        std::size_t, std::size_t, const float*, const float*, float*, std::size_t
+    ) noexcept;
+
+    template void syrk_packed_upper_diag_add<double>(
+        std::size_t, std::size_t, const double*, const double*, double*, std::size_t
+    ) noexcept;
+    template void syrk_packed_upper_diag_add<float>(
         std::size_t, std::size_t, const float*, const float*, float*, std::size_t
     ) noexcept;
 

@@ -2,7 +2,7 @@
 
 The canonical source for the order and state of work. A row carries only its ID, kind, title, Issue, and state; detailed completion criteria are written in the Issue. Rows are added or removed only after a Grill, and only the PR that finishes a row rewrites "Now".
 
-**Now**: REL-15 is done; next is REL-16 (RFP linear algebra foundation).
+**Now**: REL-16 is done; next is REL-17 (RFP model storage, Krylov-free MixedPrecision fallback, persistence, and Accurate exp specification).
 
 The goal is to provide the **Exact GPR** model as the C++23 static library `cxxgpr` without compromising numerics, API, persistence, or performance. The work has completed the repository foundation (M0-1), the build, check, and CI foundation (M0-2), the core foundation (M1-1), the precision foundation (M1-2), the linear algebra foundation (M1-3), the preprocessing foundation (M1-4), the M2 kernel foundation (M2-A to M2-E), workspaces with MLL and analytic gradients (M3-A), analytic Hessians with memory/speed-first integration (M3-B), LOO inference with prediction and sampling (M3-C), the in-house optimizers (M4-A), the public model integration (M4-B), persistence (M4-C), the integrated validation and benchmarks (M5-1 to M5-4), the publication preparation (REL-1, REL-2), and the user documentation (REL-3), the release workflow (REL-4), and the specification, training, inference and persistence of the supplied-distance models (REL-5 to REL-7). The first release is the owner's decision; see [release.md](release.md).
 
@@ -108,7 +108,7 @@ flowchart LR
 | REL-13 | Design | Supplied-distance & float API specification (`DistanceGpr::with_likelihood`, zero-copy/unchecked supply, `FittedDistanceGpr` distance retention, `float` matrix inputs) | #136 | Done |
 | REL-14 | Feat | Implement REL-13 public API extensions, tests, and bilingual user documentation | #138 | Done |
 | REL-15 | Refactor | Hot-path speedups: Adaptive jitter backup elimination/parallelization, redundant factor validation removal, and `BuiltIn` panel scratch reuse | #157 | Done |
-| REL-16 | Feat | Backend-agnostic Rectangular Full Packed (RFP) linear algebra foundation (`rfp_cholesky`, `rfp_solve`, `rfp_compute_w`) | — | Todo |
+| REL-16 | Feat | Backend-agnostic Rectangular Full Packed (RFP) linear algebra foundation (`rfp_cholesky`, `rfp_solve`, `rfp_compute_w`) | #159 | Done |
 | REL-17 | Design | RFP model storage, Krylov-free `MixedPrecision` RFP fallback (`DES-05`), `factor_layout: "rfp"` persistence (`FMT-03`/`FMT-04`), and `<0.55 ULP` SIMD `KernelExp::Accurate` (`DES-12`) | — | Todo |
 | REL-18 | Feat | Integrate RFP across models, `MixedPrecision`, and persistence, plus `<0.55 ULP` SIMD `Accurate` exp and bilingual user documentation | — | Todo |
 
