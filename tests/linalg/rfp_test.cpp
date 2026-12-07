@@ -805,7 +805,7 @@ namespace
 
         // Non-finite inputs across A11, A21, T22
         constexpr std::size_t n = 9U;
-        for (const auto [r, c] : std::array<std::pair<std::size_t, std::size_t>, 3>{
+        for (const auto& [r, c] : std::array<std::pair<std::size_t, std::size_t>, 3>{
                  {{1U, 1U}, {6U, 1U}, {7U, 6U}}
         })
         {
@@ -900,7 +900,7 @@ namespace
         {
             for (const std::size_t n : std::array<std::size_t, 8U>{1U, 2U, 3U, 17U, 64U, 256U, 384U, 512U})
             {
-                const auto a_rfp = make_rbf_gram_rfp<Scalar>(n, Scalar{0.05});
+                const auto a_rfp = make_rbf_gram_rfp<Scalar>(n, static_cast<Scalar>(0.05));
                 const auto rhs = make_test_vec<Scalar>(n);
                 std::vector<Scalar> l_rfp = a_rfp;
                 ASSERT_TRUE(rfp_cholesky_in_place(RfpMut<Scalar>(l_rfp.data(), n)).has_value());

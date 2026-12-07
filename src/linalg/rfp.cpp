@@ -358,14 +358,14 @@ namespace cxxgpr::linalg::rfp
             const float* seg, const double* alpha, std::size_t len, double& abs_acc, double& sum_acc
         ) noexcept
         {
-            std::size_t c = 0U;
 #ifdef __AVX2__
-            if (len >= 4U)
+            const std::size_t vec_end = len & ~std::size_t{3U};
+            if (vec_end > 0U)
             {
                 const __m256d abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFLL));
                 __m256d rabs = _mm256_setzero_pd();
                 __m256d rsum = _mm256_setzero_pd();
-                for (; c + 4U <= len; c += 4U)
+                for (std::size_t c = 0U; c < vec_end; c += 4U)
                 {
                     const __m256d x = _mm256_cvtps_pd(_mm_loadu_ps(seg + c));
                     const __m256d va = _mm256_loadu_pd(alpha + c);
@@ -383,13 +383,21 @@ namespace cxxgpr::linalg::rfp
                 abs_acc += (abs_arr[0] + abs_arr[1]) + (abs_arr[2] + abs_arr[3]);
                 sum_acc += (sum_arr[0] + sum_arr[1]) + (sum_arr[2] + sum_arr[3]);
             }
-#endif
-            for (; c < len; ++c)
+            const std::size_t tail = len - vec_end;
+            for (std::size_t t = 0U; t < tail; ++t)
+            {
+                const auto v = static_cast<double>(seg[vec_end + t]);
+                abs_acc += std::abs(v);
+                sum_acc = rfp_fmadd_f64(v, alpha[vec_end + t], sum_acc);
+            }
+#else
+            for (std::size_t c = 0U; c < len; ++c)
             {
                 const auto v = static_cast<double>(seg[c]);
                 abs_acc += std::abs(v);
                 sum_acc = rfp_fmadd_f64(v, alpha[c], sum_acc);
             }
+#endif
         }
 
         /// @brief Computes promoted `residual` and `row_abs_scratch` for row block `[r0, min(r0 + 4, n1))` in A11/A21.
@@ -412,6 +420,10 @@ namespace cxxgpr::linalg::rfp
             double* row_abs_scratch
         ) noexcept
         {
+            if (r0 >= blk.n1)
+            {
+                return;
+            }
             const std::size_t rm = std::min<std::size_t>(4U, blk.n1 - r0);
             std::array<double, 4U> row_abs{};
             std::array<double, 4U> row_sum{};
@@ -478,6 +490,10 @@ namespace cxxgpr::linalg::rfp
             double* row_abs_scratch
         ) noexcept
         {
+            if (r2_0 >= blk.k)
+            {
+                return;
+            }
             const std::size_t rm = std::min<std::size_t>(4U, blk.k - r2_0);
             std::array<double, 4U> row_abs{};
             std::array<double, 4U> row_sum{};
