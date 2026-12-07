@@ -98,7 +98,7 @@ namespace cxxgpr
             std::vector<double> x_train_f64;
             /// @brief Transformed training targets cast to Refine precision (n_train).
             std::vector<Refine> y_transformed;
-            /// @brief Column-major lower-triangular Cholesky factor L of K + (sigma_n^2 + j) I (n_train * n_train).
+            /// @brief Lower-triangular Cholesky factor L of K + (sigma_n^2 + j) I in normal lower RFP storage.
             std::vector<Storage> l_factor;
             /// @brief Linear solve weight vector alpha = A^-1 y_transformed in Refine precision (n_train).
             std::vector<Refine> alpha;
@@ -284,7 +284,7 @@ namespace cxxgpr
         {
             /// @brief Double-precision compiled kernel used during re-evaluating refinement and prediction.
             std::shared_ptr<const CompiledKernel<double>> compiled_kernel_f64;
-            /// @brief Lower-triangular float Cholesky (or shifted preconditioner) factor (n x n, column-major).
+            /// @brief Normal lower RFP float Cholesky factor L of order n.
             std::vector<float> l_factor;
             /// @brief Double-precision solution weights of length n.
             std::vector<double> alpha;
@@ -1810,12 +1810,9 @@ namespace cxxgpr
         /// @return Read-only span over weight vector alpha of length n_train().
         [[nodiscard]] std::span<const Refine> alpha() const noexcept { return payload_.alpha; }
 
-        /// @brief Returns the lower-triangular Cholesky factor L of A = K + (sigma_n^2 + j) I.
-        /// @return Column-major MatrixRef<Storage> view of dimensions n_train() x n_train().
-        [[nodiscard]] MatrixRef<Storage> l_factor() const noexcept
-        {
-            return {payload_.l_factor.data(), payload_.n_train, payload_.n_train, payload_.n_train};
-        }
+        /// @brief Returns the normal lower RFP Cholesky factor L of A = K + (sigma_n^2 + j) I.
+        /// @return RfpRef<Storage> view of order n_train().
+        [[nodiscard]] RfpRef<Storage> l_factor() const noexcept { return {payload_.l_factor.data(), payload_.n_train}; }
 
         /// @brief Returns the fitted input transform.
         /// @return Constant reference to the fitted input feature transform.

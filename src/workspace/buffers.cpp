@@ -66,6 +66,10 @@ namespace cxxgpr
         {
             scratch_c.resize(*n2);
         }
+        if (d_a_buf.size() < *n2)
+        {
+            d_a_buf.resize(*n2);
+        }
         order_ = n;
         num_params_ = p;
         return {};
@@ -122,26 +126,42 @@ namespace cxxgpr
         return {scratch_c.data(), order_, order_, order_};
     }
 
+    /// @brief Returns a mutable view of the dense derivative matrix buffer `d_a_buf`.
+    /// @tparam S Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @return Mutable n x n column-major view of `d_a_buf`.
+    template <KernelScalarConcept S> MatrixMut<S> HessianScratch<S>::d_a_mut() noexcept
+    {
+        return {d_a_buf.data(), order_, order_, order_};
+    }
+
+    /// @brief Returns an immutable view of the dense derivative matrix buffer `d_a_buf`.
+    /// @tparam S Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @return Read-only n x n column-major view of `d_a_buf`.
+    template <KernelScalarConcept S> MatrixRef<S> HessianScratch<S>::d_a_ref() const noexcept
+    {
+        return {d_a_buf.data(), order_, order_, order_};
+    }
+
     /// @brief Allocates core buffers sized for n training points.
-    /// @details Validates n > 0 and checks n * n overflow before zero-initializing k_matrix, exp_buf,
+    /// @details Validates n > 0 and checks rfp_size(n) overflow before zero-initializing k_matrix, exp_buf,
     /// rhs, and col_partials.
     /// @tparam P Precision policy type satisfying PrecisionPolicyConcept.
     /// @param[in] n Training sample count (matrix order).
-    /// @return Allocated WorkspaceCore<P>, or GprError if n == 0 or n * n overflows.
+    /// @return Allocated WorkspaceCore<P>, or GprError if n == 0 or rfp_size(n) overflows.
     /// @retval GprErrorCode::EmptyInput When n == 0.
-    /// @retval GprErrorCode::SizeOverflow When n * n overflows std::size_t.
+    /// @retval GprErrorCode::SizeOverflow When rfp_size(n) overflows std::size_t.
     template <PrecisionPolicyConcept P>
     std::expected<WorkspaceCore<P>, GprError> WorkspaceCore<P>::create(std::size_t n)
     {
-        // Reject zero-sized workspaces and guard n * n against integer overflow.
+        // Reject zero-sized workspaces and guard rfp_size(n) against integer overflow.
         if (n == 0U)
         {
             return std::unexpected(GprError::empty_input());
         }
-        auto n2 = checked_mul(n, n);
-        if (!n2.has_value())
+        auto rfp_n = checked_rfp_size(n);
+        if (!rfp_n.has_value())
         {
-            return std::unexpected(std::move(n2).error());
+            return std::unexpected(std::move(rfp_n).error());
         }
 
         auto cp_len = checked_mul(n, std::size_t{3});
@@ -150,50 +170,46 @@ namespace cxxgpr
             return std::unexpected(std::move(cp_len).error());
         }
 
-        // Pre-allocate primary n x n and length-n/3*n reduction buffers; derivative scratch remains lazy.
+        // Pre-allocate primary RFP and length-n/3*n reduction buffers; derivative scratch remains lazy.
         WorkspaceCore<P> core;
         core.order_ = n;
-        core.k_matrix.assign(*n2, Storage{0});
-        core.exp_buf.assign(*n2, Storage{0});
+        core.k_matrix.assign(*rfp_n, Storage{0});
+        core.exp_buf.assign(*rfp_n, Storage{0});
         core.rhs.assign(n, Storage{0});
         core.col_partials.assign(*cp_len, 0.0);
         return core;
     }
 
-    /// @brief Returns a mutable n x n column-major view of k_matrix.
-    /// @details Wraps k_matrix with leading dimension equal to order_.
+    /// @brief Returns a mutable normal lower RFP view of k_matrix.
     /// @tparam P Precision policy type satisfying PrecisionPolicyConcept.
-    /// @return Mutable n x n column-major view of k_matrix.
-    template <PrecisionPolicyConcept P> MatrixMut<typename P::Storage> WorkspaceCore<P>::k_mut() noexcept
+    /// @return Mutable normal lower RFP view of k_matrix.
+    template <PrecisionPolicyConcept P> RfpMut<typename P::Storage> WorkspaceCore<P>::k_mut() noexcept
     {
-        return {k_matrix.data(), order_, order_, order_};
+        return {k_matrix.data(), order_};
     }
 
-    /// @brief Returns an immutable n x n column-major view of k_matrix.
-    /// @details Wraps k_matrix with leading dimension equal to order_.
+    /// @brief Returns an immutable normal lower RFP view of k_matrix.
     /// @tparam P Precision policy type satisfying PrecisionPolicyConcept.
-    /// @return Immutable n x n column-major view of k_matrix.
-    template <PrecisionPolicyConcept P> MatrixRef<typename P::Storage> WorkspaceCore<P>::k_ref() const noexcept
+    /// @return Immutable normal lower RFP view of k_matrix.
+    template <PrecisionPolicyConcept P> RfpRef<typename P::Storage> WorkspaceCore<P>::k_ref() const noexcept
     {
-        return {k_matrix.data(), order_, order_, order_};
+        return {k_matrix.data(), order_};
     }
 
-    /// @brief Returns a mutable n x n column-major view of exp_buf.
-    /// @details Wraps exp_buf with leading dimension equal to order_.
+    /// @brief Returns a mutable normal lower RFP view of exp_buf.
     /// @tparam P Precision policy type satisfying PrecisionPolicyConcept.
-    /// @return Mutable n x n column-major view of exp_buf.
-    template <PrecisionPolicyConcept P> MatrixMut<typename P::Storage> WorkspaceCore<P>::exp_mut() noexcept
+    /// @return Mutable normal lower RFP view of exp_buf.
+    template <PrecisionPolicyConcept P> RfpMut<typename P::Storage> WorkspaceCore<P>::exp_mut() noexcept
     {
-        return {exp_buf.data(), order_, order_, order_};
+        return {exp_buf.data(), order_};
     }
 
-    /// @brief Returns an immutable n x n column-major view of exp_buf.
-    /// @details Wraps exp_buf with leading dimension equal to order_.
+    /// @brief Returns an immutable normal lower RFP view of exp_buf.
     /// @tparam P Precision policy type satisfying PrecisionPolicyConcept.
-    /// @return Immutable n x n column-major view of exp_buf.
-    template <PrecisionPolicyConcept P> MatrixRef<typename P::Storage> WorkspaceCore<P>::exp_ref() const noexcept
+    /// @return Immutable normal lower RFP view of exp_buf.
+    template <PrecisionPolicyConcept P> RfpRef<typename P::Storage> WorkspaceCore<P>::exp_ref() const noexcept
     {
-        return {exp_buf.data(), order_, order_, order_};
+        return {exp_buf.data(), order_};
     }
 
     /// @brief Returns a mutable n x n column-major view of kernel_scratch (empty until ensured).
@@ -234,10 +250,10 @@ namespace cxxgpr
         return {};
     }
 
-    /// @brief Ensures weighted holds at least n_bufs n x n buffers without reallocating when sufficient.
-    /// @details Grows NestedBuffers only if depth, rows, or cols fall below the requested shape.
+    /// @brief Ensures weighted holds at least n_bufs RFP buffers without reallocating when sufficient.
+    /// @details Grows RFP NestedBuffers only if depth or stride fall below the requested shape.
     /// @tparam P Precision policy type satisfying PrecisionPolicyConcept.
-    /// @param[in] n_bufs Minimum number of n x n buffer levels required in weighted.
+    /// @param[in] n_bufs Minimum number of RFP buffer levels required in weighted.
     /// @return Empty expected on success, or GprError if order_ == 0.
     /// @retval GprErrorCode::EmptyInput When order_ == 0.
     template <PrecisionPolicyConcept P>
@@ -247,10 +263,10 @@ namespace cxxgpr
         {
             return std::unexpected(GprError::empty_input());
         }
-        // Preserve existing NestedBuffers storage whenever depth and matrix dims already suffice.
-        if (weighted.depth() < n_bufs || weighted.rows() < order_ || weighted.cols() < order_)
+        // Preserve existing RFP NestedBuffers storage whenever depth and stride already suffice.
+        if (weighted.rfp_depth() < n_bufs || weighted.rfp_stride() < rfp_size(order_))
         {
-            weighted.resize(n_bufs, order_, order_);
+            weighted.resize_rfp(n_bufs, order_);
         }
         return {};
     }
@@ -399,28 +415,28 @@ namespace cxxgpr
         return create(n, policy.distance_cache, policy.cholesky_buffer);
     }
 
-    /// @brief Returns a mutable n x n column-major view of the W buffer (dedicated w_matrix or k_matrix).
+    /// @brief Returns a mutable normal lower RFP view of the W buffer (dedicated w_matrix or k_matrix).
     /// @details Returns w_matrix under CholeskyBuffer::Retain and aliases core.k_mut() under Reuse.
     /// @tparam P Precision policy type satisfying PrecisionPolicyConcept.
-    /// @return Mutable n x n column-major view of W.
-    template <PrecisionPolicyConcept P> MatrixMut<typename P::Storage> FitBuffers<P>::w_mut() noexcept
+    /// @return Mutable normal lower RFP view of W.
+    template <PrecisionPolicyConcept P> RfpMut<typename P::Storage> FitBuffers<P>::w_mut() noexcept
     {
         if (buffer_policy == CholeskyBuffer::Retain)
         {
-            return {w_matrix.data(), core.order_, core.order_, core.order_};
+            return {w_matrix.data(), core.order_};
         }
         return core.k_mut();
     }
 
-    /// @brief Returns an immutable n x n column-major view of the W buffer.
+    /// @brief Returns an immutable normal lower RFP view of the W buffer.
     /// @details Returns w_matrix under CholeskyBuffer::Retain and aliases core.k_ref() under Reuse.
     /// @tparam P Precision policy type satisfying PrecisionPolicyConcept.
-    /// @return Immutable n x n column-major view of W.
-    template <PrecisionPolicyConcept P> MatrixRef<typename P::Storage> FitBuffers<P>::w_ref() const noexcept
+    /// @return Immutable normal lower RFP view of W.
+    template <PrecisionPolicyConcept P> RfpRef<typename P::Storage> FitBuffers<P>::w_ref() const noexcept
     {
         if (buffer_policy == CholeskyBuffer::Retain)
         {
-            return {w_matrix.data(), core.order_, core.order_, core.order_};
+            return {w_matrix.data(), core.order_};
         }
         return core.k_ref();
     }

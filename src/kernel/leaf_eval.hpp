@@ -645,4 +645,203 @@ namespace cxxgpr::detail
         std::span<const T> dist_packed = {}
     );
 
+    /// @brief Evaluates a square Gram matrix directly into normal lower RFP storage from squared distances.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf Kernel leaf variant.
+    /// @param[in] dist Column-major n x n squared-distance matrix.
+    /// @param[out] out Normal lower RFP destination matrix view of order `n`.
+    /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[in] validate_entries When true, verifies active `dist` entries are finite.
+    /// @return Empty expected on success, or validation/operation error.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> leaf_apply_dist_rfp(
+        const KernelLeaf& leaf,
+        MatrixRef<T> dist,
+        RfpMut<T> out,
+        KernelExp exp_mode = KernelExp::Accurate,
+        bool validate_entries = true
+    );
+
+    /// @brief Evaluates a square Gram matrix directly into normal lower RFP storage from packed lower squared
+    /// distances.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf Kernel leaf variant.
+    /// @param[in] packed_lower Column-major packed lower triangle of length `n * (n + 1) / 2`.
+    /// @param[in] n Matrix order.
+    /// @param[out] out Normal lower RFP destination matrix view of order `n`.
+    /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[in] validate_entries When true, checks packed entries are finite.
+    /// @return Empty expected on success, or validation/operation error.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> leaf_apply_dist_packed_rfp(
+        const KernelLeaf& leaf,
+        std::span<const T> packed_lower,
+        std::size_t n,
+        RfpMut<T> out,
+        KernelExp exp_mode = KernelExp::Accurate,
+        bool validate_entries = false
+    );
+
+    /// @brief Evaluates a square Gram matrix directly into normal lower RFP storage from point coordinates.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf Kernel leaf variant.
+    /// @param[in] x Column-major n x d coordinate matrix.
+    /// @param[out] out Normal lower RFP destination matrix view of order `n`.
+    /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[in] cached_ls Optional cached ARD lengthscales.
+    /// @param[out] out_ard_s2_rfp Optional RFP-ordered $s^2$ destination buffer of length `rfp_size(n)`.
+    /// @return Empty expected on success, or validation/dimension/operation error.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> leaf_apply_points_rfp(
+        const KernelLeaf& leaf,
+        MatrixRef<T> x,
+        RfpMut<T> out,
+        KernelExp exp_mode = KernelExp::Accurate,
+        std::span<const double> cached_ls = {},
+        std::span<T> out_ard_s2_rfp = {}
+    );
+
+    /// @brief Evaluates an ARD kernel leaf directly into normal lower RFP storage from packed or borrowed
+    /// squared differences.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf ARD kernel leaf variant.
+    /// @param[in] ls Per-dimension lengthscale values.
+    /// @param[in] ard_packed Lower-packed `(dx_d)^2` buffer, or empty when `ard_borrowed` is supplied.
+    /// @param[in] n Matrix order.
+    /// @param[out] out Normal lower RFP destination matrix view of order `n`.
+    /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[out] out_ard_s2_rfp Optional RFP-ordered $s^2$ buffer of length `rfp_size(n)`.
+    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views when `ard_packed` is empty.
+    /// @return Empty expected on success, or validation/shape/operation error.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> leaf_apply_ard_packed_rfp(
+        const KernelLeaf& leaf,
+        std::span<const double> ls,
+        std::span<const T> ard_packed,
+        std::size_t n,
+        RfpMut<T> out,
+        KernelExp exp_mode = KernelExp::Accurate,
+        std::span<T> out_ard_s2_rfp = {},
+        std::span<const MatrixRef<T>> ard_borrowed = {}
+    );
+
+    /// @brief Evaluates an ARD kernel leaf incrementally directly into normal lower RFP storage.
+    /// @details Maintains `ard_s2_cache` in normal lower RFP order of length `rfp_size(n)`.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf ARD kernel leaf variant.
+    /// @param[in] ls Current per-dimension lengthscales.
+    /// @param[in] x Coordinate matrix `(n, d)` when `ard_packed` and `ard_borrowed` are empty.
+    /// @param[in] ard_packed Lower-packed `(dx_d)^2` buffer, or empty.
+    /// @param[in] n Matrix order.
+    /// @param[out] out Normal lower RFP destination matrix view of order `n`.
+    /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[in,out] ard_s2_cache Caller-owned RFP-ordered $s^2$ cache of length `rfp_size(n)`.
+    /// @param[in,out] prev_ls Caller-owned lengthscale baseline buffer.
+    /// @param[in,out] s2_valid True while `ard_s2_cache` matches `prev_ls`.
+    /// @param[in,out] inc_steps Consecutive incremental updates applied since last rebuild.
+    /// @param[in] commit_s2 True to mutate `ard_s2_cache` / `prev_ls`; false for non-destructive trials.
+    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views.
+    /// @return Empty expected on success, or validation/shape/operation error.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> leaf_apply_ard_incremental_rfp(
+        const KernelLeaf& leaf,
+        std::span<const double> ls,
+        MatrixRef<T> x,
+        std::span<const T> ard_packed,
+        std::size_t n,
+        RfpMut<T> out,
+        KernelExp exp_mode,
+        std::span<T> ard_s2_cache,
+        std::span<double> prev_ls,
+        bool& s2_valid,
+        std::size_t& inc_steps,
+        bool commit_s2 = true,
+        std::span<const MatrixRef<T>> ard_borrowed = {}
+    );
+
+    /// @brief Commits accepted ARD lengthscales to an RFP-ordered `ard_s2_cache` baseline.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf ARD kernel leaf variant.
+    /// @param[in] ls Accepted per-dimension lengthscales.
+    /// @param[in] x Coordinate matrix `(n, d)` when `ard_packed` and `ard_borrowed` are empty.
+    /// @param[in] ard_packed Lower-packed `(dx_d)^2` buffer, or empty.
+    /// @param[in] n Matrix order.
+    /// @param[in,out] ard_s2_cache Caller-owned RFP-ordered $s^2$ cache of length `rfp_size(n)`.
+    /// @param[in,out] prev_ls Caller-owned lengthscale baseline buffer.
+    /// @param[in,out] s2_valid True while `ard_s2_cache` matches `prev_ls`.
+    /// @param[in,out] inc_steps Consecutive incremental updates applied since last rebuild.
+    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views.
+    /// @return Empty expected on success, or validation/shape/operation error.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> leaf_commit_ard_s2_rfp(
+        const KernelLeaf& leaf,
+        std::span<const double> ls,
+        MatrixRef<T> x,
+        std::span<const T> ard_packed,
+        std::size_t n,
+        std::span<T> ard_s2_cache,
+        std::span<double> prev_ls,
+        bool& s2_valid,
+        std::size_t& inc_steps,
+        std::span<const MatrixRef<T>> ard_borrowed = {}
+    );
+
+    /// @brief Contracts all parameters of an ARD leaf against symmetric RFP weight matrix `weight`.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf ARD kernel leaf variant.
+    /// @param[in] ls Current per-dimension lengthscales.
+    /// @param[in] x Coordinate matrix `(n, d)` when `ard_packed` and `ard_borrowed` are empty.
+    /// @param[in] ard_packed Lower-packed `(dx_d)^2` buffer, or empty.
+    /// @param[in] weight Normal lower RFP adjoint weight view of order `n`.
+    /// @param[in,out] rfp_scratch Reusable RFP scratch buffer of order `n`.
+    /// @param[in,out] col_partials Pre-allocated slice partial sum buffer of length `>= n`.
+    /// @param[out] out_grads Destination span of length `leaf_num_params(leaf)`.
+    /// @param[in] need_value True when `<weight, K_leaf>_F` is requested back.
+    /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[in] precomputed_ard_s2_rfp Optional RFP-ordered $s^2$ buffer captured during forward eval.
+    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views.
+    /// @return `<weight, K_leaf>_F` when `need_value` is true (otherwise 0.0), or GprError.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<double, GprError> leaf_ard_weighted_grads_rfp(
+        const KernelLeaf& leaf,
+        std::span<const double> ls,
+        MatrixRef<T> x,
+        std::span<const T> ard_packed,
+        RfpRef<T> weight,
+        RfpMut<T> rfp_scratch,
+        std::span<double> col_partials,
+        std::span<double> out_grads,
+        bool need_value,
+        KernelExp exp_mode = KernelExp::Accurate,
+        std::span<const T> precomputed_ard_s2_rfp = {},
+        std::span<const MatrixRef<T>> ard_borrowed = {}
+    );
+
+    /// @brief Contracts all parameters of an isotropic or linear leaf against symmetric RFP weight matrix `weight`.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf Isotropic or linear kernel leaf variant.
+    /// @param[in] x Coordinate matrix `(n, d)` when `dist` and `dist_packed` are empty (or for `LinearKernel`).
+    /// @param[in] dist Precomputed `n x n` squared-distance matrix, or empty.
+    /// @param[in] weight Normal lower RFP adjoint weight view of order `n`.
+    /// @param[in,out] rfp_scratch Reusable RFP scratch buffer of order `n`.
+    /// @param[in,out] col_partials Per-slice partial sum buffer (length `>= n`; `>= 3*n` for parallel multi-term).
+    /// @param[out] out_grads Destination span of length `leaf_num_params(leaf)`.
+    /// @param[in] need_value True when `<weight, K_leaf>_F` is requested back.
+    /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[in] dist_packed Optional lower-packed squared distances of length `n * (n + 1) / 2`.
+    /// @return `<weight, K_leaf>_F` when `need_value` is true (otherwise 0.0), or GprError.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<double, GprError> leaf_iso_weighted_grads_rfp(
+        const KernelLeaf& leaf,
+        MatrixRef<T> x,
+        MatrixRef<T> dist,
+        RfpRef<T> weight,
+        RfpMut<T> rfp_scratch,
+        std::span<double> col_partials,
+        std::span<double> out_grads,
+        bool need_value,
+        KernelExp exp_mode = KernelExp::Accurate,
+        std::span<const T> dist_packed = {}
+    );
+
 }  // namespace cxxgpr::detail

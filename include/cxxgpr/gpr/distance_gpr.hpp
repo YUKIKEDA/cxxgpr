@@ -123,7 +123,7 @@ namespace cxxgpr
             std::vector<double> x_train_f64;
             /// @brief Transformed training targets in the refinement scalar.
             std::vector<Refine> y_transformed;
-            /// @brief Lower Cholesky factor of K + (noise + jitter) I, column-major n x n (owned or mapped).
+            /// @brief Lower Cholesky factor of K + (noise + jitter) I in normal lower RFP storage (owned or mapped).
             DistanceFactorStorage<Storage> l_factor;
             /// @brief Weights alpha = (K + (noise + jitter) I)^-1 y.
             std::vector<Refine> alpha;
@@ -258,7 +258,7 @@ namespace cxxgpr
         /// @param[in] y_raw Raw training targets.
         /// @param[in] input_transform Fitted coordinate transform (WithPoints only).
         /// @param[in] target_transform Fitted target transform.
-        /// @param[in] l_factor Lower Cholesky factor, column-major n x n.
+        /// @param[in] l_factor Lower Cholesky factor in normal lower RFP storage (rfp_size(n) scalars).
         /// @param[in] alpha Weights in the transformed target space.
         /// @param[in] factor_jitter Accepted diagonal jitter.
         /// @param[in] l_keepalive Owner of a read-only mapping behind l_factor; when non-null and the storage is
@@ -848,13 +848,11 @@ namespace cxxgpr
         /// @return Weight vector of length n.
         [[nodiscard]] std::span<const Refine> alpha() const noexcept { return payload_->alpha; }
 
-        /// @brief Returns a view of the lower Cholesky factor, column-major n x n (strictly upper entries are unused).
-        /// @return Factor view.
-        [[nodiscard]] MatrixRef<Storage> l_factor() const noexcept
+        /// @brief Returns a read-only view of the normal lower RFP Cholesky factor L.
+        /// @return Normal lower RFP factor view of order n_train().
+        [[nodiscard]] RfpRef<Storage> l_factor() const noexcept
         {
-            return MatrixRef<Storage>(
-                payload_->l_factor.data(), payload_->n_train, payload_->n_train, payload_->n_train
-            );
+            return RfpRef<Storage>(payload_->l_factor.data(), payload_->n_train);
         }
 
         /// @brief Returns the mixed-precision refinement summary of the final weights.

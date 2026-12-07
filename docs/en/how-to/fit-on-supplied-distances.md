@@ -82,7 +82,7 @@ The joint predictive covariance and posterior samples also need the table of dis
 
 ## Step 5: Inspect, update and refit
 
-The inspectors of a `FittedDistanceGpr` are `kernel`, `likelihood` (both with the fitted values), `n_train`, `n_features`, `factor_jitter`, `neg_log_marginal_likelihood`, `alpha`, `l_factor`, `refinement_summary` and `optimizer_result`.
+The inspectors of a `FittedDistanceGpr` are `kernel`, `likelihood` (both with the fitted values), `n_train`, `n_features`, `factor_jitter`, `neg_log_marginal_likelihood`, `alpha`, `l_factor` (returning an `RfpRef<Storage>` normal lower RFP view), `refinement_summary` and `optimizer_result`.
 
 `into_trainer` returns a `DistanceGpr` that starts at the fitted hyperparameters. `refit(train, y)` fits again on new tables and targets with the same configuration, warm-started from the fitted values, and leaves the original model unchanged. Copying a `FittedDistanceGpr` is cheap: copies share the fitted data and keep independent scratch space, so each thread should use its own copy.
 

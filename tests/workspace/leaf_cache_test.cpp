@@ -686,4 +686,101 @@ namespace
         }
     }
 
+    /// @brief Verifies RFP LeafCache prime, incremental evaluation, and accept/reject parity with zero heap
+    /// allocations.
+    TEST(LeafCacheRfpTest, PrimeIncrementalAcceptRejectZeroAllocMatchesDense)
+    {
+        const cxxgpr::KernelSpec spec =
+            (cxxgpr::KernelSpec(cxxgpr::ConstantKernel::create(1.2).value())
+                * cxxgpr::KernelSpec(
+                    cxxgpr::MaternArdKernel::create(std::array<double, 2>{0.7, 1.5}, cxxgpr::MaternNu::ThreeHalves)
+                        .value()
+                ))
+            + cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(1.1).value());
+        auto compiled = spec.compile<double>();
+        const std::size_t total_params = compiled.num_params() + 1U;
+
+        constexpr std::size_t d = 2U;
+        for (std::size_t n : {std::size_t{7U}, std::size_t{8U}})
+        {
+            std::vector<double> x_buf(n * d, 0.0);
+            for (std::size_t col = 0U; col < d; ++col)
+            {
+                for (std::size_t row = 0U; row < n; ++row)
+                {
+                    x_buf[(col * n) + row] = (0.2 * static_cast<double>(row + 1U)) + (0.1 * static_cast<double>(col));
+                }
+            }
+            const cxxgpr::MatrixRef<double> x(x_buf.data(), n, d, n);
+            const std::size_t rfp_n = cxxgpr::rfp_size(n);
+
+            cxxgpr::LeafCache<double> cache;
+            ASSERT_TRUE(cache.resize_rfp(compiled.num_leaves(), n, compiled.ard_dims_per_leaf()).has_value());
+            auto nested = compiled.make_rfp_nested_buffers(n);
+
+            std::vector<double> p0{std::log(1.2), std::log(0.7), std::log(1.5), std::log(1.1), std::log(0.1)};
+            ASSERT_TRUE(compiled.set_params(std::span<const double>(p0.data(), compiled.num_params())).has_value());
+
+            std::vector<double> out_rfp(rfp_n, 0.0);
+            std::vector<double> scr_rfp(rfp_n, 0.0);
+            ASSERT_TRUE(cache
+                    .prime(
+                        compiled, x, nullptr, p0, cxxgpr::RfpMut<double>(out_rfp.data(), n),
+                        cxxgpr::RfpMut<double>(scr_rfp.data(), n), nested
+                    )
+                    .has_value());
+
+            std::vector<double> p1 = p0;
+            p1[2] = std::log(2.2);
+            ASSERT_TRUE(compiled.set_params(std::span<const double>(p1.data(), compiled.num_params())).has_value());
+            const std::array<std::size_t, 1> chg1{2U};
+            {
+                const cxxgpr::test_support::NoAllocationScope audit;
+                ASSERT_TRUE(cache
+                        .evaluate_incremental(
+                            compiled, x, nullptr, p1, chg1, total_params, cxxgpr::RfpMut<double>(out_rfp.data(), n),
+                            cxxgpr::RfpMut<double>(scr_rfp.data(), n), nested, false
+                        )
+                        .has_value());
+                ASSERT_TRUE(cache.commit_candidate(true, compiled, x, nullptr).has_value());
+            }
+
+            std::vector<double> ref_rfp(rfp_n, 0.0);
+            ASSERT_TRUE(compiled
+                    .apply_points(
+                        x, cxxgpr::RfpMut<double>(ref_rfp.data(), n), cxxgpr::RfpMut<double>(scr_rfp.data(), n), nested
+                    )
+                    .has_value());
+            for (std::size_t i = 0U; i < rfp_n; ++i)
+            {
+                EXPECT_NEAR(out_rfp[i], ref_rfp[i], 1e-13);
+            }
+
+            // Reject trial mutation on leaf 1 and then revert back to p1.
+            std::vector<double> p2 = p1;
+            p2[3] = std::log(1.9);
+            ASSERT_TRUE(compiled.set_params(std::span<const double>(p2.data(), compiled.num_params())).has_value());
+            const std::array<std::size_t, 1> chg2{3U};
+            ASSERT_TRUE(cache
+                    .evaluate_incremental(
+                        compiled, x, nullptr, p2, chg2, total_params, cxxgpr::RfpMut<double>(out_rfp.data(), n),
+                        cxxgpr::RfpMut<double>(scr_rfp.data(), n), nested, false
+                    )
+                    .has_value());
+            ASSERT_TRUE(cache.commit_candidate(false, compiled, x, nullptr).has_value());
+
+            ASSERT_TRUE(compiled.set_params(std::span<const double>(p1.data(), compiled.num_params())).has_value());
+            ASSERT_TRUE(cache
+                    .evaluate_incremental(
+                        compiled, x, nullptr, p1, chg2, total_params, cxxgpr::RfpMut<double>(out_rfp.data(), n),
+                        cxxgpr::RfpMut<double>(scr_rfp.data(), n), nested, true
+                    )
+                    .has_value());
+            for (std::size_t i = 0U; i < rfp_n; ++i)
+            {
+                EXPECT_NEAR(out_rfp[i], ref_rfp[i], 1e-13);
+            }
+        }
+    }
+
 }  // namespace

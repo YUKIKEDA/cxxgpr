@@ -25,6 +25,7 @@
 #include "checkpoint_io.hpp"
 #include "config_json.hpp"
 #include "kernel/distance_desc.hpp"
+#include "linalg/rfp.hpp"
 #include "persist/save_id.hpp"
 #include "safetensors.hpp"
 
@@ -267,9 +268,9 @@ namespace cxxgpr::persist
                     TensorWriteView{
                         .name = "l",
                         .dtype = l_double ? TensorDtype::F64 : TensorDtype::F32,
-                        .shape = {n, n},
+                        .shape = {packed_len},
                         .bytes = l_double ? bytes_of(input.l_f64) : bytes_of(input.l_f32)
-                }
+                    }
                 );
                 const bool a_double = !input.alpha_f64.empty();
                 tensors.push_back(
@@ -387,27 +388,69 @@ namespace cxxgpr::persist
                 std::unexpected(GprError::empty_input());
             if (cfg.has_factor)
             {
-                const std::array<std::size_t, 2> l_shape{n, n};
+                auto rfp_len = checked_rfp_size(n);
+                if (!rfp_len.has_value())
+                {
+                    return std::unexpected(std::move(rfp_len).error());
+                }
+                const std::array<std::size_t, 1> rfp_shape{*rfp_len};
+                const std::array<std::size_t, 2> dense_shape{n, n};
                 const std::array<std::size_t, 1> a_shape{n};
+                std::vector<Storage> packed_l_owned;
                 std::span<const Storage> l_span;
                 std::span<const Refine> a_span;
-                if constexpr (std::same_as<Storage, double>)
+                const bool is_rfp_layout = (cfg.factor_layout == detail::FactorLayout::Rfp);
+                if (is_rfp_layout)
                 {
-                    auto l = st.read_f64("l", l_shape);
-                    if (!l.has_value())
+                    if constexpr (std::same_as<Storage, double>)
                     {
-                        return std::unexpected(std::move(l).error());
+                        auto l = st.read_f64("l", rfp_shape);
+                        if (!l.has_value())
+                        {
+                            return std::unexpected(std::move(l).error());
+                        }
+                        l_span = *l;
                     }
-                    l_span = *l;
+                    else
+                    {
+                        auto l = st.read_f32("l", rfp_shape);
+                        if (!l.has_value())
+                        {
+                            return std::unexpected(std::move(l).error());
+                        }
+                        l_span = *l;
+                    }
                 }
                 else
                 {
-                    auto l = st.read_f32("l", l_shape);
-                    if (!l.has_value())
+                    std::span<const Storage> l_dense;
+                    if constexpr (std::same_as<Storage, double>)
                     {
-                        return std::unexpected(std::move(l).error());
+                        auto l = st.read_f64("l", dense_shape);
+                        if (!l.has_value())
+                        {
+                            return std::unexpected(std::move(l).error());
+                        }
+                        l_dense = *l;
                     }
-                    l_span = *l;
+                    else
+                    {
+                        auto l = st.read_f32("l", dense_shape);
+                        if (!l.has_value())
+                        {
+                            return std::unexpected(std::move(l).error());
+                        }
+                        l_dense = *l;
+                    }
+                    packed_l_owned.resize(*rfp_len);
+                    if (auto pk = linalg::rfp::dense_lower_to_rfp(
+                            MatrixRef<Storage>(l_dense.data(), n, n, n), RfpMut<Storage>(packed_l_owned.data(), n)
+                        );
+                        !pk.has_value())
+                    {
+                        return std::unexpected(std::move(pk).error());
+                    }
+                    l_span = packed_l_owned;
                 }
                 if constexpr (std::same_as<Refine, double>)
                 {
@@ -432,10 +475,11 @@ namespace cxxgpr::persist
                 {
                     x_fit = std::shared_ptr<const transform::FittedInputTransform>(std::move(cfg.x_transform));
                 }
+                const bool use_mmap_factor = std::same_as<Storage, double> && is_rfp_layout;
                 payload = cxxgpr::detail::assemble_distance_payload<P, C>(
                     kernel, likelihood, cfg.kernel_exp, source, x_raw, d, y_raw, x_fit,
                     std::shared_ptr<const transform::FittedTargetTransform>(std::move(cfg.y_transform)), l_span, a_span,
-                    cfg.factor_jitter, std::same_as<Storage, double> ? keepalive : nullptr
+                    cfg.factor_jitter, use_mmap_factor ? keepalive : nullptr
                 );
             }
             else
@@ -602,7 +646,8 @@ namespace cxxgpr::persist
 
         // A double factor stored in the checkpoint is viewed through the mapping, which the payload keeps alive.
         const std::shared_ptr<const void> keepalive = *st;
-        const bool has_mmap_factor = cfg->has_factor && cfg->precision_kind == PersistPrecisionKind::Double;
+        const bool has_mmap_factor = cfg->has_factor && cfg->precision_kind == PersistPrecisionKind::Double
+            && cfg->factor_layout == detail::FactorLayout::Rfp;
         std::optional<typename Impl::Model> model;
         switch (cfg->precision_kind)
         {

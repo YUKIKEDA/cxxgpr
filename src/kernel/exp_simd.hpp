@@ -3,7 +3,8 @@
 /// @brief Internal AVX-512, AVX2+FMA, SSE2, and portable SIMD batch helpers for kernel evaluation.
 /// @details Provides contiguous column-slice primitives (`scale_set_slice`, `axpy_slice`, `set_scaled_sq_diff_slice`,
 /// `add_scaled_sq_diff_slice`, `set_dot_slice`, `add_dot_slice`, `exp_scaled_nonpos_in_place`, and
-/// `matern_s2_in_place`) dispatching across AVX-512, AVX2+FMA, SSE2, and portable C++23 scalar fallbacks.
+/// `matern_s2_in_place`) dispatching both `Accurate` (<0.55 ULP table+Estrin) and `FastApprox` (1-2 ULP Estrin)
+/// across AVX-512, AVX2+FMA, SSE2, and portable C++23 scalar fallbacks.
 #pragma once
 
 #include "cxxgpr/kernel/exp.hpp"
@@ -157,6 +158,84 @@ namespace cxxgpr::detail
 
         const __m512i vexp_bits = _mm512_slli_epi32(_mm512_add_epi32(_mm512_castps_si512(vd_int), v127), 23);
         return _mm512_maskz_mul_ps(vmask, vp, _mm512_castsi512_ps(vexp_bits));
+    }
+
+    /// @brief Evaluates `<0.55 ULP` compensated degree-6 `exp(x)` on eight binary64 lanes guaranteed finite in `[-708,
+    /// 709]`.
+    /// @param[in] vx Eight packed binary64 exponents in `[-708.0, 709.0]`.
+    /// @return Eight packed exponentials matching `accurate_exp_f64` bit-for-bit.
+    [[nodiscard]] inline __m512d accurate_exp_core_avx512_f64(__m512d vx) noexcept
+    {
+        const __m512d v64ln2 = _mm512_set1_pd(k_acc_exp_64_over_ln2);
+        const __m512d vmagic = _mm512_set1_pd(k_acc_exp_magic);
+        const __m512d vhi = _mm512_set1_pd(k_acc_exp_ln2_64_hi);
+        const __m512d vmid = _mm512_set1_pd(k_acc_exp_ln2_64_mid);
+        const __m512d vlo = _mm512_set1_pd(k_acc_exp_ln2_64_lo);
+        const __m512i v63 = _mm512_set1_epi64(63LL);
+        const __m512i vnot63 = _mm512_set1_epi64(~63LL);
+
+        const __m512d vd = simd_fmadd_pd(vx, v64ln2, vmagic);
+        const __m512i ki = _mm512_castpd_si512(vd);
+        const __m512d kf = _mm512_sub_pd(vd, vmagic);
+        const __m512d r = simd_fnmadd_pd(kf, vlo, simd_fnmadd_pd(kf, vmid, simd_fnmadd_pd(kf, vhi, vx)));
+        const __m512d r2 = _mm512_mul_pd(r, r);
+        const __m512d r4 = _mm512_mul_pd(r2, r2);
+        const __m512d p12 = simd_fmadd_pd(_mm512_set1_pd(0.5), r, _mm512_set1_pd(1.0));
+        const __m512d p34 = simd_fmadd_pd(_mm512_set1_pd(1.0 / 24.0), r, _mm512_set1_pd(1.0 / 6.0));
+        const __m512d p56 = simd_fmadd_pd(_mm512_set1_pd(1.0 / 720.0), r, _mm512_set1_pd(1.0 / 120.0));
+        const __m512d p14 = simd_fmadd_pd(p34, r2, p12);
+        const __m512d p16 = simd_fmadd_pd(p56, r4, p14);
+        const __m512d poly = _mm512_mul_pd(r, p16);
+        const __m512i vj = _mm512_and_si512(ki, v63);
+        const __m512d th = _mm512_i64gather_pd(vj, k_acc_exp_hi_table.data(), 8);
+        const __m512d tl = _mm512_i64gather_pd(vj, k_acc_exp_lo_table.data(), 8);
+        const __m512d res = _mm512_add_pd(th, simd_fmadd_pd(th, poly, tl));
+        const __m512d scale = _mm512_castsi512_pd(_mm512_slli_epi64(_mm512_and_si512(ki, vnot63), 46));
+        return _mm512_mul_pd(res, scale);
+    }
+
+    /// @brief Evaluates `<0.55 ULP` `exp(x)` on eight binary64 lanes in AVX-512 with bitwise scalar parity on extremes.
+    /// @param[in] vx Eight packed binary64 exponents.
+    /// @return Eight packed exponentials matching `accurate_exp_f64` bit-for-bit.
+    [[nodiscard]] inline __m512d accurate_exp_nonpos_avx512_f64(__m512d vx) noexcept
+    {
+        const __mmask8 ok_lo = _mm512_cmp_pd_mask(vx, _mm512_set1_pd(-708.0), _CMP_GE_OQ);
+        const __mmask8 ok_hi = _mm512_cmp_pd_mask(vx, _mm512_set1_pd(709.0), _CMP_LE_OQ);
+        if ((ok_lo & ok_hi) == 0xFFU)
+        {
+            return accurate_exp_core_avx512_f64(vx);
+        }
+        alignas(64) std::array<double, 8U> tmp{};
+        _mm512_store_pd(tmp.data(), vx);
+        for (double& val : tmp)
+        {
+            val = accurate_exp_f64(val);
+        }
+        return _mm512_load_pd(tmp.data());
+    }
+
+    /// @brief Evaluates `<0.55 ULP` `exp(x)` on sixteen binary32 lanes in AVX-512 via promoted binary64 math.
+    /// @param[in] vx Sixteen packed binary32 exponents.
+    /// @return Sixteen packed exponentials matching `accurate_exp_f32` bit-for-bit.
+    [[nodiscard]] inline __m512 accurate_exp_nonpos_avx512_f32(__m512 vx) noexcept
+    {
+        const __mmask16 ok_lo = _mm512_cmp_ps_mask(vx, _mm512_set1_ps(-104.0F), _CMP_GE_OQ);
+        const __mmask16 ok_hi = _mm512_cmp_ps_mask(vx, _mm512_set1_ps(88.722839F), _CMP_LE_OQ);
+        if ((ok_lo & ok_hi) == 0xFFFFU)
+        {
+            const __m256 lo_ps = _mm512_castps512_ps256(vx);
+            const __m256 hi_ps = _mm512_extractf32x8_ps(vx, 1);
+            const __m512d lo_pd = accurate_exp_core_avx512_f64(_mm512_cvtps_pd(lo_ps));
+            const __m512d hi_pd = accurate_exp_core_avx512_f64(_mm512_cvtps_pd(hi_ps));
+            return _mm512_insertf32x8(_mm512_castps256_ps512(_mm512_cvtpd_ps(lo_pd)), _mm512_cvtpd_ps(hi_pd), 1);
+        }
+        alignas(64) std::array<float, 16U> tmp{};
+        _mm512_store_ps(tmp.data(), vx);
+        for (float& val : tmp)
+        {
+            val = accurate_exp_f32(val);
+        }
+        return _mm512_load_ps(tmp.data());
     }
 #endif
 
@@ -425,6 +504,118 @@ namespace cxxgpr::detail
         out0 = _mm256_and_ps(_mm256_mul_ps(vp0, _mm256_castsi256_ps(vexp0)), vmask0);
         out1 = _mm256_and_ps(_mm256_mul_ps(vp1, _mm256_castsi256_ps(vexp1)), vmask1);
     }
+
+    /// @brief Evaluates `<0.55 ULP` compensated degree-6 `exp(x)` on four binary64 lanes finite in `[-708, 709]`.
+    /// @param[in] vx Four packed binary64 exponents in `[-708.0, 709.0]`.
+    /// @return Four packed exponentials matching `accurate_exp_f64` bit-for-bit.
+    [[nodiscard]] inline __m256d accurate_exp_core_avx2_f64(__m256d vx) noexcept
+    {
+        const __m256d v64ln2 = _mm256_set1_pd(k_acc_exp_64_over_ln2);
+        const __m256d vmagic = _mm256_set1_pd(k_acc_exp_magic);
+        const __m256d vhi = _mm256_set1_pd(k_acc_exp_ln2_64_hi);
+        const __m256d vmid = _mm256_set1_pd(k_acc_exp_ln2_64_mid);
+        const __m256d vlo = _mm256_set1_pd(k_acc_exp_ln2_64_lo);
+        const __m256i v63 = _mm256_set1_epi64x(63LL);
+        const __m256i vnot63 = _mm256_set1_epi64x(~63LL);
+
+        const __m256d vd = simd_fmadd_pd(vx, v64ln2, vmagic);
+        const __m256i ki = _mm256_castpd_si256(vd);
+        const __m256d kf = _mm256_sub_pd(vd, vmagic);
+        const __m256d r = simd_fnmadd_pd(kf, vlo, simd_fnmadd_pd(kf, vmid, simd_fnmadd_pd(kf, vhi, vx)));
+        const __m256d r2 = _mm256_mul_pd(r, r);
+        const __m256d r4 = _mm256_mul_pd(r2, r2);
+        const __m256d p12 = simd_fmadd_pd(_mm256_set1_pd(0.5), r, _mm256_set1_pd(1.0));
+        const __m256d p34 = simd_fmadd_pd(_mm256_set1_pd(1.0 / 24.0), r, _mm256_set1_pd(1.0 / 6.0));
+        const __m256d p56 = simd_fmadd_pd(_mm256_set1_pd(1.0 / 720.0), r, _mm256_set1_pd(1.0 / 120.0));
+        const __m256d p14 = simd_fmadd_pd(p34, r2, p12);
+        const __m256d p16 = simd_fmadd_pd(p56, r4, p14);
+        const __m256d poly = _mm256_mul_pd(r, p16);
+        const __m256i vj = _mm256_and_si256(ki, v63);
+        const __m256d th = _mm256_i64gather_pd(k_acc_exp_hi_table.data(), vj, 8);
+        const __m256d tl = _mm256_i64gather_pd(k_acc_exp_lo_table.data(), vj, 8);
+        const __m256d res = _mm256_add_pd(th, simd_fmadd_pd(th, poly, tl));
+        const __m256d scale = _mm256_castsi256_pd(_mm256_slli_epi64(_mm256_and_si256(ki, vnot63), 46));
+        return _mm256_mul_pd(res, scale);
+    }
+
+    /// @brief Evaluates `<0.55 ULP` `exp(x)` on four binary64 lanes in AVX2 with bitwise scalar parity on extremes.
+    /// @param[in] vx Four packed binary64 exponents.
+    /// @return Four packed exponentials matching `accurate_exp_f64` bit-for-bit.
+    [[nodiscard]] inline __m256d accurate_exp_nonpos_avx2_f64(__m256d vx) noexcept
+    {
+        const __m256d ok = _mm256_and_pd(
+            _mm256_cmp_pd(vx, _mm256_set1_pd(-708.0), _CMP_GE_OQ), _mm256_cmp_pd(vx, _mm256_set1_pd(709.0), _CMP_LE_OQ)
+        );
+        if (_mm256_movemask_pd(ok) == 0xF)
+        {
+            return accurate_exp_core_avx2_f64(vx);
+        }
+        alignas(32) std::array<double, 4U> tmp{};
+        _mm256_store_pd(tmp.data(), vx);
+        for (double& val : tmp)
+        {
+            val = accurate_exp_f64(val);
+        }
+        return _mm256_load_pd(tmp.data());
+    }
+
+    /// @brief Evaluates `<0.55 ULP` `exp(x)` on two AVX2 binary64 vectors cleanly preserving scalar bitwise identity.
+    /// @param[in] vx0 First packed binary64 vector.
+    /// @param[in] vx1 Second packed binary64 vector.
+    /// @param[out] out0 Exponentials corresponding to `vx0`.
+    /// @param[out] out1 Exponentials corresponding to `vx1`.
+    inline void accurate_exp_nonpos_avx2_f64_x2(__m256d vx0, __m256d vx1, __m256d& out0, __m256d& out1) noexcept
+    {
+        const __m256d vmin = _mm256_set1_pd(-708.0);
+        const __m256d vmax = _mm256_set1_pd(709.0);
+        const __m256d ok0 = _mm256_and_pd(_mm256_cmp_pd(vx0, vmin, _CMP_GE_OQ), _mm256_cmp_pd(vx0, vmax, _CMP_LE_OQ));
+        const __m256d ok1 = _mm256_and_pd(_mm256_cmp_pd(vx1, vmin, _CMP_GE_OQ), _mm256_cmp_pd(vx1, vmax, _CMP_LE_OQ));
+        if ((_mm256_movemask_pd(ok0) & _mm256_movemask_pd(ok1)) == 0xF)
+        {
+            out0 = accurate_exp_core_avx2_f64(vx0);
+            out1 = accurate_exp_core_avx2_f64(vx1);
+            return;
+        }
+        out0 = accurate_exp_nonpos_avx2_f64(vx0);
+        out1 = accurate_exp_nonpos_avx2_f64(vx1);
+    }
+
+    /// @brief Evaluates `<0.55 ULP` `exp(x)` on eight binary32 lanes in AVX2 via promoted binary64 math.
+    /// @param[in] vx Eight packed binary32 exponents.
+    /// @return Eight packed exponentials matching `accurate_exp_f32` bit-for-bit.
+    [[nodiscard]] inline __m256 accurate_exp_nonpos_avx2_f32(__m256 vx) noexcept
+    {
+        const __m256 ok = _mm256_and_ps(
+            _mm256_cmp_ps(vx, _mm256_set1_ps(-104.0F), _CMP_GE_OQ),
+            _mm256_cmp_ps(vx, _mm256_set1_ps(88.722839F), _CMP_LE_OQ)
+        );
+        if (_mm256_movemask_ps(ok) == 0xFF)
+        {
+            const __m128 lo_ps = _mm256_castps256_ps128(vx);
+            const __m128 hi_ps = _mm256_extractf128_ps(vx, 1);
+            const __m256d lo_pd = accurate_exp_core_avx2_f64(_mm256_cvtps_pd(lo_ps));
+            const __m256d hi_pd = accurate_exp_core_avx2_f64(_mm256_cvtps_pd(hi_ps));
+            return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(lo_pd)), _mm256_cvtpd_ps(hi_pd), 1);
+        }
+        alignas(32) std::array<float, 8U> tmp{};
+        _mm256_store_ps(tmp.data(), vx);
+        for (float& val : tmp)
+        {
+            val = accurate_exp_f32(val);
+        }
+        return _mm256_load_ps(tmp.data());
+    }
+
+    /// @brief Evaluates `<0.55 ULP` `exp(x)` on two AVX2 binary32 vectors cleanly preserving scalar bitwise identity.
+    /// @param[in] vx0 First packed binary32 vector.
+    /// @param[in] vx1 Second packed binary32 vector.
+    /// @param[out] out0 Exponentials corresponding to `vx0`.
+    /// @param[out] out1 Exponentials corresponding to `vx1`.
+    inline void accurate_exp_nonpos_avx2_f32_x2(__m256 vx0, __m256 vx1, __m256& out0, __m256& out1) noexcept
+    {
+        out0 = accurate_exp_nonpos_avx2_f32(vx0);
+        out1 = accurate_exp_nonpos_avx2_f32(vx1);
+    }
 #endif
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -501,6 +692,110 @@ namespace cxxgpr::detail
 
         const __m128i vexp_bits = _mm_slli_epi32(_mm_add_epi32(_mm_castps_si128(vd_int), v127), 23);
         return _mm_and_ps(_mm_mul_ps(vp, _mm_castsi128_ps(vexp_bits)), vmask);
+    }
+
+    /// @brief Computes `a * b + c` across two SSE2 binary64 lanes matching active FMA contraction.
+    /// @param[in] a First multiplicand vector.
+    /// @param[in] b Second multiplicand vector.
+    /// @param[in] c Addend vector.
+    /// @return Lane-wise `a * b + c`.
+    [[nodiscard]] inline __m128d simd_fmadd_sse2_pd(__m128d a, __m128d b, __m128d c) noexcept
+    {
+#    if ((defined(__AVX512F__) && defined(__AVX512DQ__)) || defined(__AVX2__)) \
+        && (defined(__FMA__) || defined(_MSC_VER))
+        return _mm_fmadd_pd(a, b, c);
+#    else
+        return _mm_add_pd(_mm_mul_pd(a, b), c);
+#    endif
+    }
+
+    /// @brief Computes `c - a * b` across two SSE2 binary64 lanes matching active FMA contraction.
+    /// @param[in] a First multiplicand vector.
+    /// @param[in] b Second multiplicand vector.
+    /// @param[in] c Minuend vector.
+    /// @return Lane-wise `c - a * b`.
+    [[nodiscard]] inline __m128d simd_fnmadd_sse2_pd(__m128d a, __m128d b, __m128d c) noexcept
+    {
+#    if ((defined(__AVX512F__) && defined(__AVX512DQ__)) || defined(__AVX2__)) \
+        && (defined(__FMA__) || defined(_MSC_VER))
+        return _mm_fnmadd_pd(a, b, c);
+#    else
+        return _mm_sub_pd(c, _mm_mul_pd(a, b));
+#    endif
+    }
+
+    /// @brief Evaluates `<0.55 ULP` compensated degree-6 `exp(x)` on two binary64 lanes finite in `[-708, 709]`.
+    /// @param[in] vx Two packed binary64 exponents in `[-708.0, 709.0]`.
+    /// @return Two packed exponentials matching `accurate_exp_f64` bit-for-bit.
+    [[nodiscard]] inline __m128d accurate_exp_core_sse2_f64(__m128d vx) noexcept
+    {
+        const __m128d v64ln2 = _mm_set1_pd(k_acc_exp_64_over_ln2);
+        const __m128d vmagic = _mm_set1_pd(k_acc_exp_magic);
+        const __m128d vhi = _mm_set1_pd(k_acc_exp_ln2_64_hi);
+        const __m128d vmid = _mm_set1_pd(k_acc_exp_ln2_64_mid);
+        const __m128d vlo = _mm_set1_pd(k_acc_exp_ln2_64_lo);
+        const __m128i vnot63 = _mm_set1_epi64x(~63LL);
+
+        const __m128d vd = simd_fmadd_sse2_pd(vx, v64ln2, vmagic);
+        const __m128i ki = _mm_castpd_si128(vd);
+        const __m128d kf = _mm_sub_pd(vd, vmagic);
+        const __m128d r = simd_fnmadd_sse2_pd(kf, vlo, simd_fnmadd_sse2_pd(kf, vmid, simd_fnmadd_sse2_pd(kf, vhi, vx)));
+        const __m128d r2 = _mm_mul_pd(r, r);
+        const __m128d r4 = _mm_mul_pd(r2, r2);
+        const __m128d p12 = simd_fmadd_sse2_pd(_mm_set1_pd(0.5), r, _mm_set1_pd(1.0));
+        const __m128d p34 = simd_fmadd_sse2_pd(_mm_set1_pd(1.0 / 24.0), r, _mm_set1_pd(1.0 / 6.0));
+        const __m128d p56 = simd_fmadd_sse2_pd(_mm_set1_pd(1.0 / 720.0), r, _mm_set1_pd(1.0 / 120.0));
+        const __m128d p14 = simd_fmadd_sse2_pd(p34, r2, p12);
+        const __m128d p16 = simd_fmadd_sse2_pd(p56, r4, p14);
+        const __m128d poly = _mm_mul_pd(r, p16);
+        alignas(16) std::array<std::uint64_t, 2U> k_lanes{};
+        _mm_store_si128(reinterpret_cast<__m128i*>(k_lanes.data()), ki);
+        const std::size_t j0 = static_cast<std::size_t>(k_lanes[0] & 63ULL);
+        const std::size_t j1 = static_cast<std::size_t>(k_lanes[1] & 63ULL);
+        const __m128d th = _mm_set_pd(k_acc_exp_hi_table[j1], k_acc_exp_hi_table[j0]);
+        const __m128d tl = _mm_set_pd(k_acc_exp_lo_table[j1], k_acc_exp_lo_table[j0]);
+        const __m128d res = _mm_add_pd(th, simd_fmadd_sse2_pd(th, poly, tl));
+        const __m128d scale = _mm_castsi128_pd(_mm_slli_epi64(_mm_and_si128(ki, vnot63), 46));
+        return _mm_mul_pd(res, scale);
+    }
+
+    /// @brief Evaluates `<0.55 ULP` `exp(x)` on two binary64 lanes in SSE2 with bitwise scalar parity on extremes.
+    /// @param[in] vx Two packed binary64 exponents.
+    /// @return Two packed exponentials matching `accurate_exp_f64` bit-for-bit.
+    [[nodiscard]] inline __m128d accurate_exp_nonpos_sse2_f64(__m128d vx) noexcept
+    {
+        const __m128d ok = _mm_and_pd(_mm_cmpge_pd(vx, _mm_set1_pd(-708.0)), _mm_cmple_pd(vx, _mm_set1_pd(709.0)));
+        if (_mm_movemask_pd(ok) == 0x3)
+        {
+            return accurate_exp_core_sse2_f64(vx);
+        }
+        alignas(16) std::array<double, 2U> tmp{};
+        _mm_store_pd(tmp.data(), vx);
+        tmp[0] = accurate_exp_f64(tmp[0]);
+        tmp[1] = accurate_exp_f64(tmp[1]);
+        return _mm_load_pd(tmp.data());
+    }
+
+    /// @brief Evaluates `<0.55 ULP` `exp(x)` on four binary32 lanes in SSE2 via promoted binary64 math.
+    /// @param[in] vx Four packed binary32 exponents.
+    /// @return Four packed exponentials matching `accurate_exp_f32` bit-for-bit.
+    [[nodiscard]] inline __m128 accurate_exp_nonpos_sse2_f32(__m128 vx) noexcept
+    {
+        const __m128 ok = _mm_and_ps(_mm_cmpge_ps(vx, _mm_set1_ps(-104.0F)), _mm_cmple_ps(vx, _mm_set1_ps(88.722839F)));
+        if (_mm_movemask_ps(ok) == 0xF)
+        {
+            const __m128d lo_pd = accurate_exp_core_sse2_f64(_mm_cvtps_pd(vx));
+            const __m128 hi_ps = _mm_movehl_ps(vx, vx);
+            const __m128d hi_pd = accurate_exp_core_sse2_f64(_mm_cvtps_pd(hi_ps));
+            return _mm_movelh_ps(_mm_cvtpd_ps(lo_pd), _mm_cvtpd_ps(hi_pd));
+        }
+        alignas(16) std::array<float, 4U> tmp{};
+        _mm_store_ps(tmp.data(), vx);
+        for (float& val : tmp)
+        {
+            val = accurate_exp_f32(val);
+        }
+        return _mm_load_ps(tmp.data());
     }
 #endif
 
@@ -921,27 +1216,15 @@ namespace cxxgpr::detail
         axpy_slice(dst, x, x_ref, len);
     }
 
-    /// @brief Evaluates `out[k] = exp(neg_scale * max(out[k], 0))` in place across a contiguous slice.
-    /// @details Dispatches outside the inner loop on `exp_mode`; under `KernelExp::FastApprox`, uses fused
-    /// inline AVX-512 / 2x-unrolled AVX2+FMA / SSE2 Estrin minimax exponential evaluation without branches or
-    /// libm calls.
+    /// @brief Shared SIMD+scalar exponential kernel evaluating `out[k] = exp(neg_scale * max(out[k], 0))` in place.
+    /// @tparam Accurate True for `<0.55 ULP` table+Estrin `KernelExp::Accurate`, false for 1-2 ULP `FastApprox`.
     /// @tparam T Storage floating-point scalar type (`double` or `float`).
     /// @param[in,out] buf Buffer containing non-negative values overwritten with kernel exponentials.
     /// @param[in] len Number of contiguous entries to transform.
     /// @param[in] neg_scale Non-positive multiplier applied before exponentiation (e.g., `-0.5 / ell^2`).
-    /// @param[in] exp_mode Exponential evaluation backend (`Accurate` or `FastApprox`).
-    template <KernelScalarConcept T>
-    inline void exp_scaled_nonpos_in_place(T* buf, std::size_t len, T neg_scale, KernelExp exp_mode) noexcept
+    template <bool Accurate, KernelScalarConcept T>
+    inline void exp_scaled_nonpos_impl(T* buf, std::size_t len, T neg_scale) noexcept
     {
-        if (exp_mode == KernelExp::Accurate)
-        {
-            for (std::size_t k = 0U; k < len; ++k)
-            {
-                const T d = buf[k] < T{0} ? T{0} : buf[k];
-                buf[k] = std::exp(d * neg_scale);
-            }
-            return;
-        }
         std::size_t k = 0U;
         if constexpr (std::same_as<T, double>)
         {
@@ -953,7 +1236,15 @@ namespace cxxgpr::detail
                 for (; k + 8U <= len; k += 8U)
                 {
                     const __m512d vd = _mm512_max_pd(vzero, _mm512_loadu_pd(buf + k));
-                    _mm512_storeu_pd(buf + k, fast_exp_nonpos_avx512_f64(_mm512_mul_pd(vd, vscale_in)));
+                    const __m512d arg = _mm512_mul_pd(vd, vscale_in);
+                    if constexpr (Accurate)
+                    {
+                        _mm512_storeu_pd(buf + k, accurate_exp_nonpos_avx512_f64(arg));
+                    }
+                    else
+                    {
+                        _mm512_storeu_pd(buf + k, fast_exp_nonpos_avx512_f64(arg));
+                    }
                 }
             }
 #endif
@@ -968,14 +1259,33 @@ namespace cxxgpr::detail
                     const __m256d vd1 = _mm256_max_pd(vzero, _mm256_loadu_pd(buf + k + 4U));
                     __m256d vo0{};
                     __m256d vo1{};
-                    fast_exp_nonpos_avx2_f64_x2(_mm256_mul_pd(vd0, vscale_in), _mm256_mul_pd(vd1, vscale_in), vo0, vo1);
+                    if constexpr (Accurate)
+                    {
+                        accurate_exp_nonpos_avx2_f64_x2(
+                            _mm256_mul_pd(vd0, vscale_in), _mm256_mul_pd(vd1, vscale_in), vo0, vo1
+                        );
+                    }
+                    else
+                    {
+                        fast_exp_nonpos_avx2_f64_x2(
+                            _mm256_mul_pd(vd0, vscale_in), _mm256_mul_pd(vd1, vscale_in), vo0, vo1
+                        );
+                    }
                     _mm256_storeu_pd(buf + k, vo0);
                     _mm256_storeu_pd(buf + k + 4U, vo1);
                 }
                 for (; k + 4U <= len; k += 4U)
                 {
                     const __m256d vd = _mm256_max_pd(vzero, _mm256_loadu_pd(buf + k));
-                    _mm256_storeu_pd(buf + k, fast_exp_nonpos_avx2_f64(_mm256_mul_pd(vd, vscale_in)));
+                    const __m256d arg = _mm256_mul_pd(vd, vscale_in);
+                    if constexpr (Accurate)
+                    {
+                        _mm256_storeu_pd(buf + k, accurate_exp_nonpos_avx2_f64(arg));
+                    }
+                    else
+                    {
+                        _mm256_storeu_pd(buf + k, fast_exp_nonpos_avx2_f64(arg));
+                    }
                 }
             }
 #endif
@@ -987,14 +1297,22 @@ namespace cxxgpr::detail
                 for (; k + 2U <= len; k += 2U)
                 {
                     const __m128d vd = _mm_max_pd(vzero, _mm_loadu_pd(buf + k));
-                    _mm_storeu_pd(buf + k, fast_exp_nonpos_sse2_f64(_mm_mul_pd(vd, vscale_in)));
+                    const __m128d arg = _mm_mul_pd(vd, vscale_in);
+                    if constexpr (Accurate)
+                    {
+                        _mm_storeu_pd(buf + k, accurate_exp_nonpos_sse2_f64(arg));
+                    }
+                    else
+                    {
+                        _mm_storeu_pd(buf + k, fast_exp_nonpos_sse2_f64(arg));
+                    }
                 }
             }
 #endif
             for (; k < len; ++k)
             {
                 const double d = buf[k] < 0.0 ? 0.0 : buf[k];
-                buf[k] = fast_exp_f64(d * neg_scale);
+                buf[k] = Accurate ? accurate_exp_f64(d * neg_scale) : fast_exp_f64(d * neg_scale);
             }
         }
         else
@@ -1007,7 +1325,15 @@ namespace cxxgpr::detail
                 for (; k + 16U <= len; k += 16U)
                 {
                     const __m512 vd = _mm512_max_ps(vzero, _mm512_loadu_ps(buf + k));
-                    _mm512_storeu_ps(buf + k, fast_exp_nonpos_avx512_f32(_mm512_mul_ps(vd, vscale_in)));
+                    const __m512 arg = _mm512_mul_ps(vd, vscale_in);
+                    if constexpr (Accurate)
+                    {
+                        _mm512_storeu_ps(buf + k, accurate_exp_nonpos_avx512_f32(arg));
+                    }
+                    else
+                    {
+                        _mm512_storeu_ps(buf + k, fast_exp_nonpos_avx512_f32(arg));
+                    }
                 }
             }
 #endif
@@ -1022,14 +1348,33 @@ namespace cxxgpr::detail
                     const __m256 vd1 = _mm256_max_ps(vzero, _mm256_loadu_ps(buf + k + 8U));
                     __m256 vo0{};
                     __m256 vo1{};
-                    fast_exp_nonpos_avx2_f32_x2(_mm256_mul_ps(vd0, vscale_in), _mm256_mul_ps(vd1, vscale_in), vo0, vo1);
+                    if constexpr (Accurate)
+                    {
+                        accurate_exp_nonpos_avx2_f32_x2(
+                            _mm256_mul_ps(vd0, vscale_in), _mm256_mul_ps(vd1, vscale_in), vo0, vo1
+                        );
+                    }
+                    else
+                    {
+                        fast_exp_nonpos_avx2_f32_x2(
+                            _mm256_mul_ps(vd0, vscale_in), _mm256_mul_ps(vd1, vscale_in), vo0, vo1
+                        );
+                    }
                     _mm256_storeu_ps(buf + k, vo0);
                     _mm256_storeu_ps(buf + k + 8U, vo1);
                 }
                 for (; k + 8U <= len; k += 8U)
                 {
                     const __m256 vd = _mm256_max_ps(vzero, _mm256_loadu_ps(buf + k));
-                    _mm256_storeu_ps(buf + k, fast_exp_nonpos_avx2_f32(_mm256_mul_ps(vd, vscale_in)));
+                    const __m256 arg = _mm256_mul_ps(vd, vscale_in);
+                    if constexpr (Accurate)
+                    {
+                        _mm256_storeu_ps(buf + k, accurate_exp_nonpos_avx2_f32(arg));
+                    }
+                    else
+                    {
+                        _mm256_storeu_ps(buf + k, fast_exp_nonpos_avx2_f32(arg));
+                    }
                 }
             }
 #endif
@@ -1041,26 +1386,54 @@ namespace cxxgpr::detail
                 for (; k + 4U <= len; k += 4U)
                 {
                     const __m128 vd = _mm_max_ps(vzero, _mm_loadu_ps(buf + k));
-                    _mm_storeu_ps(buf + k, fast_exp_nonpos_sse2_f32(_mm_mul_ps(vd, vscale_in)));
+                    const __m128 arg = _mm_mul_ps(vd, vscale_in);
+                    if constexpr (Accurate)
+                    {
+                        _mm_storeu_ps(buf + k, accurate_exp_nonpos_sse2_f32(arg));
+                    }
+                    else
+                    {
+                        _mm_storeu_ps(buf + k, fast_exp_nonpos_sse2_f32(arg));
+                    }
                 }
             }
 #endif
             for (; k < len; ++k)
             {
                 const float d = buf[k] < 0.0F ? 0.0F : buf[k];
-                buf[k] = fast_exp_f32(d * neg_scale);
+                buf[k] = Accurate ? accurate_exp_f32(d * neg_scale) : fast_exp_f32(d * neg_scale);
             }
         }
     }
 
-    /// @brief Evaluates radial Matern correlation `k(u)` over a squared-distance slice in FastApprox binary64 mode.
-    /// @details Fuses hardware `sqrt`, 2x-unrolled Estrin minimax `exp(-u)`, and polynomial multiplication in
-    /// registers.
+    /// @brief Evaluates `out[k] = exp(neg_scale * max(out[k], 0))` in place across a contiguous slice.
+    /// @details Dispatches outside the inner loop on `exp_mode`; both `Accurate` (<0.55 ULP) and `FastApprox`
+    /// (1-2 ULP) run fused inline AVX-512 / 2x-unrolled AVX2+FMA / SSE2 loops with identical scalar tail semantics.
+    /// @tparam T Storage floating-point scalar type (`double` or `float`).
+    /// @param[in,out] buf Buffer containing non-negative values overwritten with kernel exponentials.
+    /// @param[in] len Number of contiguous entries to transform.
+    /// @param[in] neg_scale Non-positive multiplier applied before exponentiation (e.g., `-0.5 / ell^2`).
+    /// @param[in] exp_mode Exponential evaluation backend (`Accurate` or `FastApprox`).
+    template <KernelScalarConcept T>
+    inline void exp_scaled_nonpos_in_place(T* buf, std::size_t len, T neg_scale, KernelExp exp_mode) noexcept
+    {
+        if (exp_mode == KernelExp::Accurate)
+        {
+            exp_scaled_nonpos_impl<true>(buf, len, neg_scale);
+            return;
+        }
+        exp_scaled_nonpos_impl<false>(buf, len, neg_scale);
+    }
+
+    /// @brief Evaluates radial Matern correlation `k(u)` over a squared-distance slice in binary64.
+    /// @details Fuses hardware `sqrt`, 2x-unrolled SIMD `exp(-u)`, and polynomial multiplication in registers.
+    /// @tparam Accurate True for `<0.55 ULP` `KernelExp::Accurate`, false for 1-2 ULP `FastApprox`.
     /// @param[in,out] buf Buffer containing non-negative `s^2` entries overwritten with Matern kernel values.
     /// @param[in] len Number of contiguous elements in `buf`.
     /// @param[in] scale_sq Positive Matern factor `2 * nu` (`1`, `3`, or `5`).
     /// @param[in] nu Matern smoothness parameter (`OneHalf`, `ThreeHalves`, or `FiveHalves`).
-    inline void matern_s2_fast_approx_f64(double* buf, std::size_t len, double scale_sq, MaternNu nu) noexcept
+    template <bool Accurate>
+    inline void matern_s2_simd_f64(double* buf, std::size_t len, double scale_sq, MaternNu nu) noexcept
     {
         std::size_t k = 0U;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
@@ -1076,7 +1449,10 @@ namespace cxxgpr::detail
                 {
                     const __m512d vu =
                         _mm512_sqrt_pd(_mm512_mul_pd(_mm512_max_pd(vzero, _mm512_loadu_pd(buf + k)), vc));
-                    _mm512_storeu_pd(buf + k, fast_exp_nonpos_avx512_f64(_mm512_sub_pd(vzero, vu)));
+                    const __m512d neg_u = _mm512_sub_pd(vzero, vu);
+                    const __m512d ve =
+                        Accurate ? accurate_exp_nonpos_avx512_f64(neg_u) : fast_exp_nonpos_avx512_f64(neg_u);
+                    _mm512_storeu_pd(buf + k, ve);
                 }
             }
             else if (nu == MaternNu::ThreeHalves)
@@ -1085,7 +1461,9 @@ namespace cxxgpr::detail
                 {
                     const __m512d vu =
                         _mm512_sqrt_pd(_mm512_mul_pd(_mm512_max_pd(vzero, _mm512_loadu_pd(buf + k)), vc));
-                    const __m512d ve = fast_exp_nonpos_avx512_f64(_mm512_sub_pd(vzero, vu));
+                    const __m512d neg_u = _mm512_sub_pd(vzero, vu);
+                    const __m512d ve =
+                        Accurate ? accurate_exp_nonpos_avx512_f64(neg_u) : fast_exp_nonpos_avx512_f64(neg_u);
                     const __mmask8 mask_nz = _mm512_cmp_pd_mask(ve, vzero, _CMP_NEQ_UQ);
                     _mm512_storeu_pd(buf + k, _mm512_maskz_mul_pd(mask_nz, _mm512_add_pd(vone, vu), ve));
                 }
@@ -1096,7 +1474,9 @@ namespace cxxgpr::detail
                 {
                     const __m512d vu2 = _mm512_mul_pd(_mm512_max_pd(vzero, _mm512_loadu_pd(buf + k)), vc);
                     const __m512d vu = _mm512_sqrt_pd(vu2);
-                    const __m512d ve = fast_exp_nonpos_avx512_f64(_mm512_sub_pd(vzero, vu));
+                    const __m512d neg_u = _mm512_sub_pd(vzero, vu);
+                    const __m512d ve =
+                        Accurate ? accurate_exp_nonpos_avx512_f64(neg_u) : fast_exp_nonpos_avx512_f64(neg_u);
                     const __mmask8 mask_nz = _mm512_cmp_pd_mask(ve, vzero, _CMP_NEQ_UQ);
                     const __m512d vpoly = simd_fmadd_pd(vu2, vinv3, _mm512_add_pd(vone, vu));
                     _mm512_storeu_pd(buf + k, _mm512_maskz_mul_pd(mask_nz, vpoly, ve));
@@ -1121,7 +1501,14 @@ namespace cxxgpr::detail
                         _mm256_sqrt_pd(_mm256_mul_pd(_mm256_max_pd(vzero, _mm256_loadu_pd(buf + k + 4U)), vc));
                     __m256d ve0{};
                     __m256d ve1{};
-                    fast_exp_nonpos_avx2_f64_x2(_mm256_sub_pd(vzero, vu0), _mm256_sub_pd(vzero, vu1), ve0, ve1);
+                    if constexpr (Accurate)
+                    {
+                        accurate_exp_nonpos_avx2_f64_x2(_mm256_sub_pd(vzero, vu0), _mm256_sub_pd(vzero, vu1), ve0, ve1);
+                    }
+                    else
+                    {
+                        fast_exp_nonpos_avx2_f64_x2(_mm256_sub_pd(vzero, vu0), _mm256_sub_pd(vzero, vu1), ve0, ve1);
+                    }
                     _mm256_storeu_pd(buf + k, ve0);
                     _mm256_storeu_pd(buf + k + 4U, ve1);
                 }
@@ -1129,7 +1516,9 @@ namespace cxxgpr::detail
                 {
                     const __m256d vu =
                         _mm256_sqrt_pd(_mm256_mul_pd(_mm256_max_pd(vzero, _mm256_loadu_pd(buf + k)), vc));
-                    _mm256_storeu_pd(buf + k, fast_exp_nonpos_avx2_f64(_mm256_sub_pd(vzero, vu)));
+                    const __m256d neg_u = _mm256_sub_pd(vzero, vu);
+                    const __m256d ve = Accurate ? accurate_exp_nonpos_avx2_f64(neg_u) : fast_exp_nonpos_avx2_f64(neg_u);
+                    _mm256_storeu_pd(buf + k, ve);
                 }
             }
             else if (nu == MaternNu::ThreeHalves)
@@ -1142,7 +1531,14 @@ namespace cxxgpr::detail
                         _mm256_sqrt_pd(_mm256_mul_pd(_mm256_max_pd(vzero, _mm256_loadu_pd(buf + k + 4U)), vc));
                     __m256d ve0{};
                     __m256d ve1{};
-                    fast_exp_nonpos_avx2_f64_x2(_mm256_sub_pd(vzero, vu0), _mm256_sub_pd(vzero, vu1), ve0, ve1);
+                    if constexpr (Accurate)
+                    {
+                        accurate_exp_nonpos_avx2_f64_x2(_mm256_sub_pd(vzero, vu0), _mm256_sub_pd(vzero, vu1), ve0, ve1);
+                    }
+                    else
+                    {
+                        fast_exp_nonpos_avx2_f64_x2(_mm256_sub_pd(vzero, vu0), _mm256_sub_pd(vzero, vu1), ve0, ve1);
+                    }
                     const __m256d nz0 = _mm256_cmp_pd(ve0, vzero, _CMP_NEQ_UQ);
                     const __m256d nz1 = _mm256_cmp_pd(ve1, vzero, _CMP_NEQ_UQ);
                     _mm256_storeu_pd(buf + k, _mm256_and_pd(_mm256_mul_pd(_mm256_add_pd(vone, vu0), ve0), nz0));
@@ -1152,7 +1548,8 @@ namespace cxxgpr::detail
                 {
                     const __m256d vu =
                         _mm256_sqrt_pd(_mm256_mul_pd(_mm256_max_pd(vzero, _mm256_loadu_pd(buf + k)), vc));
-                    const __m256d ve = fast_exp_nonpos_avx2_f64(_mm256_sub_pd(vzero, vu));
+                    const __m256d neg_u = _mm256_sub_pd(vzero, vu);
+                    const __m256d ve = Accurate ? accurate_exp_nonpos_avx2_f64(neg_u) : fast_exp_nonpos_avx2_f64(neg_u);
                     const __m256d nz = _mm256_cmp_pd(ve, vzero, _CMP_NEQ_UQ);
                     _mm256_storeu_pd(buf + k, _mm256_and_pd(_mm256_mul_pd(_mm256_add_pd(vone, vu), ve), nz));
                 }
@@ -1167,7 +1564,14 @@ namespace cxxgpr::detail
                         _mm256_sqrt_pd(_mm256_mul_pd(_mm256_max_pd(vzero, _mm256_loadu_pd(buf + k + 4U)), vc));
                     __m256d ve0{};
                     __m256d ve1{};
-                    fast_exp_nonpos_avx2_f64_x2(_mm256_sub_pd(vzero, vu0), _mm256_sub_pd(vzero, vu1), ve0, ve1);
+                    if constexpr (Accurate)
+                    {
+                        accurate_exp_nonpos_avx2_f64_x2(_mm256_sub_pd(vzero, vu0), _mm256_sub_pd(vzero, vu1), ve0, ve1);
+                    }
+                    else
+                    {
+                        fast_exp_nonpos_avx2_f64_x2(_mm256_sub_pd(vzero, vu0), _mm256_sub_pd(vzero, vu1), ve0, ve1);
+                    }
                     const __m256d nz0 = _mm256_cmp_pd(ve0, vzero, _CMP_NEQ_UQ);
                     const __m256d nz1 = _mm256_cmp_pd(ve1, vzero, _CMP_NEQ_UQ);
                     const __m256d poly0 = simd_fmadd_pd(_mm256_mul_pd(vu0, vu0), vinv3, _mm256_add_pd(vone, vu0));
@@ -1179,7 +1583,8 @@ namespace cxxgpr::detail
                 {
                     const __m256d vu2 = _mm256_mul_pd(_mm256_max_pd(vzero, _mm256_loadu_pd(buf + k)), vc);
                     const __m256d vu = _mm256_sqrt_pd(vu2);
-                    const __m256d ve = fast_exp_nonpos_avx2_f64(_mm256_sub_pd(vzero, vu));
+                    const __m256d neg_u = _mm256_sub_pd(vzero, vu);
+                    const __m256d ve = Accurate ? accurate_exp_nonpos_avx2_f64(neg_u) : fast_exp_nonpos_avx2_f64(neg_u);
                     const __m256d nz = _mm256_cmp_pd(ve, vzero, _CMP_NEQ_UQ);
                     const __m256d vpoly = simd_fmadd_pd(vu2, vinv3, _mm256_add_pd(vone, vu));
                     _mm256_storeu_pd(buf + k, _mm256_and_pd(_mm256_mul_pd(vpoly, ve), nz));
@@ -1199,7 +1604,9 @@ namespace cxxgpr::detail
                 for (; k + 2U <= len; k += 2U)
                 {
                     const __m128d vu = _mm_sqrt_pd(_mm_mul_pd(_mm_max_pd(vzero, _mm_loadu_pd(buf + k)), vc));
-                    _mm_storeu_pd(buf + k, fast_exp_nonpos_sse2_f64(_mm_sub_pd(vzero, vu)));
+                    const __m128d neg_u = _mm_sub_pd(vzero, vu);
+                    const __m128d ve = Accurate ? accurate_exp_nonpos_sse2_f64(neg_u) : fast_exp_nonpos_sse2_f64(neg_u);
+                    _mm_storeu_pd(buf + k, ve);
                 }
             }
             else if (nu == MaternNu::ThreeHalves)
@@ -1207,7 +1614,8 @@ namespace cxxgpr::detail
                 for (; k + 2U <= len; k += 2U)
                 {
                     const __m128d vu = _mm_sqrt_pd(_mm_mul_pd(_mm_max_pd(vzero, _mm_loadu_pd(buf + k)), vc));
-                    const __m128d ve = fast_exp_nonpos_sse2_f64(_mm_sub_pd(vzero, vu));
+                    const __m128d neg_u = _mm_sub_pd(vzero, vu);
+                    const __m128d ve = Accurate ? accurate_exp_nonpos_sse2_f64(neg_u) : fast_exp_nonpos_sse2_f64(neg_u);
                     const __m128d nz = _mm_cmpneq_pd(ve, vzero);
                     _mm_storeu_pd(buf + k, _mm_and_pd(_mm_mul_pd(_mm_add_pd(vone, vu), ve), nz));
                 }
@@ -1218,7 +1626,8 @@ namespace cxxgpr::detail
                 {
                     const __m128d vu2 = _mm_mul_pd(_mm_max_pd(vzero, _mm_loadu_pd(buf + k)), vc);
                     const __m128d vu = _mm_sqrt_pd(vu2);
-                    const __m128d ve = fast_exp_nonpos_sse2_f64(_mm_sub_pd(vzero, vu));
+                    const __m128d neg_u = _mm_sub_pd(vzero, vu);
+                    const __m128d ve = Accurate ? accurate_exp_nonpos_sse2_f64(neg_u) : fast_exp_nonpos_sse2_f64(neg_u);
                     const __m128d nz = _mm_cmpneq_pd(ve, vzero);
                     const __m128d vpoly = _mm_add_pd(_mm_add_pd(vone, vu), _mm_mul_pd(vu2, vinv3));
                     _mm_storeu_pd(buf + k, _mm_and_pd(_mm_mul_pd(vpoly, ve), nz));
@@ -1231,7 +1640,7 @@ namespace cxxgpr::detail
             const double raw = buf[k] < 0.0 ? 0.0 : buf[k];
             const double u2 = raw * scale_sq;
             const double u = std::sqrt(u2);
-            const double e = fast_exp_f64(-u);
+            const double e = Accurate ? accurate_exp_f64(-u) : fast_exp_f64(-u);
             if (nu == MaternNu::OneHalf)
             {
                 buf[k] = e;
@@ -1251,14 +1660,15 @@ namespace cxxgpr::detail
         }
     }
 
-    /// @brief Evaluates radial Matern correlation `k(u)` over a squared-distance slice in FastApprox binary32 mode.
-    /// @details Fuses hardware `sqrt`, 2x-unrolled Estrin minimax `exp(-u)`, and polynomial multiplication in
-    /// registers.
+    /// @brief Evaluates radial Matern correlation `k(u)` over a squared-distance slice in binary32.
+    /// @details Fuses hardware `sqrt`, 2x-unrolled SIMD `exp(-u)`, and polynomial multiplication in registers.
+    /// @tparam Accurate True for `<0.55 ULP` `KernelExp::Accurate`, false for 1-2 ULP `FastApprox`.
     /// @param[in,out] buf Buffer containing non-negative `s^2` entries overwritten with Matern kernel values.
     /// @param[in] len Number of contiguous elements in `buf`.
     /// @param[in] scale_sq Positive Matern factor `2 * nu` (`1`, `3`, or `5`).
     /// @param[in] nu Matern smoothness parameter (`OneHalf`, `ThreeHalves`, or `FiveHalves`).
-    inline void matern_s2_fast_approx_f32(float* buf, std::size_t len, float scale_sq, MaternNu nu) noexcept
+    template <bool Accurate>
+    inline void matern_s2_simd_f32(float* buf, std::size_t len, float scale_sq, MaternNu nu) noexcept
     {
         std::size_t k = 0U;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
@@ -1273,7 +1683,10 @@ namespace cxxgpr::detail
                 for (; k + 16U <= len; k += 16U)
                 {
                     const __m512 vu = _mm512_sqrt_ps(_mm512_mul_ps(_mm512_max_ps(vzero, _mm512_loadu_ps(buf + k)), vc));
-                    _mm512_storeu_ps(buf + k, fast_exp_nonpos_avx512_f32(_mm512_sub_ps(vzero, vu)));
+                    const __m512 neg_u = _mm512_sub_ps(vzero, vu);
+                    const __m512 ve =
+                        Accurate ? accurate_exp_nonpos_avx512_f32(neg_u) : fast_exp_nonpos_avx512_f32(neg_u);
+                    _mm512_storeu_ps(buf + k, ve);
                 }
             }
             else if (nu == MaternNu::ThreeHalves)
@@ -1281,7 +1694,9 @@ namespace cxxgpr::detail
                 for (; k + 16U <= len; k += 16U)
                 {
                     const __m512 vu = _mm512_sqrt_ps(_mm512_mul_ps(_mm512_max_ps(vzero, _mm512_loadu_ps(buf + k)), vc));
-                    const __m512 ve = fast_exp_nonpos_avx512_f32(_mm512_sub_ps(vzero, vu));
+                    const __m512 neg_u = _mm512_sub_ps(vzero, vu);
+                    const __m512 ve =
+                        Accurate ? accurate_exp_nonpos_avx512_f32(neg_u) : fast_exp_nonpos_avx512_f32(neg_u);
                     const __mmask16 mask_nz = _mm512_cmp_ps_mask(ve, vzero, _CMP_NEQ_UQ);
                     _mm512_storeu_ps(buf + k, _mm512_maskz_mul_ps(mask_nz, _mm512_add_ps(vone, vu), ve));
                 }
@@ -1292,7 +1707,9 @@ namespace cxxgpr::detail
                 {
                     const __m512 vu2 = _mm512_mul_ps(_mm512_max_ps(vzero, _mm512_loadu_ps(buf + k)), vc);
                     const __m512 vu = _mm512_sqrt_ps(vu2);
-                    const __m512 ve = fast_exp_nonpos_avx512_f32(_mm512_sub_ps(vzero, vu));
+                    const __m512 neg_u = _mm512_sub_ps(vzero, vu);
+                    const __m512 ve =
+                        Accurate ? accurate_exp_nonpos_avx512_f32(neg_u) : fast_exp_nonpos_avx512_f32(neg_u);
                     const __mmask16 mask_nz = _mm512_cmp_ps_mask(ve, vzero, _CMP_NEQ_UQ);
                     const __m512 vpoly = simd_fmadd_ps(vu2, vinv3, _mm512_add_ps(vone, vu));
                     _mm512_storeu_ps(buf + k, _mm512_maskz_mul_ps(mask_nz, vpoly, ve));
@@ -1317,14 +1734,23 @@ namespace cxxgpr::detail
                         _mm256_sqrt_ps(_mm256_mul_ps(_mm256_max_ps(vzero, _mm256_loadu_ps(buf + k + 8U)), vc));
                     __m256 ve0{};
                     __m256 ve1{};
-                    fast_exp_nonpos_avx2_f32_x2(_mm256_sub_ps(vzero, vu0), _mm256_sub_ps(vzero, vu1), ve0, ve1);
+                    if constexpr (Accurate)
+                    {
+                        accurate_exp_nonpos_avx2_f32_x2(_mm256_sub_ps(vzero, vu0), _mm256_sub_ps(vzero, vu1), ve0, ve1);
+                    }
+                    else
+                    {
+                        fast_exp_nonpos_avx2_f32_x2(_mm256_sub_ps(vzero, vu0), _mm256_sub_ps(vzero, vu1), ve0, ve1);
+                    }
                     _mm256_storeu_ps(buf + k, ve0);
                     _mm256_storeu_ps(buf + k + 8U, ve1);
                 }
                 for (; k + 8U <= len; k += 8U)
                 {
                     const __m256 vu = _mm256_sqrt_ps(_mm256_mul_ps(_mm256_max_ps(vzero, _mm256_loadu_ps(buf + k)), vc));
-                    _mm256_storeu_ps(buf + k, fast_exp_nonpos_avx2_f32(_mm256_sub_ps(vzero, vu)));
+                    const __m256 neg_u = _mm256_sub_ps(vzero, vu);
+                    const __m256 ve = Accurate ? accurate_exp_nonpos_avx2_f32(neg_u) : fast_exp_nonpos_avx2_f32(neg_u);
+                    _mm256_storeu_ps(buf + k, ve);
                 }
             }
             else if (nu == MaternNu::ThreeHalves)
@@ -1337,7 +1763,14 @@ namespace cxxgpr::detail
                         _mm256_sqrt_ps(_mm256_mul_ps(_mm256_max_ps(vzero, _mm256_loadu_ps(buf + k + 8U)), vc));
                     __m256 ve0{};
                     __m256 ve1{};
-                    fast_exp_nonpos_avx2_f32_x2(_mm256_sub_ps(vzero, vu0), _mm256_sub_ps(vzero, vu1), ve0, ve1);
+                    if constexpr (Accurate)
+                    {
+                        accurate_exp_nonpos_avx2_f32_x2(_mm256_sub_ps(vzero, vu0), _mm256_sub_ps(vzero, vu1), ve0, ve1);
+                    }
+                    else
+                    {
+                        fast_exp_nonpos_avx2_f32_x2(_mm256_sub_ps(vzero, vu0), _mm256_sub_ps(vzero, vu1), ve0, ve1);
+                    }
                     const __m256 nz0 = _mm256_cmp_ps(ve0, vzero, _CMP_NEQ_UQ);
                     const __m256 nz1 = _mm256_cmp_ps(ve1, vzero, _CMP_NEQ_UQ);
                     _mm256_storeu_ps(buf + k, _mm256_and_ps(_mm256_mul_ps(_mm256_add_ps(vone, vu0), ve0), nz0));
@@ -1346,7 +1779,8 @@ namespace cxxgpr::detail
                 for (; k + 8U <= len; k += 8U)
                 {
                     const __m256 vu = _mm256_sqrt_ps(_mm256_mul_ps(_mm256_max_ps(vzero, _mm256_loadu_ps(buf + k)), vc));
-                    const __m256 ve = fast_exp_nonpos_avx2_f32(_mm256_sub_ps(vzero, vu));
+                    const __m256 neg_u = _mm256_sub_ps(vzero, vu);
+                    const __m256 ve = Accurate ? accurate_exp_nonpos_avx2_f32(neg_u) : fast_exp_nonpos_avx2_f32(neg_u);
                     const __m256 nz = _mm256_cmp_ps(ve, vzero, _CMP_NEQ_UQ);
                     _mm256_storeu_ps(buf + k, _mm256_and_ps(_mm256_mul_ps(_mm256_add_ps(vone, vu), ve), nz));
                 }
@@ -1361,7 +1795,14 @@ namespace cxxgpr::detail
                         _mm256_sqrt_ps(_mm256_mul_ps(_mm256_max_ps(vzero, _mm256_loadu_ps(buf + k + 8U)), vc));
                     __m256 ve0{};
                     __m256 ve1{};
-                    fast_exp_nonpos_avx2_f32_x2(_mm256_sub_ps(vzero, vu0), _mm256_sub_ps(vzero, vu1), ve0, ve1);
+                    if constexpr (Accurate)
+                    {
+                        accurate_exp_nonpos_avx2_f32_x2(_mm256_sub_ps(vzero, vu0), _mm256_sub_ps(vzero, vu1), ve0, ve1);
+                    }
+                    else
+                    {
+                        fast_exp_nonpos_avx2_f32_x2(_mm256_sub_ps(vzero, vu0), _mm256_sub_ps(vzero, vu1), ve0, ve1);
+                    }
                     const __m256 nz0 = _mm256_cmp_ps(ve0, vzero, _CMP_NEQ_UQ);
                     const __m256 nz1 = _mm256_cmp_ps(ve1, vzero, _CMP_NEQ_UQ);
                     const __m256 poly0 = simd_fmadd_ps(_mm256_mul_ps(vu0, vu0), vinv3, _mm256_add_ps(vone, vu0));
@@ -1373,7 +1814,8 @@ namespace cxxgpr::detail
                 {
                     const __m256 vu2 = _mm256_mul_ps(_mm256_max_ps(vzero, _mm256_loadu_ps(buf + k)), vc);
                     const __m256 vu = _mm256_sqrt_ps(vu2);
-                    const __m256 ve = fast_exp_nonpos_avx2_f32(_mm256_sub_ps(vzero, vu));
+                    const __m256 neg_u = _mm256_sub_ps(vzero, vu);
+                    const __m256 ve = Accurate ? accurate_exp_nonpos_avx2_f32(neg_u) : fast_exp_nonpos_avx2_f32(neg_u);
                     const __m256 nz = _mm256_cmp_ps(ve, vzero, _CMP_NEQ_UQ);
                     const __m256 vpoly = simd_fmadd_ps(vu2, vinv3, _mm256_add_ps(vone, vu));
                     _mm256_storeu_ps(buf + k, _mm256_and_ps(_mm256_mul_ps(vpoly, ve), nz));
@@ -1393,7 +1835,9 @@ namespace cxxgpr::detail
                 for (; k + 4U <= len; k += 4U)
                 {
                     const __m128 vu = _mm_sqrt_ps(_mm_mul_ps(_mm_max_ps(vzero, _mm_loadu_ps(buf + k)), vc));
-                    _mm_storeu_ps(buf + k, fast_exp_nonpos_sse2_f32(_mm_sub_ps(vzero, vu)));
+                    const __m128 neg_u = _mm_sub_ps(vzero, vu);
+                    const __m128 ve = Accurate ? accurate_exp_nonpos_sse2_f32(neg_u) : fast_exp_nonpos_sse2_f32(neg_u);
+                    _mm_storeu_ps(buf + k, ve);
                 }
             }
             else if (nu == MaternNu::ThreeHalves)
@@ -1401,7 +1845,8 @@ namespace cxxgpr::detail
                 for (; k + 4U <= len; k += 4U)
                 {
                     const __m128 vu = _mm_sqrt_ps(_mm_mul_ps(_mm_max_ps(vzero, _mm_loadu_ps(buf + k)), vc));
-                    const __m128 ve = fast_exp_nonpos_sse2_f32(_mm_sub_ps(vzero, vu));
+                    const __m128 neg_u = _mm_sub_ps(vzero, vu);
+                    const __m128 ve = Accurate ? accurate_exp_nonpos_sse2_f32(neg_u) : fast_exp_nonpos_sse2_f32(neg_u);
                     const __m128 nz = _mm_cmpneq_ps(ve, vzero);
                     _mm_storeu_ps(buf + k, _mm_and_ps(_mm_mul_ps(_mm_add_ps(vone, vu), ve), nz));
                 }
@@ -1412,7 +1857,8 @@ namespace cxxgpr::detail
                 {
                     const __m128 vu2 = _mm_mul_ps(_mm_max_ps(vzero, _mm_loadu_ps(buf + k)), vc);
                     const __m128 vu = _mm_sqrt_ps(vu2);
-                    const __m128 ve = fast_exp_nonpos_sse2_f32(_mm_sub_ps(vzero, vu));
+                    const __m128 neg_u = _mm_sub_ps(vzero, vu);
+                    const __m128 ve = Accurate ? accurate_exp_nonpos_sse2_f32(neg_u) : fast_exp_nonpos_sse2_f32(neg_u);
                     const __m128 nz = _mm_cmpneq_ps(ve, vzero);
                     const __m128 vpoly = _mm_add_ps(_mm_add_ps(vone, vu), _mm_mul_ps(vu2, vinv3));
                     _mm_storeu_ps(buf + k, _mm_and_ps(_mm_mul_ps(vpoly, ve), nz));
@@ -1425,7 +1871,7 @@ namespace cxxgpr::detail
             const float raw = buf[k] < 0.0F ? 0.0F : buf[k];
             const float u2 = raw * scale_sq;
             const float u = std::sqrt(u2);
-            const float e = fast_exp_f32(-u);
+            const float e = Accurate ? accurate_exp_f32(-u) : fast_exp_f32(-u);
             if (nu == MaternNu::OneHalf)
             {
                 buf[k] = e;
@@ -1447,7 +1893,7 @@ namespace cxxgpr::detail
 
     /// @brief Evaluates the radial Matern correlation `k(u)` over a squared-distance buffer `buf` in place.
     /// @details Overwrites `buf[k]` (containing `s^2 >= 0`) with Matern `nu` evaluated at `u = sqrt(scale_sq * s^2)`,
-    /// using `std::exp` under `Accurate` and fused vectorized Estrin minimax evaluation under `FastApprox`.
+    /// using fused SIMD vector paths under both `<0.55 ULP` `Accurate` and 1-2 ULP `FastApprox`.
     /// @tparam T Storage floating-point scalar type (`double` or `float`).
     /// @param[in,out] buf Buffer containing non-negative `s^2` entries overwritten with Matern kernel values.
     /// @param[in] len Number of contiguous elements in `buf`.
@@ -1459,34 +1905,23 @@ namespace cxxgpr::detail
     {
         if (exp_mode == KernelExp::Accurate)
         {
-            for (std::size_t k = 0U; k < len; ++k)
+            if constexpr (std::same_as<T, double>)
             {
-                const T raw = buf[k] < T{0} ? T{0} : buf[k];
-                const T u2 = raw * scale_sq;
-                const T u = std::sqrt(u2);
-                const T e = std::exp(-u);
-                if (nu == MaternNu::OneHalf)
-                {
-                    buf[k] = e;
-                }
-                else if (nu == MaternNu::ThreeHalves)
-                {
-                    buf[k] = (e > T{0}) ? ((T{1} + u) * e) : T{0};
-                }
-                else
-                {
-                    buf[k] = (e > T{0}) ? ((T{1} + u + (u2 / T{3})) * e) : T{0};
-                }
+                matern_s2_simd_f64<true>(buf, len, scale_sq, nu);
+            }
+            else
+            {
+                matern_s2_simd_f32<true>(buf, len, scale_sq, nu);
             }
             return;
         }
         if constexpr (std::same_as<T, double>)
         {
-            matern_s2_fast_approx_f64(buf, len, scale_sq, nu);
+            matern_s2_simd_f64<false>(buf, len, scale_sq, nu);
         }
         else
         {
-            matern_s2_fast_approx_f32(buf, len, scale_sq, nu);
+            matern_s2_simd_f32<false>(buf, len, scale_sq, nu);
         }
     }
 

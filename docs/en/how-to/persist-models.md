@@ -11,7 +11,7 @@ Two free functions write a model. They take the fitted model, the target directo
 | Function | Writes | Load time | File size | Use it when |
 |---|---|---|---|---|
 | `save` | training data, hyperparameters, transforms | refactors the kernel matrix, $O(n^3)$ | small | you ship the model and can afford to refactor on load |
-| `save_with_factor` | the same, plus the Cholesky factor $L$ and the weights $\alpha$ | no refactorization; the double-precision factor is memory-mapped | about $n^2$ values more | you load often, or $n$ is large |
+| `save_with_factor` | the same, plus the packed Cholesky factor $L$ and the weights $\alpha$ | no refactorization; an RFP double-precision factor is memory-mapped | about $n(n+1)/2$ values more | you load often, or $n$ is large |
 
 ```{literalinclude} /../examples/persist_roundtrip.cpp
 :language: cpp
@@ -25,7 +25,7 @@ config.json: 1176 bytes
 model.safetensors: 5440 bytes
 ```
 
-The directory is created if it does not exist. After a successful save it contains exactly `config.json` and `model.safetensors`. The model in the example has 24 training points; the factor adds a $24 \times 24$ matrix of doubles, which is most of the 5440 bytes.
+The directory is created if it does not exist. After a successful save it contains exactly `config.json` and `model.safetensors`. `save_with_factor` writes `factor_layout: "rfp"` and stores the $n(n+1)/2$ packed lower-triangle scalars of the $24 \times 24$ factor as a 1D tensor, while `save` omits `factor_layout` (note that the legacy byte count shown above dates from dense $[n, n]$ output; RFP cuts factor storage roughly in half).
 
 Both functions work for every precision policy and every built-in kernel and transform. A model that contains a custom kernel or transform needs the registry argument; see {ref}`persist-models-custom`.
 
@@ -137,7 +137,7 @@ into_fitted<SinglePrecision> on a double model: persist failed (wrong_model): re
 
 ## Know when the factor is memory-mapped
 
-When a `DoublePrecision` model with `has_factor == true` is loaded, the factor $L$ is not copied: `has_mmap_factor()` is `true` and the operating system pages the data in on demand. That makes loading a large model almost instant and lets several processes share one copy. Single-precision and mixed-precision factors are stored as 32-bit floats and are copied into memory, so `has_mmap_factor()` is `false` for them, and so it is for models saved with `save`.
+When a `DoublePrecision` model with `has_factor == true` and `factor_layout: "rfp"` is loaded, the factor $L$ is not copied: `has_mmap_factor()` is `true` and the operating system pages the data in on demand. That makes loading a large model almost instant and lets several processes share one copy. Legacy checkpoints with `factor_layout: "dense"` (or an omitted `factor_layout` key and a 2D `[n, n]` tensor) still load cleanly by packing the lower triangle into owned RFP memory, so `has_mmap_factor()` is `false` for them. Single-precision and mixed-precision factors are stored as 32-bit floats and are copied into memory, so `has_mmap_factor()` is `false` for them, and so it is for models saved with `save`.
 
 The mapping lives as long as any copy of the `LoadedGpr` does: copies share the underlying data, and the file stays mapped until the last one is destroyed.
 

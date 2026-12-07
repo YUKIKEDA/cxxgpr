@@ -771,16 +771,16 @@ namespace cxxgpr::persist
     {
         const auto l_ref = model.l_factor();
         const std::size_t n = model.n_train();
-        // Bind the Cholesky factor span matching P::Storage (F64 vs F32).
+        // Bind the RFP Cholesky factor span matching P::Storage (F64 vs F32).
         std::span<const double> l_f64;
         std::span<const float> l_f32;
         if constexpr (std::same_as<typename P::Storage, double>)
         {
-            l_f64 = std::span<const double>(l_ref.data(), n * n);
+            l_f64 = l_ref.as_span();
         }
         else
         {
-            l_f32 = std::span<const float>(l_ref.data(), n * n);
+            l_f32 = l_ref.as_span();
         }
         // Bind the prediction weight span matching P::Refine (F64 vs F32).
         std::span<const double> alpha_f64;

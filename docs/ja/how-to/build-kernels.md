@@ -277,7 +277,7 @@ predict(3.75) = -0.571757 (sin = -0.571561)
 
 ### 葉のグラム行列を再利用する
 
-`apply_leaf_points` は 1 枚の葉だけを評価する。`apply_leaf_cached` は同じことを `DistanceCache` から行い、`apply_leaf_cached_incremental` は一部の長さスケールだけが変わったときに呼び出し側のパック済み ARD 行列を差分更新し、`apply_leaf_incremental` と `commit_leaf_ard_s2` はキャッシュあり・なしを統一しつつ非破壊な試行評価に対応する。`ard_leaf_count` と `ard_dims_per_leaf` は ARD の次元メタデータを返し、`leaf_index_for_param` は平坦なパラメータ添字から葉を引き、`combine_from_leaf_grams` は葉ごとの行列から合成後の行列を組み立て直す。
+`apply_leaf_points` は 1 枚の葉だけを評価する。`apply_leaf_cached` は同じことを `DistanceCache` から行い、`apply_leaf_cached_incremental` は一部の長さスケールだけが変わったときに呼び出し側のパック済み ARD 行列を差分更新し、`apply_leaf_incremental` と `commit_leaf_ard_s2`（RFP 格納向けには `CompiledKernel::commit_leaf_ard_s2_rfp`）はキャッシュあり・なしを統一しつつ非破壊な試行評価に対応する。`ard_leaf_count` と `ard_dims_per_leaf` は ARD の次元メタデータを返し、`leaf_index_for_param` は平坦なパラメータ添字から葉を引き、`combine_from_leaf_grams` は葉ごとの行列から合成後の行列を組み立て直す。
 
 ```{literalinclude} /../examples/kernel_composition.cpp
 :language: cpp

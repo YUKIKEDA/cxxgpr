@@ -24,9 +24,10 @@
 #include <variant>
 #include <vector>
 
-#include "gpr/mixed_krylov.hpp"
+#include "gpr/mixed_refine.hpp"
 #include "gpr/refine_constants.hpp"
 #include "linalg/factor_validation.hpp"
+#include "linalg/rfp.hpp"
 #include "workspace/predict_diagonal.hpp"
 #include "workspace/sample_draws.hpp"
 
@@ -76,8 +77,8 @@ namespace cxxgpr::detail
                 // Preallocate per-leaf kernel caches only when incremental updates can retain matrices across steps.
                 if (enable_leaf_cache_)
                 {
-                    (void)leaf_cache_.resize(kernel_.num_leaves(), x_train_.rows(), kernel_.ard_dims_per_leaf());
-                    leaf_gram_views_.resize(kernel_.num_leaves(), MatrixRef<Storage>{});
+                    (void)leaf_cache_.resize_rfp(kernel_.num_leaves(), x_train_.rows(), kernel_.ard_dims_per_leaf());
+                    leaf_gram_views_.resize(kernel_.num_leaves(), RfpRef<Storage>{});
                 }
             }
 
@@ -141,10 +142,16 @@ namespace cxxgpr::detail
 
                 // Populate DistanceCache (when Cached) and prime LeafCache + ARD s^2 baseline in one pass.
                 const std::size_t n = x_train_.rows();
-                if (buffers_.core.nested.depth() < kernel_.nested_depth() || buffers_.core.nested.rows() < n
-                    || buffers_.core.nested.cols() < n)
+                if (buffers_.core.nested.rfp_depth() < kernel_.nested_depth()
+                    || buffers_.core.nested.rfp_stride() < rfp_size(n))
                 {
-                    buffers_.core.nested.resize(kernel_.nested_depth(), n, n);
+                    buffers_.core.nested.resize_rfp(kernel_.nested_depth(), n);
+                }
+                if (kernel_.has_custom_leaf()
+                    && (buffers_.core.nested.depth() < 2U || buffers_.core.nested.rows() < n
+                        || buffers_.core.nested.cols() < n))
+                {
+                    buffers_.core.nested.resize(2U, n, n);
                 }
                 if (buffers_.dist.has_value())
                 {
@@ -164,8 +171,8 @@ namespace cxxgpr::detail
                 }
                 const DistanceCache<Storage>* dist_ptr = buffers_.dist.has_value() ? &(*buffers_.dist) : nullptr;
                 if (auto primed = leaf_cache_.prime(
-                        kernel_, x_train_, dist_ptr, params, buffers_.core.k_mut(), Triangle::Lower,
-                        buffers_.core.exp_mut(), buffers_.core.nested
+                        kernel_, x_train_, dist_ptr, params, buffers_.core.k_mut(), buffers_.core.exp_mut(),
+                        buffers_.core.nested
                     );
                     !primed.has_value())
                 {
@@ -201,7 +208,7 @@ namespace cxxgpr::detail
                 // Recompute only affected kernel leaves as a non-destructive trial into buffers_.core.k_mut().
                 const DistanceCache<Storage>* dist_ptr = buffers_.dist.has_value() ? &(*buffers_.dist) : nullptr;
                 auto inc = leaf_cache_.evaluate_incremental(
-                    kernel_, x_train_, dist_ptr, params, changed_indices, dim(), buffers_.core.k_mut(), Triangle::Lower,
+                    kernel_, x_train_, dist_ptr, params, changed_indices, dim(), buffers_.core.k_mut(),
                     buffers_.core.exp_mut(), buffers_.core.nested, false
                 );
                 if (!inc.has_value())
@@ -350,17 +357,16 @@ namespace cxxgpr::detail
             {
                 for (std::size_t i = 0U; i < leaf_gram_views_.size(); ++i)
                 {
-                    leaf_gram_views_[i] = leaf_cache_.leaf_gram(i);
+                    leaf_gram_views_[i] = leaf_cache_.leaf_gram_rfp(i);
                 }
                 return kernel_.combine_from_leaf_grams(
-                    leaf_gram_views_, buffers_.core.k_mut(), Triangle::Lower, buffers_.core.exp_mut(),
-                    buffers_.core.nested
+                    leaf_gram_views_, buffers_.core.k_mut(), buffers_.core.exp_mut(), buffers_.core.nested
                 );
             }
 
             /// @brief Adds observation noise, factors L with jitter, solves alpha, and computes negative MLL from K.
             /// @tparam RebuildKFn Callable reassembling clean `K` into `k_mut()` if unjittered Cholesky fails.
-            /// @param[in] params Hyperparameter vector corresponding to the lower triangle assembled in `k_mut()`.
+            /// @param[in] params Hyperparameter vector corresponding to the RFP matrix assembled in `k_mut()`.
             /// @param[in] rebuild_k Zero-allocation callable restoring `K` on rare jitter escalation.
             /// @return Negative marginal log-likelihood scalar, or GprError on factorization or solve failure.
             template <typename RebuildKFn>
@@ -370,7 +376,7 @@ namespace cxxgpr::detail
             {
                 const std::size_t n = x_train_.rows();
                 const auto noise_var = static_cast<Storage>(likelihood_.noise_variance());
-                if (auto diag = linalg::add_to_diag(buffers_.core.k_mut(), noise_var); !diag.has_value())
+                if (auto diag = linalg::rfp::rfp_add_to_diag(buffers_.core.k_mut(), noise_var); !diag.has_value())
                 {
                     return std::unexpected(std::move(diag).error());
                 }
@@ -380,9 +386,9 @@ namespace cxxgpr::detail
                     {
                         return ok;
                     }
-                    return linalg::add_to_diag(buffers_.core.k_mut(), noise_var);
+                    return linalg::rfp::rfp_add_to_diag(buffers_.core.k_mut(), noise_var);
                 };
-                auto jit = linalg::detail::factor_with_jitter_hysteresis(
+                auto jit = linalg::rfp::rfp_factor_with_jitter_hysteresis(
                     buffers_.core.k_mut(), buffers_.core.exp_mut(), buffers_.core.factor_jitter, jitter_,
                     CholeskyStage::Fit, rebuild_a
                 );
@@ -392,13 +398,14 @@ namespace cxxgpr::detail
                 }
 
                 std::ranges::copy(y_train_, buffers_.core.rhs.begin());
-                if (auto solve =
-                        linalg::solve_llt_in_place(buffers_.core.k_ref(), std::span<Storage>(buffers_.core.rhs));
+                if (auto solve = linalg::rfp::rfp_solve_llt_in_place(
+                        buffers_.core.k_ref(), std::span<Storage>(buffers_.core.rhs)
+                    );
                     !solve.has_value())
                 {
                     return std::unexpected(std::move(solve).error());
                 }
-                auto logdet = linalg::detail::log_det_from_l(
+                auto logdet = linalg::rfp::rfp_log_det_from_l(
                     buffers_.core.k_ref(), linalg::detail::FactorValidation::AlreadyValidated
                 );
                 if (!logdet.has_value())
@@ -466,8 +473,8 @@ namespace cxxgpr::detail
             bool enable_leaf_cache_{false};
             /// @brief Per-leaf cached kernel blocks supporting incremental parameter evaluation.
             LeafCache<Storage> leaf_cache_;
-            /// @brief Scratch span table mirroring leaf_cache_.leaf_gram(i) for zero-allocation rebuilds.
-            std::vector<MatrixRef<Storage>> leaf_gram_views_;
+            /// @brief Scratch span table mirroring leaf_cache_.leaf_gram_rfp(i) for zero-allocation rebuilds.
+            std::vector<RfpRef<Storage>> leaf_gram_views_;
             /// @brief Pre-allocated parameter snapshot matching the last successful objective factorization.
             std::vector<double> last_factored_params_;
             /// @brief Cached negative marginal log-likelihood corresponding to last_factored_params_.
@@ -640,22 +647,22 @@ namespace cxxgpr::detail
             /// @param[in] x_f64 Double-precision transformed training features (n x d).
             /// @param[in] y_f64 Double-precision transformed training targets of length n.
             /// @param[in,out] l_f32 Mutable single-precision lower-triangular Cholesky factor L (n x n).
-            /// @param[in] a_f32_symm Symmetrized single-precision noisy system matrix A (used by PromoteStorage).
+            /// @param[in] a_f32_rfp Symmetrized single-precision noisy system matrix A in RFP (used by PromoteStorage).
             /// @param[in] diag_offset Combined observation noise variance and accepted jitter added to diagonal.
             GprRefineSystem(
                 const KernelSpec& spec,
                 KernelExp kernel_exp,
                 MatrixRef<double> x_f64,
                 std::span<const double> y_f64,
-                MatrixMut<float> l_f32,
-                MatrixRef<float> a_f32_symm,
+                RfpMut<float> l_f32,
+                RfpRef<float> a_f32_rfp,
                 double diag_offset
             ) :
                 kernel_f64_(CompiledKernel<double>::from_spec(spec)),
                 x_f64_(x_f64),
                 y_f64_(y_f64),
                 l_f32_(l_f32),
-                a_f32_(a_f32_symm),
+                a_f32_(a_f32_rfp),
                 diag_offset_(diag_offset),
                 r_f32_buf_(x_f64.rows(), 0.0F),
                 row_abs_buf_(x_f64.rows(), 0.0),
@@ -683,7 +690,7 @@ namespace cxxgpr::detail
             {
                 if constexpr (std::same_as<typename P::Residual, PromoteStorage>)
                 {
-                    return promoted_residual_into(a_f32_, w, y_f64_, r, row_abs_buf_, sum_buf_);
+                    return linalg::rfp::rfp_promoted_residual_into(a_f32_, w, y_f64_, r, row_abs_buf_, sum_buf_);
                 }
                 else
                 {
@@ -715,8 +722,8 @@ namespace cxxgpr::detail
                 );
             }
 
-            /// @brief Applies scaled float Cholesky preconditioning z = (L_f32 L_f32^T)^{-1} r.
-            /// @param[in] r Input residual or Krylov vector of length n.
+            /// @brief Applies scaled float RFP Cholesky preconditioning z = (L_f32 L_f32^T)^{-1} r.
+            /// @param[in] r Input residual vector of length n.
             /// @param[out] z Output preconditioned double vector of length n.
             /// @return Empty expected on success, or GprError on solve failure or non-finite values.
             [[nodiscard]] std::expected<void, GprError> apply_preconditioner(
@@ -737,7 +744,7 @@ namespace cxxgpr::detail
                 {
                     r_f32_buf_[i] = static_cast<float>(r[i]);
                 }
-                if (auto solve = linalg::solve_llt_in_place(l_f32_.as_ref(), std::span<float>(r_f32_buf_));
+                if (auto solve = linalg::rfp::rfp_solve_llt_in_place(l_f32_.as_ref(), std::span<float>(r_f32_buf_));
                     !solve.has_value())
                 {
                     return solve;
@@ -796,48 +803,57 @@ namespace cxxgpr::detail
                 std::vector<double>{}.swap(diag_abs_);
 
                 const std::size_t n = x_f64_.rows();
-                std::vector<double> a_f64(n * n);
-                std::vector<double> scratch_f64(n * n);
-                auto nested = kernel_f64_.make_nested_buffers(n, n);
-                MatrixMut<double> a_mut(a_f64.data(), n, n, n);
-                MatrixMut<double> sc_mut(scratch_f64.data(), n, n, n);
+                auto rfp_len = checked_rfp_size(n);
+                if (!rfp_len.has_value())
+                {
+                    return std::unexpected(std::move(rfp_len).error());
+                }
+                std::vector<double> a_f64(*rfp_len);
+                std::vector<double> scratch_f64(*rfp_len);
+                auto nested = kernel_f64_.make_rfp_nested_buffers(n);
+                RfpMut<double> a_mut(a_f64.data(), n);
+                RfpMut<double> sc_mut(scratch_f64.data(), n);
 
-                if (auto ap = kernel_f64_.apply_points(x_f64_, a_mut, Triangle::Lower, sc_mut, nested); !ap.has_value())
+                if (auto ap = kernel_f64_.apply_points(x_f64_, a_mut, sc_mut, nested); !ap.has_value())
                 {
                     return ap;
                 }
-                if (auto dg = linalg::add_to_diag(a_mut, diag_offset_); !dg.has_value())
+                std::vector<double>{}.swap(scratch_f64);
+                nested = NestedBuffers<double>{};
+                if (auto dg = linalg::rfp::rfp_add_to_diag(a_mut, diag_offset_); !dg.has_value())
                 {
                     return dg;
                 }
-                if (auto ch = linalg::cholesky_lower_in_place(a_mut, CholeskyStage::Fit); !ch.has_value())
+                const double max_diag_a = stage_a_f32_from_f64(a_mut.as_ref(), l_f32_);
+                if (auto ch = linalg::rfp::rfp_cholesky_in_place(a_mut, CholeskyStage::Fit); !ch.has_value())
                 {
                     return ch;
                 }
                 std::ranges::copy(y_f64_, w.begin());
-                if (auto sv = linalg::solve_llt_in_place(a_mut.as_ref(), w); !sv.has_value())
+                if (auto sv = linalg::rfp::rfp_solve_llt_in_place(a_mut.as_ref(), w); !sv.has_value())
                 {
                     return sv;
                 }
-
-                // Refresh l_f32_ lower triangle from the true double Cholesky factor so L and alpha remain consistent.
-                for (std::size_t col = 0; col < n; ++col)
+                auto logdet =
+                    linalg::rfp::rfp_log_det_from_l(a_mut.as_ref(), linalg::detail::FactorValidation::AlreadyValidated);
+                if (!logdet.has_value())
                 {
-                    const auto diag = static_cast<float>(a_mut(col, col));
-                    l_f32_(col, col) = (std::isfinite(diag) && diag > 0.0F) ? diag : std::numeric_limits<float>::min();
-                    for (std::size_t row = col + 1U; row < n; ++row)
-                    {
-                        const auto val = static_cast<float>(a_mut(row, col));
-                        l_f32_(row, col) = std::isfinite(val) ? val : 0.0F;
-                    }
+                    return std::unexpected(std::move(logdet).error());
                 }
+                fallback_logdet_ = *logdet;
+
+                refresh_f32_rfp_from_fallback(a_f64, max_diag_a, l_f32_);
                 used_f64_fallback_ = true;
                 return {};
             }
 
-            /// @brief Returns true when fallback() succeeded with a full double-precision Cholesky solve.
+            /// @brief Returns true when fallback() updated w and l_f32_ from double RFP Cholesky.
             /// @return True iff fallback() completed during this refinement session.
             [[nodiscard]] bool used_f64_fallback() const noexcept { return used_f64_fallback_; }
+
+            /// @brief Returns the exact double log|A| computed inside fallback(), when available.
+            /// @return Cached double-precision log-determinant or std::nullopt if fallback did not run.
+            [[nodiscard]] const std::optional<double>& fallback_logdet() const noexcept { return fallback_logdet_; }
 
         private:
             /// @brief Double-precision compiled kernel for blocked residual evaluation and fallback solves.
@@ -846,10 +862,10 @@ namespace cxxgpr::detail
             MatrixRef<double> x_f64_;
             /// @brief Double-precision transformed training targets of length n.
             std::span<const double> y_f64_;
-            /// @brief Mutable single-precision Cholesky factor L_f32 retained from the final fit factorization.
-            MatrixMut<float> l_f32_;
-            /// @brief Symmetrized float noisy Gram matrix A_f32 used when P::Residual is PromoteStorage.
-            MatrixRef<float> a_f32_;
+            /// @brief Mutable single-precision RFP Cholesky factor L_f32 retained from the final fit factorization.
+            RfpMut<float> l_f32_;
+            /// @brief Float RFP noisy Gram matrix A_f32 used when P::Residual is PromoteStorage.
+            RfpRef<float> a_f32_;
             /// @brief Combined noise variance and accepted jitter added along the diagonal.
             double diag_offset_{0.0};
             /// @brief Reusable single-precision residual buffer for triangular L_f32 solves.
@@ -878,32 +894,46 @@ namespace cxxgpr::detail
             std::vector<double> scratch_block_;
             /// @brief Reusable double-precision nested evaluation buffers for blocked matvecs.
             NestedBuffers<double> nested_;
-            /// @brief Set true once fallback() overwrote w and l_f32_ from double Cholesky.
+            /// @brief Set true once fallback() overwrote w and l_f32_ from double RFP Cholesky.
             bool used_f64_fallback_{false};
+            /// @brief Exact log|A| captured during double RFP fallback factorization.
+            std::optional<double> fallback_logdet_;
         };
 
-        /// @brief Computes negative log marginal likelihood from factor L and weights alpha in double targets.
-        /// @param[in] l_ref Lower-triangular Cholesky factor view of dimension n x n.
+        /// @brief Computes negative MLL from an already evaluated log-determinant and solved alpha.
+        /// @param[in] logdet Evaluated log-determinant log|A|.
         /// @param[in] y_f64 Transformed training targets in double precision.
-        /// @param[in] alpha Solved weights vector of length n in double precision.
-        /// @return Negative marginal log-likelihood scalar, or GprError if non-finite.
-        [[nodiscard]] std::expected<double, GprError> compute_mll_from_factor_and_alpha(
-            MatrixRef<float> l_ref, std::span<const double> y_f64, std::span<const double> alpha
+        /// @param[in] alpha Solved weight vector A^{-1} y in double precision.
+        /// @return Negative log marginal likelihood, or GprError if non-finite.
+        [[nodiscard]] std::expected<double, GprError> compute_mll_from_logdet_and_alpha(
+            double logdet, std::span<const double> y_f64, std::span<const double> alpha
         )
         {
-            auto logdet = linalg::log_det_from_l(l_ref);
-            if (!logdet.has_value())
-            {
-                return std::unexpected(std::move(logdet).error());
-            }
             const double y_alpha = dot_f64(y_f64, alpha);
             const double mll =
-                0.5 * (y_alpha + *logdet + (static_cast<double>(y_f64.size()) * std::log(2.0 * std::numbers::pi)));
+                0.5 * (y_alpha + logdet + (static_cast<double>(y_f64.size()) * std::log(2.0 * std::numbers::pi)));
             if (!std::isfinite(mll))
             {
                 return std::unexpected(GprError::non_finite_kernel_value());
             }
             return mll;
+        }
+
+        /// @brief Computes negative log marginal likelihood from RFP factor L and weights alpha in double targets.
+        /// @param[in] l_ref Normal lower RFP Cholesky factor view of order n.
+        /// @param[in] y_f64 Transformed training targets in double precision.
+        /// @param[in] alpha Solved weights vector of length n in double precision.
+        /// @return Negative marginal log-likelihood scalar, or GprError if non-finite.
+        [[nodiscard]] std::expected<double, GprError> compute_mll_from_factor_and_alpha(
+            RfpRef<float> l_ref, std::span<const double> y_f64, std::span<const double> alpha
+        )
+        {
+            auto logdet = linalg::rfp::rfp_log_det_from_l(l_ref);
+            if (!logdet.has_value())
+            {
+                return std::unexpected(std::move(logdet).error());
+            }
+            return compute_mll_from_logdet_and_alpha(*logdet, y_f64, alpha);
         }
 
         /// @brief Executes PromoteStorage iterative refinement starting from the float Cholesky solution.
@@ -947,26 +977,32 @@ namespace cxxgpr::detail
             std::vector<std::uint8_t>{}.swap(buffers.core.ard_s2_ready);
             buffers.core.hessian = HessianScratch<float>{};
             std::vector<float>{}.swap(buffers.core.rhs);
+            std::vector<float>{}.swap(buffers.core.kernel_scratch);
 
-            if (auto ks = buffers.core.ensure_kernel_scratch(); !ks.has_value())
+            auto rfp_len = checked_rfp_size(n);
+            if (!rfp_len.has_value())
             {
-                return std::unexpected(std::move(ks).error());
+                return std::unexpected(std::move(rfp_len).error());
             }
-            MatrixMut<float> a_f32_mut = buffers.core.exp_mut();
-            if (auto ap = kernel_f32.apply_points(
-                    x_f32, a_f32_mut, Triangle::Lower, buffers.core.kernel_scratch_mut(), buffers.core.nested
-                );
-                !ap.has_value())
+            buffers.core.nested.resize_rfp(kernel_f32.nested_depth(), n);
+            if (kernel_f32.has_custom_leaf())
             {
-                return ap;
+                buffers.core.nested.resize(2U, n, n);
             }
-            if (auto dg = linalg::add_to_diag(a_f32_mut, static_cast<float>(diag_offset)); !dg.has_value())
+            RfpMut<float> a_f32_mut = buffers.core.exp_mut();
+            {
+                std::vector<float> apply_scratch(*rfp_len);
+                RfpMut<float> sc_rfp(apply_scratch.data(), n);
+                if (auto ap = kernel_f32.apply_points(x_f32, a_f32_mut, sc_rfp, buffers.core.nested); !ap.has_value())
+                {
+                    return ap;
+                }
+            }
+            if (auto dg = linalg::rfp::rfp_add_to_diag(a_f32_mut, static_cast<float>(diag_offset)); !dg.has_value())
             {
                 return dg;
             }
-            symmetrize_lower(a_f32_mut);
-            const MatrixRef<float> a_f32_ref = a_f32_mut.as_ref();
-            std::vector<float>{}.swap(buffers.core.kernel_scratch);
+            const RfpRef<float> a_f32_ref = a_f32_mut.as_ref();
             buffers.core.nested = NestedBuffers<float>{};
 
             GprRefineSystem<P> sys(spec, kernel_exp, x_f64, y_f64, buffers.core.k_mut(), a_f32_ref, diag_offset);
@@ -980,8 +1016,8 @@ namespace cxxgpr::detail
             return {};
         }
 
-        /// @brief Factors and solves a MixedPrecision<ReevaluateKernel> system using preconditioner shifts and
-        /// restarted FGMRES-IR before resorting to double fallback or equation jitter.
+        /// @brief Factors and solves a MixedPrecision<ReevaluateKernel> system using Krylov-free stationary IR
+        /// with fast early fallback to direct double RFP Cholesky before advancing equation jitter.
         /// @tparam P Mixed-precision policy (ReevaluateKernel).
         /// @param[in] spec Fitted kernel specification compiled in double precision for refinement and fallback.
         /// @param[in] kernel_exp Exponential backend mode matching the fitted model.
@@ -994,7 +1030,7 @@ namespace cxxgpr::detail
         /// @param[in,out] buffers Training workspace buffers holding L_f32 and scratch matrices.
         /// @param[in] existing_unshifted_factor_ready True when buffers already hold valid j = 0 factor L and rhs.
         /// @param[out] out_alpha Output double-precision solved weights of length n.
-        /// @param[out] out_summary Output optional populated with refinement and Krylov diagnostics.
+        /// @param[out] out_summary Output optional populated with refinement diagnostics.
         /// @param[in,out] in_out_mll Negative marginal log-likelihood updated if re-factored or fallen back.
         /// @param[in] exact_jitter Optional fixed equation jitter bypassing j = 0 probing and retry escalation.
         /// @return Empty expected on success, or GprError if all retries and fallback fail.
@@ -1017,9 +1053,14 @@ namespace cxxgpr::detail
         )
         {
             const std::size_t n = x_f64.rows();
+            auto rfp_len = checked_rfp_size(n);
+            if (!rfp_len.has_value())
+            {
+                return std::unexpected(std::move(rfp_len).error());
+            }
             out_alpha.assign(n, 0.0);
 
-            // Release optimization-only storage prior to refinement or preconditioner retries.
+            // Release optimization-only storage prior to refinement or double RFP fallback.
             std::vector<float>{}.swap(buffers.w_matrix);
             buffers.dist.reset();
             buffers.core.weighted = NestedBuffers<float>{};
@@ -1030,7 +1071,7 @@ namespace cxxgpr::detail
 
             GprError last_chol_err = GprError::cholesky_failed(0.0, n, CholeskyStage::Fit);
 
-            // Fast path: reuse an already factored j = 0 unshifted float Cholesky when available.
+            // Fast path: reuse an already factored j = 0 unshifted float RFP Cholesky when available.
             if (existing_unshifted_factor_ready && !exact_jitter.has_value())
             {
                 for (std::size_t i = 0; i < n; ++i)
@@ -1043,14 +1084,16 @@ namespace cxxgpr::detail
 
                 const double diag_offset = likelihood.noise_variance();
                 GprRefineSystem<P> sys(
-                    spec, kernel_exp, x_f64, y_f64, buffers.core.k_mut(), MatrixRef<float>{}, diag_offset
+                    spec, kernel_exp, x_f64, y_f64, buffers.core.k_mut(), RfpRef<float>{}, diag_offset
                 );
-                auto summary = refine_reevaluate_with_krylov(sys, out_alpha, 0.0);
+                auto summary = refine_reevaluate_stationary(sys, out_alpha);
                 if (summary.has_value())
                 {
                     if (sys.used_f64_fallback())
                     {
-                        auto mll = compute_mll_from_factor_and_alpha(buffers.core.k_ref(), y_f64, out_alpha);
+                        auto mll = sys.fallback_logdet().has_value()
+                            ? compute_mll_from_logdet_and_alpha(*sys.fallback_logdet(), y_f64, out_alpha)
+                            : compute_mll_from_factor_and_alpha(buffers.core.k_ref(), y_f64, out_alpha);
                         if (!mll.has_value())
                         {
                             return std::unexpected(std::move(mll).error());
@@ -1094,46 +1137,47 @@ namespace cxxgpr::detail
 
             for (const double j : jitter_candidates)
             {
-                if (buffers.core.exp_buf.size() < n * n)
+                if (buffers.core.exp_buf.size() < *rfp_len)
                 {
-                    buffers.core.exp_buf.assign(n * n, 0.0F);
+                    buffers.core.exp_buf.assign(*rfp_len, 0.0F);
                 }
-                if (buffers.core.nested.depth() < kernel_f32.nested_depth() || buffers.core.nested.rows() < n
-                    || buffers.core.nested.cols() < n)
+                buffers.core.nested.resize_rfp(kernel_f32.nested_depth(), n);
+                if (kernel_f32.has_custom_leaf())
                 {
-                    buffers.core.nested.resize(kernel_f32.nested_depth(), n, n);
+                    buffers.core.nested.resize(2U, n, n);
                 }
 
                 if (auto ap = kernel_f32.apply_points(
-                        x_f32, buffers.core.k_mut(), Triangle::Lower, buffers.core.exp_mut(), buffers.core.nested
+                        x_f32, buffers.core.k_mut(), buffers.core.exp_mut(), buffers.core.nested
                     );
                     !ap.has_value())
                 {
                     return ap;
                 }
                 const double diag_offset = likelihood.noise_variance() + j;
-                if (auto dg = linalg::add_to_diag(buffers.core.k_mut(), static_cast<float>(diag_offset));
+                if (auto dg = linalg::rfp::rfp_add_to_diag(buffers.core.k_mut(), static_cast<float>(diag_offset));
                     !dg.has_value())
                 {
                     return dg;
                 }
 
-                double precond_shift = 0.0;
-                auto precond_res =
-                    factor_float_with_preconditioner_shift(buffers.core.k_mut(), buffers.core.exp_mut(), precond_shift);
+                auto chol_try = linalg::rfp::rfp_try_cholesky_in_place(buffers.core.k_mut());
+                if (!chol_try.has_value())
+                {
+                    return std::unexpected(std::move(chol_try).error());
+                }
 
-                // Release n x n float scratch prior to Krylov or full-double fallback solves.
+                // Release RFP evaluation scratch prior to stationary refinement or double RFP fallback.
                 std::vector<float>{}.swap(buffers.core.exp_buf);
                 buffers.core.nested = NestedBuffers<float>{};
 
                 GprRefineSystem<P> sys(
-                    spec, kernel_exp, x_f64, y_f64, buffers.core.k_mut(), MatrixRef<float>{}, diag_offset
+                    spec, kernel_exp, x_f64, y_f64, buffers.core.k_mut(), RfpRef<float>{}, diag_offset
                 );
 
-                if (precond_res.has_value())
+                if (*chol_try)
                 {
                     std::optional<double> float_solve_mll;
-                    if (precond_shift == 0.0)
                     {
                         std::vector<float> y_f32(n);
                         for (std::size_t i = 0; i < n; ++i)
@@ -1141,10 +1185,12 @@ namespace cxxgpr::detail
                             y_f32[i] = static_cast<float>(y_f64[i]);
                             init_tmp_f32[i] = y_f32[i];
                         }
-                        if (auto sv = linalg::solve_llt_in_place(buffers.core.k_ref(), std::span<float>(init_tmp_f32));
+                        if (auto sv = linalg::rfp::rfp_solve_llt_in_place(
+                                buffers.core.k_ref(), std::span<float>(init_tmp_f32)
+                            );
                             sv.has_value())
                         {
-                            auto logdet_f32 = linalg::log_det_from_l(buffers.core.k_ref());
+                            auto logdet_f32 = linalg::rfp::rfp_log_det_from_l(buffers.core.k_ref());
                             auto y_alpha_f32 =
                                 linalg::dot(std::span<const float>(y_f32), std::span<const float>(init_tmp_f32));
                             if (logdet_f32.has_value() && y_alpha_f32.has_value())
@@ -1166,7 +1212,7 @@ namespace cxxgpr::detail
                     {
                         std::ranges::fill(out_alpha, 0.0);
                     }
-                    auto summary = refine_reevaluate_with_krylov(sys, out_alpha, precond_shift);
+                    auto summary = refine_reevaluate_stationary(sys, out_alpha);
                     if (summary.has_value())
                     {
                         if (!sys.used_f64_fallback() && float_solve_mll.has_value())
@@ -1175,7 +1221,9 @@ namespace cxxgpr::detail
                         }
                         else
                         {
-                            auto mll = compute_mll_from_factor_and_alpha(buffers.core.k_ref(), y_f64, out_alpha);
+                            auto mll = sys.fallback_logdet().has_value()
+                                ? compute_mll_from_logdet_and_alpha(*sys.fallback_logdet(), y_f64, out_alpha)
+                                : compute_mll_from_factor_and_alpha(buffers.core.k_ref(), y_f64, out_alpha);
                             if (!mll.has_value())
                             {
                                 return std::unexpected(std::move(mll).error());
@@ -1194,14 +1242,12 @@ namespace cxxgpr::detail
                 }
                 else
                 {
-                    if (precond_res.error().code() != GprErrorCode::CholeskyFailed)
-                    {
-                        return precond_res;
-                    }
                     auto fb = sys.fallback(out_alpha);
                     if (fb.has_value())
                     {
-                        auto mll = compute_mll_from_factor_and_alpha(buffers.core.k_ref(), y_f64, out_alpha);
+                        auto mll = sys.fallback_logdet().has_value()
+                            ? compute_mll_from_logdet_and_alpha(*sys.fallback_logdet(), y_f64, out_alpha)
+                            : compute_mll_from_factor_and_alpha(buffers.core.k_ref(), y_f64, out_alpha);
                         if (!mll.has_value())
                         {
                             return std::unexpected(std::move(mll).error());
@@ -1209,11 +1255,9 @@ namespace cxxgpr::detail
                         buffers.core.factor_jitter = j;
                         in_out_mll = *mll;
                         out_summary = RefinementSummary{
-                            .status = RefinementStatus::MaxCorrectionsReached,
+                            .status = RefinementStatus::FloatFactorFailed,
                             .iterations = 0U,
                             .final_relative_residual = 0.0,
-                            .preconditioner_shift = 0.0,
-                            .used_krylov = false,
                         };
                         return {};
                     }
@@ -1896,7 +1940,7 @@ namespace cxxgpr::detail
         const MatrixRef<Storage> x_train_ref(
             payload.x_train.data(), payload.n_train, payload.n_features, payload.n_train
         );
-        const MatrixRef<Storage> l_ref(payload.l_factor.data(), payload.n_train, payload.n_train, payload.n_train);
+        const RfpRef<Storage> l_ref(payload.l_factor.data(), payload.n_train);
         if (auto res = predict_diagonal_into<P>(
                 *payload.compiled_kernel, payload.likelihood, x_train_ref, l_ref, payload.alpha, *xq_ref, options,
                 workspace, out, linalg::detail::FactorValidation::AlreadyValidated
@@ -1949,7 +1993,7 @@ namespace cxxgpr::detail
         const MatrixRef<Storage> x_train_ref(
             payload.x_train.data(), payload.n_train, payload.n_features, payload.n_train
         );
-        const MatrixRef<Storage> l_ref(payload.l_factor.data(), payload.n_train, payload.n_train, payload.n_train);
+        const RfpRef<Storage> l_ref(payload.l_factor.data(), payload.n_train);
         auto cov = predict_covariance<P>(
             *payload.compiled_kernel, payload.likelihood, x_train_ref, l_ref, payload.alpha, *xq_ref, options, workspace
         );
@@ -2048,7 +2092,7 @@ namespace cxxgpr::detail
         const MatrixRef<Storage> x_train_ref(
             payload.x_train.data(), payload.n_train, payload.n_features, payload.n_train
         );
-        const MatrixRef<Storage> l_ref(payload.l_factor.data(), payload.n_train, payload.n_train, payload.n_train);
+        const RfpRef<Storage> l_ref(payload.l_factor.data(), payload.n_train);
         std::expected<std::vector<Refine>, GprError> samples = std::unexpected(GprError::empty_input());
         if constexpr (std::same_as<P, MixedPrecision<ReevaluateKernel>>)
         {
@@ -2144,7 +2188,7 @@ namespace cxxgpr::detail
     )
     {
         using Storage = P::Storage;
-        const MatrixRef<Storage> l_ref(payload.l_factor.data(), payload.n_train, payload.n_train, payload.n_train);
+        const RfpRef<Storage> l_ref(payload.l_factor.data(), payload.n_train);
         // Evaluate LOO in transformed space, then map mean and variance back to the original scale.
         auto loo = loo_predict<P>(payload.likelihood, l_ref, payload.alpha, payload.y_transformed, options);
         if (!loo.has_value())

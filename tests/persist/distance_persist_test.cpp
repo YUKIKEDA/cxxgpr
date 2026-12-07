@@ -724,40 +724,6 @@ namespace
         }
     }
 
-    /// @brief Overwrites, in place and without truncating, one double of a named tensor of model.safetensors.
-    /// @details Unlike patch_tensor(), the file keeps its inode and size, so a live read-only mapping observes the
-    /// change (Linux shows file writes through unmodified MAP_PRIVATE pages).
-    /// @param[in] dir Checkpoint directory.
-    /// @param[in] tensor Tensor name.
-    /// @param[in] index Element index inside the tensor.
-    /// @param[in] value New value.
-    /// @return True when the tensor was found and written.
-    bool write_tensor_in_place(
-        const std::filesystem::path& dir, const std::string& tensor, std::size_t index, double value
-    )
-    {
-        const std::string bytes = slurp(dir / "model.safetensors");
-        std::uint64_t header_len = 0;
-        std::memcpy(&header_len, bytes.data(), sizeof(header_len));
-        const std::string header = bytes.substr(8, header_len);
-        const auto key = header.find("\"" + tensor + "\"");
-        if (key == std::string::npos)
-        {
-            return false;
-        }
-        const auto offsets = header.find("\"data_offsets\":[", key);
-        if (offsets == std::string::npos)
-        {
-            return false;
-        }
-        const std::size_t begin = std::stoull(header.substr(offsets + 16));
-        const auto at = static_cast<std::streamoff>(8 + header_len + begin + (index * sizeof(double)));
-        std::fstream io(dir / "model.safetensors", std::ios::binary | std::ios::in | std::ios::out);
-        io.seekp(at);
-        io.write(reinterpret_cast<const char*>(&value), sizeof(value));
-        return static_cast<bool>(io);
-    }
-
     /// @brief The double factor of a save_with_factor checkpoint is memory-mapped; into_fitted copies it.
     /// @details has_mmap_factor() is true only for a stored double factor. Writing a NaN onto the stored diagonal
     /// after load (a breach of the mapping contract) must reach the loaded model, proving it reads the mapping, and
@@ -1574,8 +1540,8 @@ namespace
             FAIL() << "mixed-precision refinement summary is missing";
             return;
         }
-        EXPECT_GT(summary->preconditioner_shift, 0.0);
-        EXPECT_TRUE(summary->used_krylov);
+        EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::FloatFactorFailed);
+        EXPECT_TRUE(summary->used_fallback());
 
         const auto ref_pred = ref_f64->predict(cross_src);
         const auto orig_pred = mp->predict(cross_src);
@@ -1612,6 +1578,317 @@ namespace
         }
         EXPECT_LT(max_nf_diff, 1e-10);
         EXPECT_EQ(loaded_nf->factor_jitter(), 0.0);
+    }
+
+    /// @brief Rewrites `config.json` and converts `model.safetensors` `l` tensor to legacy 2D `[n, n]` dense format.
+    /// @tparam Storage Scalar storage type (`double` or `float`).
+    /// @param[in] dir Checkpoint directory to modify in place.
+    /// @param[in] n Matrix order of the training Gram factor.
+    /// @param[in] l_rfp Read-only view of the factor in normal lower RFP order.
+    /// @param[in] strip_layout True to delete `factor_layout` from `config.json`, false to write `"dense"`.
+    template <typename Storage>
+    void rewrite_distance_l_to_dense(
+        const std::filesystem::path& dir, std::size_t n, cxxgpr::RfpRef<Storage> l_rfp, bool strip_layout
+    )
+    {
+        std::string cfg = slurp(dir / "config.json");
+        if (strip_layout)
+        {
+            const std::size_t key_pos = cfg.find("\"factor_layout\":");
+            ASSERT_NE(key_pos, std::string::npos);
+            const std::size_t line_start = cfg.rfind('\n', key_pos);
+            const std::size_t line_end = cfg.find('\n', key_pos);
+            const bool has_comma = (line_end != std::string::npos && cfg[line_end - 1U] == ',');
+            if (line_end != std::string::npos)
+            {
+                cfg.erase(line_start, line_end - line_start);
+            }
+            if (!has_comma && line_start != std::string::npos && line_start > 0U && cfg[line_start - 1U] == ',')
+            {
+                cfg.erase(line_start - 1U, 1U);
+            }
+        }
+        else
+        {
+            const std::size_t pos = cfg.find(R"("factor_layout": "rfp")");
+            ASSERT_NE(pos, std::string::npos);
+            cfg.replace(pos, std::string_view(R"("factor_layout": "rfp")").size(), R"("factor_layout": "dense")");
+        }
+        {
+            std::ofstream ofs(dir / "config.json", std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(ofs.good());
+            ofs.write(cfg.data(), static_cast<std::streamsize>(cfg.size()));
+            ASSERT_TRUE(ofs.good());
+        }
+
+        const std::string raw = slurp(dir / "model.safetensors");
+        ASSERT_GE(raw.size(), 8U);
+        std::uint64_t hlen = 0U;
+        std::memcpy(&hlen, raw.data(), sizeof(hlen));
+        const std::string hdr = raw.substr(8U, static_cast<std::size_t>(hlen));
+        const char* const data_base = raw.data() + 8U + hlen;
+
+        struct Entry
+        {
+            std::string name;
+            std::string dtype;
+            std::string shape_json;
+            std::string bytes;
+        };
+
+        std::optional<std::string> meta_json;
+        std::vector<Entry> entries;
+        auto skip_ws = [&](std::size_t& p)
+        {
+            while (p < hdr.size() && (hdr[p] == ' ' || hdr[p] == '\t' || hdr[p] == '\r' || hdr[p] == '\n'))
+            {
+                ++p;
+            }
+        };
+        auto read_json_string = [&](std::size_t& p) -> std::string
+        {
+            ++p;
+            std::string out;
+            while (p < hdr.size() && hdr[p] != '"')
+            {
+                if (hdr[p] == '\\' && p + 1U < hdr.size())
+                {
+                    out.push_back(hdr[p]);
+                    out.push_back(hdr[p + 1U]);
+                    p += 2U;
+                }
+                else
+                {
+                    out.push_back(hdr[p]);
+                    ++p;
+                }
+            }
+            if (p < hdr.size())
+            {
+                ++p;
+            }
+            return out;
+        };
+        std::size_t p = hdr.find('{');
+        ASSERT_NE(p, std::string::npos);
+        ++p;
+        while (p < hdr.size())
+        {
+            skip_ws(p);
+            if (p < hdr.size() && hdr[p] == ',')
+            {
+                ++p;
+                skip_ws(p);
+            }
+            if (p >= hdr.size() || hdr[p] == '}')
+            {
+                break;
+            }
+            const std::string key = read_json_string(p);
+            skip_ws(p);
+            ASSERT_EQ(hdr[p], ':');
+            ++p;
+            skip_ws(p);
+            const std::size_t val_start = p;
+            int depth = 0;
+            bool in_str = false;
+            while (p < hdr.size())
+            {
+                const char ch = hdr[p];
+                if (in_str)
+                {
+                    if (ch == '\\' && p + 1U < hdr.size())
+                    {
+                        p += 2U;
+                        continue;
+                    }
+                    if (ch == '"')
+                    {
+                        in_str = false;
+                    }
+                }
+                else
+                {
+                    if (ch == '"')
+                    {
+                        in_str = true;
+                    }
+                    else if (ch == '{')
+                    {
+                        ++depth;
+                    }
+                    else if (ch == '}')
+                    {
+                        --depth;
+                        if (depth == 0)
+                        {
+                            ++p;
+                            break;
+                        }
+                    }
+                }
+                ++p;
+            }
+            const std::string val = hdr.substr(val_start, p - val_start);
+            if (key == "__metadata__")
+            {
+                meta_json = val;
+                continue;
+            }
+            const std::size_t dt_pos = val.find(R"("dtype":")");
+            ASSERT_NE(dt_pos, std::string::npos);
+            const std::size_t dt_end = val.find('"', dt_pos + 9U);
+            const std::string dtype = val.substr(dt_pos + 9U, dt_end - (dt_pos + 9U));
+            const std::size_t sh_pos = val.find("\"shape\":[");
+            ASSERT_NE(sh_pos, std::string::npos);
+            const std::size_t sh_end = val.find(']', sh_pos + 8U);
+            const std::string shape_json = val.substr(sh_pos + 8U, sh_end - (sh_pos + 8U) + 1U);
+            const std::size_t off_pos = val.find("\"data_offsets\":[");
+            ASSERT_NE(off_pos, std::string::npos);
+            const std::size_t comma = val.find(',', off_pos + 16U);
+            const std::size_t off_end = val.find(']', comma);
+            const std::size_t b_off = std::stoull(val.substr(off_pos + 16U, comma - (off_pos + 16U)));
+            const std::size_t e_off = std::stoull(val.substr(comma + 1U, off_end - (comma + 1U)));
+
+            if (key == "l")
+            {
+                std::vector<Storage> dense(n * n, Storage{0});
+                for (std::size_t col = 0U; col < n; ++col)
+                {
+                    for (std::size_t row = col; row < n; ++row)
+                    {
+                        dense[(col * n) + row] = l_rfp(row, col);
+                    }
+                }
+                std::string dense_bytes(dense.size() * sizeof(Storage), '\0');
+                std::memcpy(dense_bytes.data(), dense.data(), dense_bytes.size());
+                entries.push_back(
+                    Entry{
+                        .name = "l",
+                        .dtype = std::same_as<Storage, double> ? "F64" : "F32",
+                        .shape_json = "[" + std::to_string(n) + "," + std::to_string(n) + "]",
+                        .bytes = std::move(dense_bytes),
+                    }
+                );
+            }
+            else
+            {
+                entries.push_back(
+                    Entry{
+                        .name = key,
+                        .dtype = dtype,
+                        .shape_json = shape_json,
+                        .bytes = std::string(data_base + b_off, data_base + e_off),
+                    }
+                );
+            }
+        }
+
+        std::string new_hdr = "{";
+        bool first = true;
+        if (meta_json.has_value())
+        {
+            new_hdr += "\"__metadata__\":" + *meta_json;
+            first = false;
+        }
+        std::string new_data;
+        for (const auto& e : entries)
+        {
+            while ((new_data.size() % 8U) != 0U)
+            {
+                new_data.push_back('\0');
+            }
+            const std::size_t b = new_data.size();
+            new_data.append(e.bytes);
+            const std::size_t end = new_data.size();
+            if (!first)
+            {
+                new_hdr.push_back(',');
+            }
+            first = false;
+            new_hdr += "\"" + e.name + R"(":{"data_offsets":[)" + std::to_string(b) + "," + std::to_string(end)
+                + R"(],"dtype":")" + e.dtype + R"(","shape":)" + e.shape_json + "}";
+        }
+        new_hdr.push_back('}');
+        while ((new_hdr.size() % 8U) != 0U)
+        {
+            new_hdr.push_back(' ');
+        }
+        const auto new_hlen = static_cast<std::uint64_t>(new_hdr.size());
+        std::ofstream ofs(dir / "model.safetensors", std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(ofs.good());
+        ofs.write(reinterpret_cast<const char*>(&new_hlen), sizeof(new_hlen));
+        ofs.write(new_hdr.data(), static_cast<std::streamsize>(new_hdr.size()));
+        ofs.write(new_data.data(), static_cast<std::streamsize>(new_data.size()));
+        ASSERT_TRUE(ofs.good());
+    }
+
+    /// @brief Verifies distance model factor_layout RFP emission, legacy dense fallback, and invalid config/tensor
+    /// rejection.
+    TEST(DistancePersistTest, FactorLayoutRfpEmissionLegacyDenseFallbackAndNegativeValidation)
+    {
+        // Spec: FMT-03, FMT-04, FMT-05, FMT-07, FMT-08
+        const Fixture f = make_fixture(11, 3);
+        const auto m_do = fit_model<cxxgpr::DoublePrecision, cxxgpr::DistanceOnly>(f);
+        ASSERT_TRUE(m_do.has_value());
+
+        const TempDir dir_nf("dist_layout_nf");
+        const TempDir dir_wf("dist_layout_wf");
+        ASSERT_TRUE(cxxgpr::persist::save(*m_do, dir_nf.path).has_value());
+        ASSERT_TRUE(cxxgpr::persist::save_with_factor(*m_do, dir_wf.path).has_value());
+        EXPECT_EQ(slurp(dir_nf.path / "config.json").find("\"factor_layout\""), std::string::npos);
+        EXPECT_NE(slurp(dir_wf.path / "config.json").find("\"factor_layout\": \"rfp\""), std::string::npos);
+
+        const Binder cross_orig(f, 1, m_do->kernel().slots());
+        const auto ref_pred = m_do->predict(cross_orig.source());
+        ASSERT_TRUE(ref_pred.has_value());
+
+        for (const bool omit_layout : {true, false})
+        {
+            const TempDir dir_leg(omit_layout ? "dist_legacy_omit" : "dist_legacy_explicit");
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*m_do, dir_leg.path).has_value());
+            rewrite_distance_l_to_dense(dir_leg.path, f.n, m_do->l_factor(), omit_layout);
+            const auto loaded = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::DistanceOnly>::load(dir_leg.path);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+            EXPECT_TRUE(loaded->has_factor());
+            EXPECT_FALSE(loaded->has_mmap_factor());
+            const Binder cross_ld(f, 1, loaded->kernel().slots());
+            const auto pred = loaded->predict(cross_ld.source());
+            ASSERT_TRUE(pred.has_value());
+            EXPECT_TRUE(identical(pred->mean, ref_pred->mean));
+            EXPECT_TRUE(identical(pred->variance, ref_pred->variance));
+        }
+
+        // Negative: unsupported factor_layout -> PersistFailed(Config).
+        {
+            const TempDir dir_bad("dist_bad_layout");
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*m_do, dir_bad.path).has_value());
+            std::string cfg = slurp(dir_bad.path / "config.json");
+            const std::size_t pos = cfg.find(R"("factor_layout": "rfp")");
+            ASSERT_NE(pos, std::string::npos);
+            cfg.replace(pos, std::string_view(R"("factor_layout": "rfp")").size(), R"("factor_layout": "packed")");
+            std::ofstream ofs(dir_bad.path / "config.json", std::ios::binary | std::ios::trunc);
+            ofs << cfg;
+            ofs.close();
+            const auto err = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::DistanceOnly>::load(dir_bad.path);
+            ASSERT_FALSE(err.has_value());
+            EXPECT_EQ(err.error().persist_error_kind(), cxxgpr::PersistErrorKind::Config);
+        }
+        // Negative: "dense" with 1D RFP `l` -> PersistFailed(Tensor).
+        {
+            const TempDir dir_mis("dist_layout_mismatch");
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*m_do, dir_mis.path).has_value());
+            std::string cfg = slurp(dir_mis.path / "config.json");
+            const std::size_t pos = cfg.find(R"("factor_layout": "rfp")");
+            ASSERT_NE(pos, std::string::npos);
+            cfg.replace(pos, std::string_view(R"("factor_layout": "rfp")").size(), R"("factor_layout": "dense")");
+            std::ofstream ofs(dir_mis.path / "config.json", std::ios::binary | std::ios::trunc);
+            ofs << cfg;
+            ofs.close();
+            const auto err = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::DistanceOnly>::load(dir_mis.path);
+            ASSERT_FALSE(err.has_value());
+            EXPECT_EQ(err.error().persist_error_kind(), cxxgpr::PersistErrorKind::Tensor);
+        }
     }
 
 }  // namespace

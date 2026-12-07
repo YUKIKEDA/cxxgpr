@@ -23,20 +23,15 @@
 namespace cxxgpr::linalg::rfp
 {
 
+    /// @brief Re-export public packed lower-triangle size helper into internal RFP namespace.
+    using cxxgpr::rfp_size;
+
     /// @brief Computes `n * (n + 1) / 2` cleanly without `std::size_t` overflow.
     /// @param[in] n Square matrix order.
     /// @return Packed lower-triangular scalar count, or `SizeOverflow` on overflow.
     [[nodiscard]] inline std::expected<std::size_t, GprError> checked_rfp_size(std::size_t n) noexcept
     {
         return cxxgpr::packed_len(n);
-    }
-
-    /// @brief Returns `n * (n + 1) / 2` assuming non-overflowing `n`.
-    /// @param[in] n Square matrix order validated via `checked_rfp_size`.
-    /// @return Total scalar capacity of an order-`n` RFP buffer.
-    [[nodiscard]] constexpr std::size_t rfp_size(std::size_t n) noexcept
-    {
-        return (n % 2U == 0U) ? ((n / 2U) * (n + 1U)) : (n * ((n + 1U) / 2U));
     }
 
     /// @brief Returns top-left partition order `n1 = ceil(n / 2)` for normal lower RFP storage.
@@ -63,30 +58,8 @@ namespace cxxgpr::linalg::rfp
         return ((n & 1U) != 0U) ? n : (n + 1U);
     }
 
-    /// @brief Maps lower-triangular coordinates `(row, col)` with `row >= col` to LAPACK `TRANSR='N', UPLO='L'` index.
-    /// @param[in] n Matrix order (`n >= 1`).
-    /// @param[in] row Zero-based row index in `[col, n)`.
-    /// @param[in] col Zero-based column index in `[0, n)`.
-    /// @return Flat zero-based index in `[0, n * (n + 1) / 2)`.
-    [[nodiscard]] constexpr std::size_t rfp_index(std::size_t n, std::size_t row, std::size_t col) noexcept
-    {
-        if ((n & 1U) != 0U)
-        {
-            const std::size_t n1 = (n + 1U) / 2U;
-            if (col < n1)
-            {
-                return (col * n) + row;
-            }
-            return ((row - n1 + 1U) * n) + (col - n1);
-        }
-        const std::size_t k = n / 2U;
-        const std::size_t lda = n + 1U;
-        if (col < k)
-        {
-            return (col * lda) + row + 1U;
-        }
-        return ((row - k) * lda) + (col - k);
-    }
+    /// @brief Re-export internal normal lower RFP flat element indexing helper.
+    using cxxgpr::detail::rfp_index;
 
     /// @brief Sub-block pointers and extents decomposing normal lower RFP storage (`A11`, `A21`, `T22 = A22^T`).
     /// @tparam Ptr Pointer type (`double*`, `const double*`, `float*`, or `const float*`).
@@ -137,126 +110,31 @@ namespace cxxgpr::linalg::rfp
         };
     }
 
-    /// @brief Immutable non-owning view over a symmetric or lower-triangular matrix stored in normal lower RFP layout.
-    /// @tparam T Floating-point scalar type (`double` or `float`).
-    template <KernelScalarConcept T> class RfpView
+    /// @brief Immutable non-owning RFP view type alias over `cxxgpr::RfpRef`.
+    /// @tparam T Scalar type (`double` or `float`).
+    template <KernelScalarConcept T> using RfpView = cxxgpr::RfpRef<T>;
+
+    /// @brief Mutable non-owning RFP view type alias over `cxxgpr::RfpMut`.
+    /// @tparam T Scalar type (`double` or `float`).
+    template <KernelScalarConcept T> using RfpMut = cxxgpr::RfpMut<T>;
+
+    /// @brief Returns immutable block pointers for a read-only RFP view.
+    /// @tparam T Scalar type (`double` or `float`).
+    /// @param[in] view Read-only RFP matrix view.
+    /// @return Immutable `RfpBlocks<const T*>` covering `A11`, `A21`, and `T22`.
+    template <KernelScalarConcept T> [[nodiscard]] constexpr RfpBlocks<const T*> rfp_blocks(RfpView<T> view) noexcept
     {
-    public:
-        /// @brief Scalar element type stored in the view.
-        using value_type = T;
+        return rfp_blocks(view.data(), view.order());
+    }
 
-        /// @brief Constructs an empty view pointing to null.
-        constexpr RfpView() noexcept = default;
-
-        /// @brief Wraps an existing RFP buffer of length at least `rfp_size(order)`.
-        /// @param[in] data Pointer to the beginning of the RFP buffer (never owned).
-        /// @param[in] order Square matrix dimension `n`.
-        constexpr RfpView(const T* data, std::size_t order) noexcept : data_(data), order_(order) {}
-
-        /// @brief Returns the base data pointer.
-        /// @return Non-owning pointer to `data_[0]`, or null if empty.
-        [[nodiscard]] constexpr const T* data() const noexcept { return data_; }
-
-        /// @brief Returns the logical square matrix dimension `n`.
-        /// @return Matrix order `n`.
-        [[nodiscard]] constexpr std::size_t order() const noexcept { return order_; }
-
-        /// @brief Returns the flat element count `n * (n + 1) / 2`.
-        /// @return Element count in RFP representation.
-        [[nodiscard]] constexpr std::size_t size() const noexcept { return rfp_size(order_); }
-
-        /// @brief Returns true when order is zero or data pointer is null.
-        /// @return Empty status flag.
-        [[nodiscard]] constexpr bool is_empty() const noexcept { return order_ == 0U || data_ == nullptr; }
-
-        /// @brief Reads a lower-triangular entry `(row, col)` with `row >= col && row < order()`.
-        /// @param[in] row Zero-based row index satisfying `row >= col`.
-        /// @param[in] col Zero-based column index satisfying `col < order()`.
-        /// @return Scalar entry stored at `(row, col)`.
-        [[nodiscard]] constexpr T operator()(std::size_t row, std::size_t col) const noexcept
-        {
-            return data_[rfp_index(order_, row, col)];
-        }
-
-        /// @brief Reads a symmetric entry `(row, col)` across either triangle (`row, col < order()`).
-        /// @param[in] row Zero-based row index.
-        /// @param[in] col Zero-based column index.
-        /// @return Symmetric value stored at `(max(row, col), min(row, col))`.
-        [[nodiscard]] constexpr T at_symmetric(std::size_t row, std::size_t col) const noexcept
-        {
-            return (row >= col) ? (*this)(row, col) : (*this)(col, row);
-        }
-
-        /// @brief Returns sub-block base pointers for BLAS-3 decomposition routines.
-        /// @return Immutable `RfpBlocks<const T*>` covering `A11`, `A21`, and `T22`.
-        [[nodiscard]] constexpr RfpBlocks<const T*> blocks() const noexcept { return rfp_blocks(data_, order_); }
-
-    private:
-        /// @brief Non-owning pointer to RFP scalar storage.
-        const T* data_{nullptr};
-        /// @brief Logical matrix order `n`.
-        std::size_t order_{0U};
-    };
-
-    /// @brief Mutable non-owning view over a symmetric or lower-triangular matrix stored in normal lower RFP layout.
-    /// @tparam T Floating-point scalar type (`double` or `float`).
-    template <KernelScalarConcept T> class RfpMut
+    /// @brief Returns mutable block pointers for a mutable RFP view.
+    /// @tparam T Scalar type (`double` or `float`).
+    /// @param[in] view Mutable RFP matrix view.
+    /// @return Mutable `RfpBlocks<T*>` covering `A11`, `A21`, and `T22`.
+    template <KernelScalarConcept T> [[nodiscard]] constexpr RfpBlocks<T*> rfp_blocks(RfpMut<T> view) noexcept
     {
-    public:
-        /// @brief Scalar element type stored in the view.
-        using value_type = T;
-
-        /// @brief Constructs an empty mutable view pointing to null.
-        constexpr RfpMut() noexcept = default;
-
-        /// @brief Wraps an existing mutable RFP buffer of length at least `rfp_size(order)`.
-        /// @param[in] data Mutable pointer to the beginning of the RFP buffer (never owned).
-        /// @param[in] order Square matrix dimension `n`.
-        constexpr RfpMut(T* data, std::size_t order) noexcept : data_(data), order_(order) {}
-
-        /// @brief Returns the mutable base data pointer.
-        /// @return Non-owning mutable pointer to `data_[0]`, or null if empty.
-        [[nodiscard]] constexpr T* data() const noexcept { return data_; }
-
-        /// @brief Returns the logical square matrix dimension `n`.
-        /// @return Matrix order `n`.
-        [[nodiscard]] constexpr std::size_t order() const noexcept { return order_; }
-
-        /// @brief Returns the flat element count `n * (n + 1) / 2`.
-        /// @return Element count in RFP representation.
-        [[nodiscard]] constexpr std::size_t size() const noexcept { return rfp_size(order_); }
-
-        /// @brief Returns true when order is zero or data pointer is null.
-        /// @return Empty status flag.
-        [[nodiscard]] constexpr bool is_empty() const noexcept { return order_ == 0U || data_ == nullptr; }
-
-        /// @brief Converts this mutable view to a read-only `RfpView<T>` aliasing the same buffer.
-        /// @return Read-only `RfpView<T>`.
-        [[nodiscard]] constexpr RfpView<T> as_ref() const noexcept { return {data_, order_}; }
-
-        /// @brief Implicit conversion to `RfpView<T>` for read-only consumers.
-        /// @return Read-only `RfpView<T>` aliasing the same buffer.
-        [[nodiscard]] constexpr operator RfpView<T>() const noexcept { return as_ref(); }
-
-        /// @brief Reads or mutates a lower-triangular entry `(row, col)` with `row >= col && row < order()`.
-        /// @param[in] row Zero-based row index satisfying `row >= col`.
-        /// @param[in] col Zero-based column index satisfying `col < order()`.
-        /// @return Mutable reference to the scalar at `(row, col)`.
-        [[nodiscard]] constexpr T& operator()(std::size_t row, std::size_t col) const noexcept
-        {
-            return data_[rfp_index(order_, row, col)];
-        }
-
-        /// @brief Returns mutable sub-block base pointers for BLAS-3 decomposition routines.
-        /// @return Mutable `RfpBlocks<T*>` covering `A11`, `A21`, and `T22`.
-        [[nodiscard]] constexpr RfpBlocks<T*> blocks() const noexcept { return rfp_blocks(data_, order_); }
-
-    private:
-        /// @brief Non-owning mutable pointer to RFP scalar storage.
-        T* data_{nullptr};
-        /// @brief Logical matrix order `n`.
-        std::size_t order_{0U};
-    };
+        return rfp_blocks(view.data(), view.order());
+    }
 
     /// @brief Copies the lower triangle of a dense column-major matrix into normal lower RFP storage.
     /// @tparam T Scalar type (`double` or `float`).

@@ -82,7 +82,7 @@
 
 ## 手順 5: 調べる・更新する・再学習する
 
-`FittedDistanceGpr` の参照用メソッドは `kernel`、`likelihood`（どちらも学習後の値）、`n_train`、`n_features`、`factor_jitter`、`neg_log_marginal_likelihood`、`alpha`、`l_factor`、`refinement_summary`、`optimizer_result` である。
+`FittedDistanceGpr` の参照用メソッドは `kernel`、`likelihood`（どちらも学習後の値）、`n_train`、`n_features`、`factor_jitter`、`neg_log_marginal_likelihood`、`alpha`、`l_factor`（normal lower RFP ビューの `RfpRef<Storage>` を返す）、`refinement_summary`、`optimizer_result` である。
 
 `into_trainer` は、学習後のハイパーパラメータから始まる `DistanceGpr` を返す。`refit(train, y)` は、同じ設定のまま新しい表と目的変数で学習し直す。学習後の値から再開し、元のモデルは変わらない。`FittedDistanceGpr` のコピーは軽い。コピー同士は学習結果を共有し、作業領域は別々に持つので、スレッドごとに自分のコピーを使うこと。
 

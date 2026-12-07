@@ -74,6 +74,30 @@ namespace cxxgpr
         /// @return Mutable column-major view of shape rows x cols backed by level index.
         [[nodiscard]] MatrixMut<T> level(std::size_t index, std::size_t rows, std::size_t cols);
 
+        /// @brief Reconfigures normal lower RFP buffer dimensions and grows backing storage monotonically if needed.
+        /// @details Stores `depth` buffers of `rfp_size(order)` scalars for normal lower RFP evaluation and
+        /// contractions, retaining capacity across smaller subproblems.
+        /// @param[in] depth Number of RFP buffer levels.
+        /// @param[in] order Matrix order `n` per RFP buffer level.
+        void resize_rfp(std::size_t depth, std::size_t order);
+
+        /// @brief Returns the configured number of RFP buffer levels.
+        /// @details Indicates the maximum recursion depth index + 1 available via rfp_level().
+        /// @return Active RFP buffer level capacity.
+        [[nodiscard]] std::size_t rfp_depth() const noexcept { return rfp_depth_; }
+
+        /// @brief Returns the per-level scalar stride `rfp_size(order)` of RFP storage.
+        /// @details Equals `order * (order + 1) / 2` from the most recent resize_rfp() call.
+        /// @return Per-level RFP element stride.
+        [[nodiscard]] std::size_t rfp_stride() const noexcept { return rfp_stride_; }
+
+        /// @brief Returns a mutable normal lower RFP view into RFP buffer level `index`.
+        /// @details Indexes into contiguous RFP backing storage at `index * rfp_stride()` with order `order`.
+        /// @param[in] index Zero-based RFP buffer level index (`< rfp_depth()`).
+        /// @param[in] order Matrix order of the returned view (`rfp_size(order) <= rfp_stride()`).
+        /// @return Mutable normal lower RFP view backed by level `index`.
+        [[nodiscard]] RfpMut<T> rfp_level(std::size_t index, std::size_t order);
+
     private:
         /// @brief Number of pre-allocated matrix levels.
         std::size_t depth_ = 0;
@@ -83,6 +107,12 @@ namespace cxxgpr
         std::size_t cols_ = 0;
         /// @brief Contiguous backing storage of length depth_ * rows_ * cols_.
         std::vector<T> storage_;
+        /// @brief Number of configured RFP buffer levels.
+        std::size_t rfp_depth_ = 0;
+        /// @brief Scalar stride `rfp_size(order)` between adjacent RFP buffer levels.
+        std::size_t rfp_stride_ = 0;
+        /// @brief Contiguous RFP backing storage of length `rfp_depth_ * rfp_stride_`.
+        std::vector<T> rfp_storage_;
     };
 
     /// @brief Flattened execution-layer kernel tree dispatching statically over built-in leaves.
@@ -182,6 +212,18 @@ namespace cxxgpr
         /// @param[in] cols Target matrix column count.
         /// @return Pre-sized NestedBuffers<T> ready for zero-allocation kernel calls.
         [[nodiscard]] NestedBuffers<T> make_nested_buffers(std::size_t rows, std::size_t cols) const;
+
+        /// @brief Returns true when any compiled leaf in the tree is a `CustomKernel`.
+        /// @details Used by RFP callers to determine whether auxiliary dense `(n, n)` scratch must be reserved.
+        /// @return True if at least one leaf is a `CustomKernel`, false otherwise.
+        [[nodiscard]] bool has_custom_leaf() const noexcept;
+
+        /// @brief Allocates a reusable `NestedBuffers<T>` pool sized for normal lower RFP evaluation of order `order`.
+        /// @details Sizes RFP storage to `nested_depth()` levels of `rfp_size(order)` scalars and reserves minimal
+        /// dense scratch only when `has_custom_leaf()` is true.
+        /// @param[in] order Matrix order `n`.
+        /// @return Pre-sized `NestedBuffers<T>` instance for RFP calls.
+        [[nodiscard]] NestedBuffers<T> make_rfp_nested_buffers(std::size_t order) const;
 
         /// @brief Writes flattened log-space hyperparameters into out.
         /// @details Traverses leaves in depth-first left-to-right order.
@@ -1044,6 +1086,207 @@ namespace cxxgpr
             MatrixRef<T> weight_lower,
             std::span<double> out_grads,
             MatrixMut<T> kernel_scratch,
+            NestedBuffers<T>& nested,
+            NestedBuffers<T>& weighted_bufs,
+            std::size_t products,
+            std::span<double> col_partials,
+            std::span<const T> ard_s2_buf = {},
+            std::span<const std::uint8_t> ard_s2_ready = {}
+        ) const;
+
+        /// @brief Evaluates the symmetric Gram matrix from squared distances directly into normal lower RFP storage.
+        /// @details Uses caller-supplied RFP scratch and pre-allocated RFP nested buffers without full-matrix padding.
+        /// @param[in] dist Column-major n x n squared-distance matrix.
+        /// @param[out] out Normal lower RFP destination Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @param[in,out] nested Pre-allocated NestedBuffers sized via `resize_rfp(nested_depth(), n)`.
+        /// @return Empty expected on success or GprError on invalid buffers, shapes, or kernel mode.
+        [[nodiscard]] std::expected<void, GprError> apply(
+            MatrixRef<T> dist, RfpMut<T> out, RfpMut<T> scratch, NestedBuffers<T>& nested
+        ) const;
+
+        /// @brief Evaluates the symmetric Gram matrix from squared distances into RFP storage using temporary buffers.
+        /// @details Convenience overload allocating temporary NestedBuffers via `make_rfp_nested_buffers()`.
+        /// @param[in] dist Column-major n x n squared-distance matrix.
+        /// @param[out] out Normal lower RFP destination Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @return Empty expected on success or GprError on invalid buffers, shapes, or kernel mode.
+        [[nodiscard]] std::expected<void, GprError> apply(MatrixRef<T> dist, RfpMut<T> out, RfpMut<T> scratch) const;
+
+        /// @brief Evaluates the square training Gram matrix from point coordinates directly into RFP storage.
+        /// @details Validates inputs and evaluates the compiled kernel AST into normal lower RFP output.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[out] out Normal lower RFP destination Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @param[in,out] nested Pre-allocated NestedBuffers sized via `resize_rfp(nested_depth(), n)`.
+        /// @return Empty expected on success or GprError on invalid inputs or buffers.
+        [[nodiscard]] std::expected<void, GprError> apply_points(
+            MatrixRef<T> x, RfpMut<T> out, RfpMut<T> scratch, NestedBuffers<T>& nested
+        ) const;
+
+        /// @brief Evaluates the square training Gram matrix from points into RFP storage using temporary buffers.
+        /// @details Convenience overload allocating temporary NestedBuffers via `make_rfp_nested_buffers()`.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[out] out Normal lower RFP destination Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @return Empty expected on success or GprError on invalid inputs or buffers.
+        [[nodiscard]] std::expected<void, GprError> apply_points(
+            MatrixRef<T> x, RfpMut<T> out, RfpMut<T> scratch
+        ) const;
+
+        /// @brief Evaluates the training Gram matrix directly into RFP storage using precomputed `DistanceCache<T>`.
+        /// @details Uses cached squared distances and packed ARD differences whenever populated in `cache`.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[in] cache Precomputed DistanceCache matching `x` in shape and dimension.
+        /// @param[out] out Normal lower RFP destination Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @param[in,out] nested Pre-allocated NestedBuffers sized via `resize_rfp(nested_depth(), n)`.
+        /// @return Empty expected on success or GprError on invalid inputs, cache mismatch, or buffers.
+        [[nodiscard]] std::expected<void, GprError> apply_cached(
+            MatrixRef<T> x, const DistanceCache<T>& cache, RfpMut<T> out, RfpMut<T> scratch, NestedBuffers<T>& nested
+        ) const;
+
+        /// @brief Evaluates the cached training Gram matrix directly into RFP storage using temporary buffers.
+        /// @details Convenience overload allocating temporary NestedBuffers via `make_rfp_nested_buffers()`.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[in] cache Precomputed DistanceCache matching `x` in shape and dimension.
+        /// @param[out] out Normal lower RFP destination Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @return Empty expected on success or GprError on invalid inputs, cache mismatch, or buffers.
+        [[nodiscard]] std::expected<void, GprError> apply_cached(
+            MatrixRef<T> x, const DistanceCache<T>& cache, RfpMut<T> out, RfpMut<T> scratch
+        ) const;
+
+        /// @brief Evaluates the training Gram matrix directly into RFP storage while retaining `keep_plan` factors.
+        /// @details Populates RFP levels of `kept_bufs` for reuse by a subsequent RFP `weighted_grads()` call and
+        /// optionally captures RFP-ordered ARD $s^2$ slices.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[out] out Normal lower RFP destination Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @param[in,out] nested Pre-allocated RFP nested buffer pool.
+        /// @param[in,out] kept_bufs Retention pool sized via `resize_rfp(kept_buffers(products), n)`.
+        /// @param[in] products Number of top-level multi-factor products to retain.
+        /// @param[out] ard_s2_buf Optional contiguous RFP-ordered buffer capturing forward ARD $s^2$ slices.
+        /// @param[in,out] ard_s2_ready Optional per-ARD-leaf readiness flags updated to `1` when captured.
+        /// @return Empty expected on success or GprError on invalid inputs, buffers, or cache mismatch.
+        [[nodiscard]] std::expected<void, GprError> apply_keeping(
+            MatrixRef<T> x,
+            RfpMut<T> out,
+            RfpMut<T> scratch,
+            NestedBuffers<T>& nested,
+            NestedBuffers<T>& kept_bufs,
+            std::size_t products,
+            std::span<T> ard_s2_buf = {},
+            std::span<std::uint8_t> ard_s2_ready = {}
+        ) const;
+
+        /// @brief Evaluates the cached training Gram matrix directly into RFP storage while retaining `keep_plan`
+        /// factors.
+        /// @details Populates RFP levels of `kept_bufs` for reuse by RFP `weighted_grads()` and optionally captures
+        /// RFP-ordered ARD $s^2$ slices.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[in] cache Precomputed DistanceCache matching `x`.
+        /// @param[out] out Normal lower RFP destination Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @param[in,out] nested Pre-allocated RFP nested buffer pool.
+        /// @param[in,out] kept_bufs Retention pool sized via `resize_rfp(kept_buffers(products), n)`.
+        /// @param[in] products Number of top-level multi-factor products to retain.
+        /// @param[out] ard_s2_buf Optional contiguous RFP-ordered buffer capturing forward ARD $s^2$ slices.
+        /// @param[in,out] ard_s2_ready Optional per-ARD-leaf readiness flags updated to `1` when captured.
+        /// @return Empty expected on success or GprError on invalid inputs, buffers, or cache mismatch.
+        [[nodiscard]] std::expected<void, GprError> apply_cached_keeping(
+            MatrixRef<T> x,
+            const DistanceCache<T>& cache,
+            RfpMut<T> out,
+            RfpMut<T> scratch,
+            NestedBuffers<T>& nested,
+            NestedBuffers<T>& kept_bufs,
+            std::size_t products,
+            std::span<T> ard_s2_buf = {},
+            std::span<std::uint8_t> ard_s2_ready = {}
+        ) const;
+
+        /// @brief Evaluates one compiled leaf incrementally directly into normal lower RFP storage.
+        /// @details Maintains RFP-ordered ARD $s^2$ cache state when `cache` or uncached ARD incremental evaluation is
+        /// active.
+        /// @param[in] leaf_idx Zero-based leaf index in `[0, num_leaves())`.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[in] cache Optional precomputed DistanceCache pointer, or `nullptr`.
+        /// @param[out] out Normal lower RFP destination Gram matrix of order `n`.
+        /// @param[in,out] nested Pre-allocated nested buffer pool.
+        /// @param[in,out] ard_s2_cache Caller-owned RFP-ordered $s^2$ buffer of length `rfp_size(n)`.
+        /// @param[in,out] prev_ls Caller-owned lengthscale snapshot buffer.
+        /// @param[in,out] s2_valid True while `ard_s2_cache` matches `prev_ls`.
+        /// @param[in,out] inc_steps Consecutive incremental updates applied since last rebuild.
+        /// @param[in] commit_s2 True to mutate `ard_s2_cache` / `prev_ls`; false for non-destructive trials.
+        /// @return Empty expected on success or GprError on invalid index, inputs, or cache mismatch.
+        [[nodiscard]] std::expected<void, GprError> apply_leaf_incremental(
+            std::size_t leaf_idx,
+            MatrixRef<T> x,
+            const DistanceCache<T>* cache,
+            RfpMut<T> out,
+            NestedBuffers<T>& nested,
+            std::span<T> ard_s2_cache,
+            std::span<double> prev_ls,
+            bool& s2_valid,
+            std::size_t& inc_steps,
+            bool commit_s2 = true
+        ) const;
+
+        /// @brief Commits accepted lengthscales of `leaf_idx` to an RFP-ordered `ard_s2_cache` baseline.
+        /// @details No-op for non-ARD leaves.
+        /// @param[in] leaf_idx Zero-based leaf index in `[0, num_leaves())`.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[in] cache Optional precomputed DistanceCache pointer, or `nullptr`.
+        /// @param[in,out] ard_s2_cache Caller-owned RFP-ordered $s^2$ buffer of length `rfp_size(n)`.
+        /// @param[in,out] prev_ls Caller-owned lengthscale snapshot buffer.
+        /// @param[in,out] s2_valid True while `ard_s2_cache` matches `prev_ls`.
+        /// @param[in,out] inc_steps Consecutive incremental updates applied since last rebuild.
+        /// @return Empty expected on success or GprError on invalid index, inputs, or cache mismatch.
+        [[nodiscard]] std::expected<void, GprError> commit_leaf_ard_s2_rfp(
+            std::size_t leaf_idx,
+            MatrixRef<T> x,
+            const DistanceCache<T>* cache,
+            std::span<T> ard_s2_cache,
+            std::span<double> prev_ls,
+            bool& s2_valid,
+            std::size_t& inc_steps
+        ) const;
+
+        /// @brief Combines precomputed per-leaf RFP Gram matrices into a composite normal lower RFP matrix.
+        /// @details Walks the flattened AST and combines `leaf_grams[0..num_leaves()-1]` into `out`.
+        /// @param[in] leaf_grams Span of precomputed RFP Gram views ordered by leaf index.
+        /// @param[out] out Normal lower RFP destination composite Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @param[in,out] nested Pre-allocated RFP nested buffer pool.
+        /// @return Empty expected on success or GprError on shape mismatch, aliasing, or undersized buffers.
+        [[nodiscard]] std::expected<void, GprError> combine_from_leaf_grams(
+            std::span<const RfpRef<T>> leaf_grams, RfpMut<T> out, RfpMut<T> scratch, NestedBuffers<T>& nested
+        ) const;
+
+        /// @brief Computes weighted log-hyperparameter gradients directly over normal lower RFP weight and buffers.
+        /// @details Evaluates `<weight, dK/dtheta_p>_F` for all parameters in a single adjoint pass, reusing RFP
+        /// factor Grams retained in `weighted_bufs` and RFP-ordered ARD $s^2$ slices when supplied.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[in] cache Optional precomputed DistanceCache pointer, or `nullptr`.
+        /// @param[in] weight Normal lower RFP adjoint weight matrix view of order `n`.
+        /// @param[out] out_grads Output gradient span of length `num_params()`.
+        /// @param[in,out] rfp_scratch Reusable non-aliasing RFP scratch buffer of order `n`.
+        /// @param[in,out] custom_dense_scratch Optional `(n, n)` dense scratch used only when `has_custom_leaf()`.
+        /// @param[in,out] nested Pre-allocated nested buffer pool.
+        /// @param[in,out] weighted_bufs Retention + walk pool sized via `resize_rfp(weighted_buffers(products), n)`.
+        /// @param[in] products Number of top-level multi-factor products retained in `weighted_bufs`.
+        /// @param[in,out] col_partials Per-slice partial sum scratch of length `>= n` (`>= 3*n` preferred).
+        /// @param[in] ard_s2_buf Optional forward-captured RFP-ordered ARD $s^2$ storage.
+        /// @param[in] ard_s2_ready Optional readiness bytes identifying valid slots in `ard_s2_buf`.
+        /// @return Empty expected on success or GprError on shape mismatch, aliasing, or undersized buffers.
+        [[nodiscard]] std::expected<void, GprError> weighted_grads(
+            MatrixRef<T> x,
+            const DistanceCache<T>* cache,
+            RfpRef<T> weight,
+            std::span<double> out_grads,
+            RfpMut<T> rfp_scratch,
+            MatrixMut<T> custom_dense_scratch,
             NestedBuffers<T>& nested,
             NestedBuffers<T>& weighted_bufs,
             std::size_t products,

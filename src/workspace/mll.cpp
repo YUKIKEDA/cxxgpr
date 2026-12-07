@@ -21,6 +21,7 @@
 #endif
 
 #include "linalg/factor_validation.hpp"
+#include "linalg/rfp.hpp"
 #include "workspace/mll_kernels.hpp"
 
 namespace cxxgpr
@@ -107,7 +108,7 @@ namespace cxxgpr
             const std::size_t n_kernel = kernel.num_params();
             const std::size_t n_params = n_kernel + 1U;
 
-            // Lazily allocate scratch matrices S_i (p x n x n), V (n x p), u, and scratch_c.
+            // Lazily allocate dense scratch matrices S_i (p x n x n), V (n x p), u, scratch_c, and d_a_buf.
             if (auto ok = buffers.core.ensure_kernel_scratch(); !ok.has_value())
             {
                 return ok;
@@ -122,12 +123,12 @@ namespace cxxgpr
                 buffers.core.nested.resize(kernel.nested_depth(), n, n);
             }
 
-            // Compute W = alpha * alpha^T - A^-1; under Reuse this safely overwrites k_matrix after Z = L^-1.
+            // Compute W = alpha * alpha^T - A^-1 in RFP directly from L; under Reuse this safely aliases k_matrix.
             if (!weights_ready)
             {
-                if (auto w_ok = compute_w_lower_from_cholesky<Storage>(
-                        buffers.core.k_ref(), std::span<const Storage>(buffers.core.rhs), buffers.core.exp_mut(),
-                        buffers.w_mut()
+                if (auto w_ok = linalg::rfp::rfp_compute_w(
+                        buffers.core.k_ref(), std::span<const Storage>(buffers.core.rhs), buffers.w_mut(),
+                        linalg::detail::FactorValidation::AlreadyValidated
                     );
                     !w_ok.has_value())
                 {
@@ -153,7 +154,7 @@ namespace cxxgpr
                         if (dist_ptr != nullptr)
                         {
                             hres = kernel.hess_cached(
-                                x, *dist_ptr, buffers.core.exp_mut(), i, j, Triangle::Lower,
+                                x, *dist_ptr, buffers.core.hessian.d_a_mut(), i, j, Triangle::Lower,
                                 buffers.core.kernel_scratch_mut(), buffers.core.hessian.scratch_c_mut(),
                                 buffers.core.hessian.s_mut(0U), buffers.core.nested
                             );
@@ -161,9 +162,9 @@ namespace cxxgpr
                         else
                         {
                             hres = kernel.hess_points(
-                                x, buffers.core.exp_mut(), i, j, Triangle::Lower, buffers.core.kernel_scratch_mut(),
-                                buffers.core.hessian.scratch_c_mut(), buffers.core.hessian.s_mut(0U),
-                                buffers.core.nested
+                                x, buffers.core.hessian.d_a_mut(), i, j, Triangle::Lower,
+                                buffers.core.kernel_scratch_mut(), buffers.core.hessian.scratch_c_mut(),
+                                buffers.core.hessian.s_mut(0U), buffers.core.nested
                             );
                         }
                         if (!hres.has_value())
@@ -174,13 +175,19 @@ namespace cxxgpr
                     else if (i == n_kernel && j == n_kernel)
                     {
                         // d^2(sigma_n^2 I) / d(log sigma_n^2)^2 = sigma_n^2 * I; cross-terms with kernel vanish.
-                        fill_diagonal_scaled(buffers.core.exp_mut(), noise);
+                        fill_diagonal_scaled(buffers.core.hessian.d_a_mut(), noise);
                     }
                     else
                     {
                         continue;
                     }
-                    const double inner = frobenius_lower_det(
+                    if (auto pack =
+                            linalg::rfp::dense_lower_to_rfp(buffers.core.hessian.d_a_ref(), buffers.core.exp_mut());
+                        !pack.has_value())
+                    {
+                        return pack;
+                    }
+                    const double inner = linalg::rfp::rfp_frobenius(
                         buffers.w_ref(), buffers.core.exp_ref(), std::span<double>(buffers.core.col_partials)
                     );
                     const double hij = -0.5 * inner;
@@ -212,14 +219,14 @@ namespace cxxgpr
                     if (dist_ptr != nullptr)
                     {
                         gres = kernel.grad_cached(
-                            x, *dist_ptr, buffers.core.exp_mut(), i, Triangle::Lower, buffers.core.kernel_scratch_mut(),
-                            buffers.core.hessian.scratch_c_mut(), buffers.core.nested
+                            x, *dist_ptr, buffers.core.hessian.d_a_mut(), i, Triangle::Lower,
+                            buffers.core.kernel_scratch_mut(), buffers.core.hessian.scratch_c_mut(), buffers.core.nested
                         );
                     }
                     else
                     {
                         gres = kernel.grad_points(
-                            x, buffers.core.exp_mut(), i, Triangle::Lower, buffers.core.kernel_scratch_mut(),
+                            x, buffers.core.hessian.d_a_mut(), i, Triangle::Lower, buffers.core.kernel_scratch_mut(),
                             buffers.core.hessian.scratch_c_mut(), buffers.core.nested
                         );
                     }
@@ -230,16 +237,15 @@ namespace cxxgpr
                 }
                 else
                 {
-                    fill_diagonal_scaled(buffers.core.exp_mut(), noise);
+                    fill_diagonal_scaled(buffers.core.hessian.d_a_mut(), noise);
                 }
 
-                // Solve v_i = L^-1 * (A_i * alpha) using symmetric lower-triangle matvec.
-                const auto d_a = buffers.core.exp_ref();
+                // Solve v_i = L^-1 * (A_i * alpha) using symmetric lower-triangle matvec and RFP triangular solve.
+                const auto d_a = buffers.core.hessian.d_a_ref();
                 gemv_sym_lower<Storage>(d_a, alpha, std::span<Storage>(buffers.core.hessian.u));
                 auto v_i = buffers.core.hessian.v_col_mut(i);
                 std::ranges::copy(buffers.core.hessian.u, v_i.begin());
-                if (auto sol_v = linalg::detail::solve_lower(l_ref, MatrixMut<Storage>(v_i.data(), n, 1U), validated);
-                    !sol_v.has_value())
+                if (auto sol_v = linalg::rfp::rfp_solve_lower_in_place(l_ref, v_i, validated); !sol_v.has_value())
                 {
                     return sol_v;
                 }
@@ -258,12 +264,12 @@ namespace cxxgpr
                         s_i(r2, r1) = val;
                     }
                 }
-                if (auto s1 = linalg::detail::solve_lower(l_ref, s_i, validated); !s1.has_value())
+                if (auto s1 = linalg::rfp::rfp_solve_lower_in_place(l_ref, s_i, validated); !s1.has_value())
                 {
                     return s1;
                 }
                 transpose_square_in_place(s_i);
-                if (auto s2 = linalg::detail::solve_lower(l_ref, s_i, validated); !s2.has_value())
+                if (auto s2 = linalg::rfp::rfp_solve_lower_in_place(l_ref, s_i, validated); !s2.has_value())
                 {
                     return s2;
                 }
@@ -348,10 +354,14 @@ namespace cxxgpr
             return std::unexpected(std::move(dist_ptr).error());
         }
 
-        if (buffers.core.nested.depth() < kernel.nested_depth() || buffers.core.nested.rows() < n
-            || buffers.core.nested.cols() < n)
+        if (buffers.core.nested.rfp_depth() < kernel.nested_depth() || buffers.core.nested.rfp_stride() < rfp_size(n))
         {
-            buffers.core.nested.resize(kernel.nested_depth(), n, n);
+            buffers.core.nested.resize_rfp(kernel.nested_depth(), n);
+        }
+        if (kernel.has_custom_leaf()
+            && (buffers.core.nested.depth() < 2U || buffers.core.nested.rows() < n || buffers.core.nested.cols() < n))
+        {
+            buffers.core.nested.resize(2U, n, n);
         }
 
         const std::size_t kept_count = kernel.kept_buffers(keep_products);
@@ -371,7 +381,7 @@ namespace cxxgpr
             ard_s2_ready = std::span<std::uint8_t>(buffers.core.ard_s2_ready);
         }
 
-        // Assemble A = K + sigma_n^2 * I while saving factor Grams for keep_products product terms.
+        // Assemble A = K + sigma_n^2 * I directly into RFP while saving factor Grams for keep_products terms.
         auto assemble_a = [&]() -> std::expected<void, GprError>
         {
             buffers.core.clear_ard_s2_ready();
@@ -379,22 +389,24 @@ namespace cxxgpr
             if (*dist_ptr != nullptr && ((*dist_ptr)->has_dist() || (*dist_ptr)->has_ard()))
             {
                 eval_res = kernel.apply_cached_keeping(
-                    x, **dist_ptr, buffers.core.k_mut(), Triangle::Lower, buffers.core.exp_mut(), buffers.core.nested,
+                    x, **dist_ptr, buffers.core.k_mut(), buffers.core.exp_mut(), buffers.core.nested,
                     buffers.core.weighted, keep_products, ard_s2_buf, ard_s2_ready
                 );
             }
             else
             {
                 eval_res = kernel.apply_keeping(
-                    x, buffers.core.k_mut(), Triangle::Lower, buffers.core.exp_mut(), buffers.core.nested,
-                    buffers.core.weighted, keep_products, ard_s2_buf, ard_s2_ready
+                    x, buffers.core.k_mut(), buffers.core.exp_mut(), buffers.core.nested, buffers.core.weighted,
+                    keep_products, ard_s2_buf, ard_s2_ready
                 );
             }
             if (!eval_res.has_value())
             {
                 return eval_res;
             }
-            return linalg::add_to_diag(buffers.core.k_mut(), static_cast<Storage>(likelihood.noise_variance()));
+            return linalg::rfp::rfp_add_to_diag(
+                buffers.core.k_mut(), static_cast<Storage>(likelihood.noise_variance())
+            );
         };
 
         if (auto ok = assemble_a(); !ok.has_value())
@@ -402,8 +414,8 @@ namespace cxxgpr
             return std::unexpected(std::move(ok).error());
         }
 
-        // Factor A = L * L^T, skipping speculative backup copies when previous factor jitter is zero.
-        auto jit_res = linalg::detail::factor_with_jitter_hysteresis(
+        // Factor A = L * L^T in RFP, skipping speculative backup copies when previous factor jitter is zero.
+        auto jit_res = linalg::rfp::rfp_factor_with_jitter_hysteresis(
             buffers.core.k_mut(), buffers.core.exp_mut(), buffers.core.factor_jitter, jitter, CholeskyStage::Fit,
             assemble_a
         );
@@ -414,7 +426,8 @@ namespace cxxgpr
 
         // Solve (L * L^T) * alpha = y in buffers.core.rhs and compute 0.5 * (y^T * alpha + log|A| + n * log(2*pi)).
         std::ranges::copy(y, buffers.core.rhs.begin());
-        if (auto sol_ok = linalg::solve_llt_in_place(buffers.core.k_ref(), std::span<Storage>(buffers.core.rhs));
+        if (auto sol_ok =
+                linalg::rfp::rfp_solve_llt_in_place(buffers.core.k_ref(), std::span<Storage>(buffers.core.rhs));
             !sol_ok.has_value())
         {
             return std::unexpected(std::move(sol_ok).error());
@@ -426,7 +439,7 @@ namespace cxxgpr
             return std::unexpected(std::move(dot_res).error());
         }
         auto logdet_res =
-            linalg::detail::log_det_from_l(buffers.core.k_ref(), linalg::detail::FactorValidation::AlreadyValidated);
+            linalg::rfp::rfp_log_det_from_l(buffers.core.k_ref(), linalg::detail::FactorValidation::AlreadyValidated);
         if (!logdet_res.has_value())
         {
             return std::unexpected(std::move(logdet_res).error());
@@ -509,15 +522,19 @@ namespace cxxgpr
                 return std::unexpected(GprError::length_mismatch("gradient output length mismatch"));
             }
 
-            // Ensure keep_plan walk buffers, leaf gradient scratch, and ARD s^2 buffers are allocated before factoring.
+            // Ensure keep_plan walk buffers, custom leaf dense scratch (if needed), and ARD s^2 buffers before
+            // factoring.
             const std::size_t products = kernel.kept_products();
             if (auto ok = buffers.core.ensure_weighted(kernel.weighted_buffers(products)); !ok.has_value())
             {
                 return std::unexpected(std::move(ok).error());
             }
-            if (auto ok = buffers.core.ensure_kernel_scratch(); !ok.has_value())
+            if (kernel.has_custom_leaf())
             {
-                return std::unexpected(std::move(ok).error());
+                if (auto ok = buffers.core.ensure_kernel_scratch(); !ok.has_value())
+                {
+                    return std::unexpected(std::move(ok).error());
+                }
             }
             if (auto ok = buffers.core.ensure_ard_s2(kernel.ard_leaf_count()); !ok.has_value())
             {
@@ -530,11 +547,11 @@ namespace cxxgpr
                 return mll_res;
             }
 
-            // Form W = alpha * alpha^T - A^-1 in parallel directly from L (aliasing k_matrix safely under Reuse).
+            // Form W = alpha * alpha^T - A^-1 in RFP directly from L (aliasing k_matrix safely under Reuse).
             const std::size_t n = buffers.core.order();
-            if (auto w_ok = compute_w_lower_from_cholesky<Storage>(
-                    buffers.core.k_ref(), std::span<const Storage>(buffers.core.rhs), buffers.core.exp_mut(),
-                    buffers.w_mut()
+            if (auto w_ok = linalg::rfp::rfp_compute_w(
+                    buffers.core.k_ref(), std::span<const Storage>(buffers.core.rhs), buffers.w_mut(),
+                    linalg::detail::FactorValidation::AlreadyValidated
                 );
                 !w_ok.has_value())
             {
@@ -545,11 +562,11 @@ namespace cxxgpr
                 (buffers.dist.has_value() && (buffers.dist->has_dist() || buffers.dist->has_ard())) ? &(*buffers.dist)
                                                                                                     : nullptr;
 
-            // Contract <W, dK/dtheta_p>_F across all kernel parameters in a single tree walk.
+            // Contract <W, dK/dtheta_p>_F across all kernel parameters in a single RFP tree walk.
             if (auto wg_ok = kernel.weighted_grads(
-                    x, dist_ptr, buffers.w_ref(), out_grad.subspan(0, n_kernel), buffers.core.kernel_scratch_mut(),
-                    buffers.core.nested, buffers.core.weighted, products, std::span<double>(buffers.core.col_partials),
-                    buffers.core.ard_s2_storage, buffers.core.ard_s2_ready
+                    x, dist_ptr, buffers.w_ref(), out_grad.subspan(0, n_kernel), buffers.core.exp_mut(),
+                    buffers.core.kernel_scratch_mut(), buffers.core.nested, buffers.core.weighted, products,
+                    std::span<double>(buffers.core.col_partials), buffers.core.ard_s2_storage, buffers.core.ard_s2_ready
                 );
                 !wg_ok.has_value())
             {

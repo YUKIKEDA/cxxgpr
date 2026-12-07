@@ -39,6 +39,7 @@
 | `d` | 整数、$> 0$（距離のみのモデルは 0） | はい | — | 特徴量の数 |
 | `has_factor` | 真偽値 | はい | — | `model.safetensors` に `l` と `alpha` があれば `true` |
 | `factor_kind` | 文字列 | はい | — | `"llt"`（コレスキー $LL^\top$）でなければならない |
+| `factor_layout` | 文字列 | いいえ | `"dense"` | `"rfp"`（`[n(n+1)/2]`）または旧 `"dense"`（`[n, n]`）。`save_with_factor` は `"rfp"` を出力し、`save` は省略する |
 | `factor_jitter` | 数値、$\ge 0$ | いいえ | `0.0` | モデルを分解したときに採用された対角ジッタ |
 | `precision` | 文字列 | いいえ | `"double"` | `"double"`、`"single"`、`"mixed"` |
 | `residual` | 文字列 | いいえ | `"promote_storage"` | `"mixed"` のときだけ。`"promote_storage"` か `"reevaluate_kernel"` |
@@ -241,7 +242,7 @@
 |---|---|---|---|---|
 | `x` | `[n, d]` | `F64` | 常に（距離のみのモデルは $d = 0$ なので省く） | 入力変換の前の学習入力 |
 | `y` | `[n]` | `F64` | 常に | 目的変数変換の前の学習目的変数 |
-| `l` | `[n, n]` | `double`: `F64`、`single` と `mixed`: `F32` | `has_factor` が `true` | $K + (\sigma_n^2 + j) I$ の下三角コレスキー因子 $L$。上三角は 0 で埋める |
+| `l` | `[n(n+1)/2]`（`"rfp"`）または `[n, n]`（旧 `"dense"`） | `double`: `F64`、`single` と `mixed`: `F32` | `has_factor` が `true` | $K + (\sigma_n^2 + j) I$ の下三角コレスキー因子 $L$。`"rfp"` では 1 次元 normal lower RFP（`TRANSR='N'`、`UPLO='L'`）、`"dense"` では上三角を 0 で埋めた列優先行列 |
 | `alpha` | `[n]` | `single`: `F32`、`double` と `mixed`: `F64` | `has_factor` が `true` | 変換後の目的変数空間での重み $\alpha = (K + (\sigma_n^2 + j) I)^{-1}\mathbf{y}'$。$j$ は `factor_jitter` |
 | `d2.<k>` | スカラースロット: `[n(n+1)/2]`、ARD スロット: `[dims, n(n+1)/2]` | `double`: `F64`、`single` と `mixed`: `F32` | 供給距離のモデル。スロット $k$ ごとに 1 つ | スロット $k$ の、検査済みの学習距離の下三角（下記） |
 
@@ -249,20 +250,20 @@
 
 ### レイアウトとバイト順
 
-行列 `x` と `l` は**列優先**（Fortran 順）で格納する。要素 $(i, j)$ は、平坦なインデックス $j \cdot n + i$ にある（`x` は $n$ 行 $d$ 列、`l` は $n$ 行 $n$ 列）。1 次元のテンソルは、ただの配列である。
+行列 `x`（および旧 `"dense"` の `l`）は**列優先**（Fortran 順）で格納する。要素 $(i, j)$ は平坦なインデックス $j \cdot n + i$ にある。`"rfp"` の下での `l` は、BLAS/LAPACK の normal lower Rectangular Full Packed 順（`TRANSR='N'`、`UPLO='L'`）で並んだ長さ $n(n+1)/2$ の 1 次元テンソルである。その他の 1 次元のテンソルはただの配列である。
 
-学習点が 6 個で特徴量が 1 個のモデルを、倍精度で `save_with_factor` により保存すると、ヘッダーは次のようになる（整形して示す。ファイルでは余分な空白なしで格納される）。
+学習点が 6 個で特徴量が 1 個のモデルを、倍精度で `save_with_factor` により保存すると（$n(n+1)/2 = 21$）、ヘッダーは次のようになる（整形して示す。ファイルでは余分な空白なしで格納される）。
 
 ```json
 {
-  "alpha": { "dtype": "F64", "shape": [6],    "data_offsets": [384, 432] },
-  "l":     { "dtype": "F64", "shape": [6, 6], "data_offsets": [96, 384] },
+  "alpha": { "dtype": "F64", "shape": [6],  "data_offsets": [264, 312] },
+  "l":     { "dtype": "F64", "shape": [21], "data_offsets": [96, 264] },
   "x":     { "dtype": "F64", "shape": [6, 1], "data_offsets": [0, 48] },
-  "y":     { "dtype": "F64", "shape": [6],    "data_offsets": [48, 96] }
+  "y":     { "dtype": "F64", "shape": [6],  "data_offsets": [48, 96] }
 }
 ```
 
-`"mixed"` のモデルでは、同じヘッダーで `l` が `F32`（`data_offsets` の幅は $4 n^2$ バイト）、`alpha` が `F64` になる。
+`"mixed"` のモデルでは、同じヘッダーで `l` が `F32`（`data_offsets` の幅は $2 n(n+1)$ バイト）、`alpha` が `F64` になる。
 
 ### Python での読み取り
 
@@ -278,13 +279,19 @@ def read_safetensors(path):
     dtypes = {"F64": "<f8", "F32": "<f4"}
     tensors = {}
     for name, meta in header.items():
+        if name == "__metadata__":
+            continue
         lo, hi = meta["data_offsets"]
         flat = np.frombuffer(data[lo:hi], dtype=dtypes[meta["dtype"]])
-        tensors[name] = flat.reshape(meta["shape"], order="F")  # column-major
+        if len(meta["shape"]) >= 2:
+            order = "C" if name.startswith("d2.") else "F"
+            tensors[name] = flat.reshape(meta["shape"], order=order)
+        else:
+            tensors[name] = flat
     return tensors
 ```
 
-`order="F"` を指定すると、`x` と `l` は保存時の形状と意味のまま、ビット単位で正確に復元される。1 次元のテンソル `y` と `alpha` では、指定しても結果は変わらない。
+`order="F"` を指定すると、`x`（および旧 `"dense"` の `l`）は保存時の形状と意味のまま復元される。1 次元のテンソル（`y`、`alpha`、`"rfp"` の `l`）はそのまま平坦な配列になる。
 
 ## 読み込み時の動作
 
@@ -301,15 +308,15 @@ def read_safetensors(path):
 9. `custom` ノードをレジストリで検索する。未知の `persist_id` は `PersistErrorKind::UnregisteredId`。
 10. `has_factor` が `false` なら、保存されたデータとハイパーパラメータから分解を再計算する。失敗は `GprErrorCode::CholeskyFailed`。
 
-`has_factor == true` のとき、ローダーは `l` と `alpha` を保存されたとおりに使い、再分解しない。`double` 精度では、`l` を読み取り専用のメモリマップへ直接結びつける。それ以外の `l` は、メモリへコピーする。
+`has_factor == true` のとき、ローダーは `l` と `alpha` を保存されたとおりに使い、再分解しない。`double` 精度かつ `factor_layout: "rfp"` では、`l` を読み取り専用のメモリマップへ直接結びつける。旧 `"dense"` チェックポイントは所有 RFP メモリへ詰め替え、それ以外の `l` はメモリへコピーする。
 
 ## エラー
 
 | 条件 | エラー |
 |---|---|
 | ファイルを開けない、読めない、書けない、マップできない | `PersistFailed`、`PersistErrorKind::Io` |
-| JSON が不正、キーが欠けている・型が違う、`save_id` の形式が不正、入れ子が 128 段を超える（読込時、または保存で書く `config.json`） | `PersistFailed`、`PersistErrorKind::Config` |
-| テンソルがない、形状や `dtype` が違う、アラインメントが合わない、有限でない要素がある、`__metadata__` / `cxxgpr.save_id` が不正、またはペア識別子の不一致・片側欠落 | `PersistFailed`、`PersistErrorKind::Tensor` |
+| JSON が不正、キーが欠けている・型が違う、未対応の `factor_layout`、`save_id` の形式が不正、入れ子が 128 段を超える（読込時、または保存で書く `config.json`） | `PersistFailed`、`PersistErrorKind::Config` |
+| テンソルがない、形状・ランク・`factor_layout` との不整合や `dtype` が違う、アラインメントが合わない、有限でない要素がある、`__metadata__` / `cxxgpr.save_id` が不正、またはペア識別子の不一致・片側欠落 | `PersistFailed`、`PersistErrorKind::Tensor` |
 | `model` キーがある、`LoadedGpr` で `distance` キーがある、`LoadedDistanceGpr` で `distance` キーがないか `distance.points` が別、`factor_kind` が `"llt"` 以外、`into_fitted` で精度が合わない | `PersistFailed`、`PersistErrorKind::WrongModel` |
 | ファイルの `persist_id` に登録されたファクトリがない | `PersistFailed`、`PersistErrorKind::UnregisteredId` |
 | `persist_id` が空、`cxxgpr.` で始まる、有効な UTF-8 でない、または二重登録 | `PersistFailed`、`PersistErrorKind::InvalidPersistId` |

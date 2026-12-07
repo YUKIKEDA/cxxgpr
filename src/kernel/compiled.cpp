@@ -19,6 +19,8 @@
 #include "core/noinline.hpp"
 #include "kernel/exp_simd.hpp"
 #include "kernel/leaf_eval.hpp"
+#include "kernel/rfp_ops.hpp"
+#include "linalg/rfp.hpp"
 
 #ifdef _OPENMP
 #    include <omp.h>
@@ -541,6 +543,32 @@ namespace cxxgpr
     {
         T* ptr = storage_.data() + (index * rows_ * cols_);
         return {ptr, rows, cols, rows};
+    }
+
+    /// @brief Allocates or resizes packed RFP nested scratch buffers for the specified depth and matrix order.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] depth Number of nested RFP levels required by composite terms.
+    /// @param[in] order Matrix order `n` determining per-level packed length `rfp_size(n)`.
+    template <KernelScalarConcept T> void NestedBuffers<T>::resize_rfp(std::size_t depth, std::size_t order)
+    {
+        rfp_depth_ = depth;
+        rfp_stride_ = rfp_size(order);
+        const std::size_t needed = rfp_depth_ * rfp_stride_;
+        if (rfp_storage_.size() < needed)
+        {
+            rfp_storage_.resize(needed);
+        }
+    }
+
+    /// @brief Returns a mutable normal lower RFP view for nested buffer `index`.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] index Zero-based nested RFP slot index.
+    /// @param[in] order Matrix order `n` of the RFP view.
+    /// @return Mutable `RfpMut<T>` backed by level `index`.
+    template <KernelScalarConcept T> RfpMut<T> NestedBuffers<T>::rfp_level(std::size_t index, std::size_t order)
+    {
+        T* ptr = rfp_storage_.data() + (index * rfp_stride_);
+        return {ptr, order};
     }
 
     /// @brief Internal flattened tree representation and evaluation engine for `CompiledKernel<T>`.
@@ -3966,6 +3994,1269 @@ namespace cxxgpr
             }
             return val;
         }
+
+        // --- RFP Evaluation & Adjoint Contraction Helpers ---
+
+        /// @brief Validates squared-distance matrix and destination RFP view before distance-only evaluation.
+        /// @param[in] dist Symmetric n x n lower-triangular squared-distance matrix.
+        /// @param[in] out Destination normal lower RFP view of order n.
+        /// @return Empty expected on success, or GprError on mode, shape, or finiteness failure.
+        [[nodiscard]] std::expected<void, GprError> validate_rfp_dist_call(MatrixRef<T> dist, RfpRef<T> out) const
+        {
+            if (coord_mode == CoordMode::Points || coord_mode == CoordMode::Mixed)
+            {
+                return std::unexpected(
+                    GprError::unsupported_kernel_operation(
+                        "coordinate-dependent kernel cannot be evaluated from squared distances"
+                    )
+                );
+            }
+            if (dist.rows() == 0U || dist.cols() == 0U || out.is_empty() || out.data() == nullptr)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            if (dist.rows() != dist.cols())
+            {
+                return std::unexpected(
+                    GprError::length_mismatch("distance matrix for square evaluation must be square")
+                );
+            }
+            if (out.order() != dist.rows())
+            {
+                return std::unexpected(GprError::length_mismatch("output RFP order mismatch"));
+            }
+            const std::size_t n = dist.rows();
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                if (!detail::all_finite_slice(&dist(col, col), n - col))
+                {
+                    return std::unexpected(GprError::non_finite_input());
+                }
+            }
+            return {};
+        }
+
+        /// @brief Validates coordinate matrix shape, RFP output order, and ARD dimensions without scanning entries.
+        /// @param[in] x Column-major n x d coordinate matrix.
+        /// @param[in] out Destination normal lower RFP view of order n.
+        /// @return Empty expected on success, or GprError on empty, order, or ARD dimension mismatch.
+        [[nodiscard]] std::expected<void, GprError> validate_rfp_points_shape(MatrixRef<T> x, RfpRef<T> out) const
+        {
+            if (x.rows() == 0U || x.cols() == 0U || out.is_empty() || out.data() == nullptr)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            if (out.order() != x.rows())
+            {
+                return std::unexpected(GprError::length_mismatch("output RFP order mismatch"));
+            }
+            return validate_ard_dims(x.cols());
+        }
+
+        /// @brief Validates coordinate matrix shape, ARD dimensions, and elementwise finiteness for RFP calls.
+        /// @param[in] x Column-major n x d coordinate matrix.
+        /// @param[in] out Destination normal lower RFP view of order n.
+        /// @return Empty expected on success, or GprError on shape or finiteness failure.
+        [[nodiscard]] std::expected<void, GprError> validate_rfp_points_call(MatrixRef<T> x, RfpRef<T> out) const
+        {
+            if (auto shape = validate_rfp_points_shape(x, out); !shape.has_value())
+            {
+                return shape;
+            }
+            return require_matrix_finite_simd(x);
+        }
+
+        /// @brief Checks that nested RFP buffer pool covers `level_idx` for matrix order `order`.
+        /// @param[in] nested Nested buffer pool to verify.
+        /// @param[in] level_idx Required nested slot index.
+        /// @param[in] order Matrix order `n`.
+        /// @param[out] err Error slot populated on insufficient capacity.
+        /// @return True when capacity suffices, false after setting `err`.
+        [[nodiscard]] bool ensure_rfp_nested_ok(
+            NestedBuffers<T>& nested, std::size_t level_idx, std::size_t order, std::optional<GprError>& err
+        ) const noexcept
+        {
+            if (nested.rfp_depth() <= level_idx || nested.rfp_stride() < rfp_size(order))
+            {
+                return fail_workspace_too_small(err);
+            }
+            return true;
+        }
+
+        /// @brief Context bundle passed across recursive RFP kernel evaluation calls.
+        /// @tparam LeafEval Callable evaluating a single leaf into an RFP destination view.
+        template <typename LeafEval> struct RfpEvalCtx
+        {
+            /// @brief Pre-allocated nested buffer pool.
+            NestedBuffers<T>& nested;
+            /// @brief Shared optional error slot capturing the first failure.
+            std::optional<GprError>& err;
+            /// @brief Leaf evaluation callback invoked for LeafRef nodes.
+            const LeafEval& eval_leaf;
+        };
+
+        /// @brief Recursively evaluates a kernel term tree into normal lower RFP storage.
+        /// @tparam LeafEval Callable evaluating a leaf node into `out`.
+        /// @param[in] term Current AST term node.
+        /// @param[out] out Normal lower RFP destination buffer.
+        /// @param[in,out] scratch Temporary non-aliasing RFP buffer.
+        /// @param[in] level_idx Current nested recursion depth.
+        /// @param[in] ctx Shared evaluation context.
+        /// @return True on success, false if `ctx.err` captured a failure.
+        template <typename LeafEval>
+        [[nodiscard]] bool eval_term_rfp_rec(
+            const Term& term,
+            const RfpMut<T>& out,
+            const RfpMut<T>& scratch,
+            std::size_t level_idx,
+            const RfpEvalCtx<LeafEval>& ctx
+        ) const
+        {
+            if (const auto* leaf = std::get_if<LeafRef>(&term))
+            {
+                return ctx.eval_leaf(leaf->leaf_idx, out, level_idx, ctx.err);
+            }
+            const bool is_sum = std::holds_alternative<SumTerm>(term);
+            const auto& terms = is_sum ? std::get<SumTerm>(term).terms : std::get<ProductTerm>(term).terms;
+            if (terms.empty())
+            {
+                return fail_empty_composite(ctx.err);
+            }
+            const std::size_t n = out.order();
+            if (!is_sum)
+            {
+                const T scale = constant_scale(terms);
+                bool has_varying = false;
+                for (const Term& child : terms)
+                {
+                    if (is_constant_term(child))
+                    {
+                        continue;
+                    }
+                    if (!has_varying)
+                    {
+                        if (!eval_term_rfp_rec(child, out, scratch, level_idx, ctx))
+                        {
+                            return false;
+                        }
+                        has_varying = true;
+                        continue;
+                    }
+                    if (std::holds_alternative<LeafRef>(child))
+                    {
+                        if (!eval_term_rfp_rec(child, scratch, out, level_idx, ctx))
+                        {
+                            return false;
+                        }
+                        detail::mul_rfp(out, scratch.as_ref());
+                    }
+                    else
+                    {
+                        if (!ensure_rfp_nested_ok(ctx.nested, level_idx, n, ctx.err))
+                        {
+                            return false;
+                        }
+                        const auto buf = ctx.nested.rfp_level(level_idx, n);
+                        if (!eval_term_rfp_rec(child, buf, scratch, level_idx + 1U, ctx))
+                        {
+                            return false;
+                        }
+                        detail::mul_rfp(out, buf.as_ref());
+                    }
+                }
+                if (!has_varying)
+                {
+                    detail::fill_rfp(out, scale);
+                    return true;
+                }
+                if (scale != T{1})
+                {
+                    detail::scale_rfp(out, scale);
+                }
+                return true;
+            }
+            if (!eval_term_rfp_rec(terms[0], out, scratch, level_idx, ctx))
+            {
+                return false;
+            }
+            for (std::size_t k = 1U; k < terms.size(); ++k)
+            {
+                if (std::holds_alternative<LeafRef>(terms[k]))
+                {
+                    if (!eval_term_rfp_rec(terms[k], scratch, out, level_idx, ctx))
+                    {
+                        return false;
+                    }
+                    detail::add_rfp(out, scratch.as_ref());
+                }
+                else
+                {
+                    if (!ensure_rfp_nested_ok(ctx.nested, level_idx, n, ctx.err))
+                    {
+                        return false;
+                    }
+                    const auto buf = ctx.nested.rfp_level(level_idx, n);
+                    if (!eval_term_rfp_rec(terms[k], buf, scratch, level_idx + 1U, ctx))
+                    {
+                        return false;
+                    }
+                    detail::add_rfp(out, buf.as_ref());
+                }
+            }
+            return true;
+        }
+
+        /// @brief Evaluates a `CustomKernel` leaf into dense nested scratch and packs lower triangle into RFP.
+        /// @param[in] custom Custom kernel leaf wrapper.
+        /// @param[in] n Matrix order.
+        /// @param[in] x Training coordinate matrix (unused when `dist_ptr != nullptr`).
+        /// @param[in] dist_ptr Optional precomputed squared-distance matrix pointer.
+        /// @param[out] out Normal lower RFP destination view.
+        /// @param[in,out] nested Nested dense scratch providing one or two n x n levels.
+        /// @return Empty expected on success, or GprError on evaluation/packing failure.
+        [[nodiscard]] std::expected<void, GprError> eval_custom_leaf_rfp(
+            const CustomKernel& custom,
+            std::size_t n,
+            MatrixRef<T> x,
+            const MatrixRef<T>* dist_ptr,
+            RfpMut<T> out,
+            NestedBuffers<T>& nested
+        ) const
+        {
+            if (dist_ptr != nullptr)
+            {
+                if (auto ok = ensure_nested(nested, 0U, n, n); !ok.has_value())
+                {
+                    return ok;
+                }
+                auto dense_out = nested.level(0U, n, n);
+                if (auto res = custom.template term<T>().apply(*dist_ptr, dense_out, Triangle::Lower); !res.has_value())
+                {
+                    return res;
+                }
+                return linalg::rfp::dense_lower_to_rfp(dense_out.as_ref(), out);
+            }
+            if (auto ok = ensure_nested(nested, 1U, n, n); !ok.has_value())
+            {
+                return ok;
+            }
+            auto dist_buf = nested.level(0U, n, n);
+            auto dense_out = nested.level(1U, n, n);
+            fill_square_sq_dist(x, dist_buf);
+            if (auto res = custom.template term<T>().apply(dist_buf.as_ref(), dense_out, Triangle::Lower);
+                !res.has_value())
+            {
+                return res;
+            }
+            return linalg::rfp::dense_lower_to_rfp(dense_out.as_ref(), out);
+        }
+
+        /// @brief Evaluates one kernel leaf from squared distances into RFP storage.
+        /// @param[in] leaf_idx Leaf index.
+        /// @param[in] dist n x n squared-distance matrix.
+        /// @param[out] out Normal lower RFP destination view.
+        /// @param[in,out] nested Dense scratch pool used if the leaf is custom.
+        /// @param[out] err Shared error slot.
+        /// @return True on success, false when `err` records a failure.
+        [[nodiscard]] CXXGPR_NOINLINE bool eval_leaf_dist_rfp_step(
+            std::size_t leaf_idx,
+            MatrixRef<T> dist,
+            RfpMut<T> out,
+            NestedBuffers<T>& nested,
+            std::optional<GprError>& err
+        ) const
+        {
+            const KernelLeaf& kl = leaves[leaf_idx];
+            if (const auto* custom = std::get_if<CustomKernel>(&kl))
+            {
+                return capture_expected(eval_custom_leaf_rfp(*custom, dist.rows(), {}, &dist, out, nested), err);
+            }
+            return capture_expected(detail::leaf_apply_dist_rfp(kl, dist, out, exp_mode), err);
+        }
+
+        /// @brief Evaluates one coordinate kernel leaf into RFP storage while optionally capturing ARD $s^2$.
+        /// @param[in] leaf_idx Leaf index.
+        /// @param[in] x Column-major n x d coordinate matrix.
+        /// @param[in] out Normal lower RFP destination view.
+        /// @param[in,out] nested Dense nested buffer pool used for custom leaves.
+        /// @param[in] cache Optional precomputed distance/ARD cache.
+        /// @param[out] ard_s2_buf Optional buffer capturing RFP-ordered ARD $s^2$.
+        /// @param[in,out] ard_s2_ready Readiness byte flags updated when ARD $s^2$ is captured.
+        /// @return Empty expected on success, or GprError.
+        [[nodiscard]] std::expected<void, GprError> eval_leaf_at_rfp(
+            std::size_t leaf_idx,
+            MatrixRef<T> x,
+            RfpMut<T> out,
+            NestedBuffers<T>& nested,
+            const DistanceCache<T>* cache = nullptr,
+            std::span<T> ard_s2_buf = {},
+            std::span<std::uint8_t> ard_s2_ready = {}
+        ) const
+        {
+            const KernelLeaf& kl = leaves[leaf_idx];
+            if (cache != nullptr && cache->has_dist() && leaf_reads_distances(kl))
+            {
+                const MatrixRef<T> dv = cache->dist_view();
+                if (const auto* custom = std::get_if<CustomKernel>(&kl))
+                {
+                    return eval_custom_leaf_rfp(*custom, x.rows(), x, &dv, out, nested);
+                }
+                return detail::leaf_apply_dist_rfp(kl, dv, out, exp_mode);
+            }
+            if (leaf_needs_ard(kl))
+            {
+                std::span<T> out_ard_s2{};
+                const std::size_t slot = leaf_ard_slots[leaf_idx];
+                const std::size_t per_dim = rfp_size(x.rows());
+                if (slot < ard_s2_ready.size() && per_dim > 0U && (ard_s2_buf.size() / per_dim) > slot)
+                {
+                    out_ard_s2 = ard_s2_buf.subspan(slot * per_dim, per_dim);
+                }
+                std::expected<void, GprError> res;
+                if (cache != nullptr && cache->has_ard())
+                {
+                    res = detail::leaf_apply_ard_packed_rfp(
+                        kl, cached_ls[leaf_idx], cache->ard_packed(), x.rows(), out, exp_mode, out_ard_s2
+                    );
+                }
+                else
+                {
+                    res = detail::leaf_apply_points_rfp(kl, x, out, exp_mode, cached_ls[leaf_idx], out_ard_s2);
+                }
+                if (res.has_value() && !out_ard_s2.empty())
+                {
+                    ard_s2_ready[slot] = 1U;
+                }
+                return res;
+            }
+            if (const auto* custom = std::get_if<CustomKernel>(&kl))
+            {
+                return eval_custom_leaf_rfp(*custom, x.rows(), x, nullptr, out, nested);
+            }
+            return detail::leaf_apply_points_rfp(kl, x, out, exp_mode, cached_ls[leaf_idx]);
+        }
+
+        /// @brief Evaluates one coordinate leaf in RFP mode and captures any error into `err`.
+        /// @param[in] leaf_idx Leaf index.
+        /// @param[in] x Coordinate matrix.
+        /// @param[out] out Normal lower RFP destination view.
+        /// @param[in,out] nested Dense nested scratch pool.
+        /// @param[in] cache Optional precomputed distance/ARD cache.
+        /// @param[out] ard_s2_buf Optional captured ARD $s^2$ buffer.
+        /// @param[in,out] ard_s2_ready Captured ARD $s^2$ readiness flags.
+        /// @param[out] err Error slot.
+        /// @return True on success, false on error.
+        [[nodiscard]] CXXGPR_NOINLINE bool eval_leaf_points_rfp_step(
+            std::size_t leaf_idx,
+            MatrixRef<T> x,
+            RfpMut<T> out,
+            NestedBuffers<T>& nested,
+            const DistanceCache<T>* cache,
+            std::span<T> ard_s2_buf,
+            std::span<std::uint8_t> ard_s2_ready,
+            std::optional<GprError>& err
+        ) const
+        {
+            return capture_expected(eval_leaf_at_rfp(leaf_idx, x, out, nested, cache, ard_s2_buf, ard_s2_ready), err);
+        }
+
+        /// @brief Recursively evaluates a coordinate kernel AST term into RFP storage.
+        /// @param[in] term AST term node.
+        /// @param[in] x Coordinate matrix.
+        /// @param[out] out Normal lower RFP destination view.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view.
+        /// @param[in,out] nested Nested buffer pool.
+        /// @param[in] level_idx Recursion depth index.
+        /// @param[in] cache Optional precomputed distance/ARD cache.
+        /// @param[out] err Shared error slot.
+        /// @param[out] ard_s2_buf Optional captured ARD $s^2$ buffer.
+        /// @param[in,out] ard_s2_ready Captured ARD $s^2$ readiness flags.
+        /// @return True on success, false when `err` records a failure.
+        [[nodiscard]] bool eval_term_points_rfp_rec(
+            const Term& term,
+            const MatrixRef<T>& x,
+            const RfpMut<T>& out,
+            const RfpMut<T>& scratch,
+            NestedBuffers<T>& nested,
+            std::size_t level_idx,
+            const DistanceCache<T>* cache,
+            std::optional<GprError>& err,
+            std::span<T> ard_s2_buf = {},
+            std::span<std::uint8_t> ard_s2_ready = {}
+        ) const
+        {
+            const auto leaf_eval =
+                [this, &x, &nested, cache, ard_s2_buf, ard_s2_ready](
+                    std::size_t leaf_idx, const RfpMut<T>& dst, std::size_t /*depth*/, std::optional<GprError>& e
+                )
+            {
+                return eval_leaf_points_rfp_step(leaf_idx, x, dst, nested, cache, ard_s2_buf, ard_s2_ready, e);
+            };
+            const RfpEvalCtx<decltype(leaf_eval)> ctx{
+                .nested = nested,
+                .err = err,
+                .eval_leaf = leaf_eval,
+            };
+            return eval_term_rfp_rec(term, out, scratch, level_idx, ctx);
+        }
+
+        /// @brief Evaluates a squared-distance kernel AST term into RFP storage.
+        /// @param[in] term Root AST term.
+        /// @param[in] dist Squared-distance matrix.
+        /// @param[out] out Normal lower RFP destination view.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view.
+        /// @param[in,out] nested Nested buffer pool.
+        /// @return Empty expected on success, or GprError.
+        [[nodiscard]] std::expected<void, GprError> eval_term_dist_rfp(
+            const Term& term, MatrixRef<T> dist, RfpMut<T> out, RfpMut<T> scratch, NestedBuffers<T>& nested
+        ) const
+        {
+            std::optional<GprError> err;
+            const auto leaf_eval =
+                [this, &dist, &nested](
+                    std::size_t leaf_idx, const RfpMut<T>& dst, std::size_t /*depth*/, std::optional<GprError>& e
+                )
+            {
+                return eval_leaf_dist_rfp_step(leaf_idx, dist, dst, nested, e);
+            };
+            const RfpEvalCtx<decltype(leaf_eval)> ctx{.nested = nested, .err = err, .eval_leaf = leaf_eval};
+            if (!eval_term_rfp_rec(term, out, scratch, 0U, ctx))
+            {
+                return std::unexpected(
+                    err.has_value() ? std::move(*err)
+                                    : GprError::unsupported_kernel_operation("kernel evaluation failed")
+                );
+            }
+            return {};
+        }
+
+        /// @brief Evaluates a coordinate kernel AST term into RFP storage.
+        /// @param[in] term Root AST term.
+        /// @param[in] x Coordinate matrix.
+        /// @param[out] out Normal lower RFP destination view.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view.
+        /// @param[in,out] nested Nested buffer pool.
+        /// @param[in] level_idx Initial nested level index.
+        /// @param[in] cache Optional precomputed distance/ARD cache.
+        /// @param[out] ard_s2_buf Optional captured ARD $s^2$ buffer.
+        /// @param[in,out] ard_s2_ready Captured ARD $s^2$ readiness flags.
+        /// @return Empty expected on success, or GprError.
+        [[nodiscard]] std::expected<void, GprError> eval_term_points_rfp(
+            const Term& term,
+            MatrixRef<T> x,
+            RfpMut<T> out,
+            RfpMut<T> scratch,
+            NestedBuffers<T>& nested,
+            std::size_t level_idx,
+            const DistanceCache<T>* cache = nullptr,
+            std::span<T> ard_s2_buf = {},
+            std::span<std::uint8_t> ard_s2_ready = {}
+        ) const
+        {
+            std::optional<GprError> err;
+            if (!eval_term_points_rfp_rec(
+                    term, x, out, scratch, nested, level_idx, cache, err, ard_s2_buf, ard_s2_ready
+                ))
+            {
+                return std::unexpected(
+                    err.has_value() ? std::move(*err)
+                                    : GprError::unsupported_kernel_operation("kernel evaluation failed")
+                );
+            }
+            return {};
+        }
+
+        /// @brief Evaluates one coordinate leaf into RFP storage, incrementally updating ARD $s^2$ when enabled.
+        /// @param[in] leaf_idx Leaf index.
+        /// @param[in] x Coordinate matrix.
+        /// @param[in] cache Optional precomputed distance/ARD cache.
+        /// @param[out] out Normal lower RFP destination view.
+        /// @param[in,out] nested Dense nested buffer pool.
+        /// @param[in,out] ard_s2_cache Caller-owned RFP-ordered ARD $s^2$ buffer.
+        /// @param[in,out] prev_ls Baseline lengthscales matching `ard_s2_cache`.
+        /// @param[in,out] s2_valid True while `ard_s2_cache` matches `prev_ls`.
+        /// @param[in,out] inc_steps Consecutive incremental delta updates applied.
+        /// @param[in] commit_s2 True to commit accepted baseline updates into `ard_s2_cache`.
+        /// @return Empty expected on success, or GprError.
+        [[nodiscard]] std::expected<void, GprError> eval_leaf_ard_incremental_rfp(
+            std::size_t leaf_idx,
+            MatrixRef<T> x,
+            const DistanceCache<T>* cache,
+            RfpMut<T> out,
+            NestedBuffers<T>& nested,
+            std::span<T> ard_s2_cache,
+            std::span<double> prev_ls,
+            bool& s2_valid,
+            std::size_t& inc_steps,
+            bool commit_s2
+        ) const
+        {
+            const KernelLeaf& kl = leaves[leaf_idx];
+            if (leaf_needs_ard(kl))
+            {
+                const std::span<const T> ard_packed =
+                    (cache != nullptr && cache->has_ard()) ? cache->ard_packed() : std::span<const T>{};
+                return detail::leaf_apply_ard_incremental_rfp(
+                    kl, cached_ls[leaf_idx], x, ard_packed, x.rows(), out, exp_mode, ard_s2_cache, prev_ls, s2_valid,
+                    inc_steps, commit_s2
+                );
+            }
+            return eval_leaf_at_rfp(leaf_idx, x, out, nested, cache);
+        }
+
+        /// @brief Context passed when combining precomputed per-leaf RFP Gram matrices.
+        struct CombineRfpCtx
+        {
+            /// @brief Span of immutable per-leaf RFP Gram views.
+            std::span<const RfpRef<T>> leaf_grams;
+            /// @brief Pre-allocated nested RFP buffer pool.
+            NestedBuffers<T>& nested;
+            /// @brief Error slot capturing the first composite combination failure.
+            std::optional<GprError>& err;
+        };
+
+        /// @brief Recursively combines precomputed leaf RFP Gram matrices according to sum/product AST nodes.
+        /// @param[in] term AST node to combine.
+        /// @param[out] out Normal lower RFP destination view.
+        /// @param[in] level_idx Current nested recursion depth.
+        /// @param[in] ctx Combination context.
+        /// @return True on success, false if `ctx.err` records an error.
+        [[nodiscard]] bool eval_combine_rfp_rec(
+            const Term& term, const RfpMut<T>& out, std::size_t level_idx, const CombineRfpCtx& ctx
+        ) const
+        {
+            if (const auto* leaf = std::get_if<LeafRef>(&term))
+            {
+                detail::copy_rfp(out, ctx.leaf_grams[leaf->leaf_idx]);
+                return true;
+            }
+            const bool is_sum = std::holds_alternative<SumTerm>(term);
+            const auto& terms = is_sum ? std::get<SumTerm>(term).terms : std::get<ProductTerm>(term).terms;
+            if (terms.empty())
+            {
+                return fail_empty_composite(ctx.err);
+            }
+            if (!eval_combine_rfp_rec(terms[0], out, level_idx, ctx))
+            {
+                return false;
+            }
+            const std::size_t n = out.order();
+            for (std::size_t k = 1U; k < terms.size(); ++k)
+            {
+                if (const auto* leaf = std::get_if<LeafRef>(&terms[k]))
+                {
+                    if (is_sum)
+                    {
+                        detail::add_rfp(out, ctx.leaf_grams[leaf->leaf_idx]);
+                    }
+                    else
+                    {
+                        detail::mul_rfp(out, ctx.leaf_grams[leaf->leaf_idx]);
+                    }
+                }
+                else
+                {
+                    if (!ensure_rfp_nested_ok(ctx.nested, level_idx, n, ctx.err))
+                    {
+                        return false;
+                    }
+                    const auto buf = ctx.nested.rfp_level(level_idx, n);
+                    if (!eval_combine_rfp_rec(terms[k], buf, level_idx + 1U, ctx))
+                    {
+                        return false;
+                    }
+                    if (is_sum)
+                    {
+                        detail::add_rfp(out, buf.as_ref());
+                    }
+                    else
+                    {
+                        detail::mul_rfp(out, buf.as_ref());
+                    }
+                }
+            }
+            return true;
+        }
+
+        /// @brief Evaluates composite Gram matrix in RFP storage while retaining top-level product factor Grams.
+        /// @param[in] x Coordinate matrix.
+        /// @param[in] cache Optional precomputed distance cache.
+        /// @param[out] out Normal lower RFP destination view.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view.
+        /// @param[in,out] nested Nested buffer pool.
+        /// @param[in,out] kept_bufs Nested RFP buffer pool retaining product factors for adjoints.
+        /// @param[in] products Number of product terms to keep.
+        /// @param[out] ard_s2_buf Optional captured ARD $s^2$ storage.
+        /// @param[in,out] ard_s2_ready Captured ARD $s^2$ readiness flags.
+        /// @return Empty expected on success, or GprError.
+        [[nodiscard]] std::expected<void, GprError> eval_keeping_rfp_impl(
+            MatrixRef<T> x,
+            const DistanceCache<T>* cache,
+            RfpMut<T> out,
+            RfpMut<T> scratch,
+            NestedBuffers<T>& nested,
+            NestedBuffers<T>& kept_bufs,
+            std::size_t products,
+            std::span<T> ard_s2_buf = {},
+            std::span<std::uint8_t> ard_s2_ready = {}
+        ) const
+        {
+            const auto roots = root_terms();
+            if (roots.empty())
+            {
+                return std::unexpected(GprError::unsupported_kernel_operation("composite kernel has no terms"));
+            }
+            if (!ard_s2_ready.empty())
+            {
+                std::ranges::fill(ard_s2_ready, std::uint8_t{0});
+            }
+            const std::size_t n = out.order();
+            const std::size_t rfp_len = rfp_size(n);
+            std::size_t kept = 0U;
+            std::size_t offset = 0U;
+            for (std::size_t r_idx = 0U; r_idx < roots.size(); ++r_idx)
+            {
+                const Term& t = roots[r_idx];
+                RfpMut<T> target = (r_idx == 0U) ? out : scratch;
+                bool keeps = false;
+                if (const auto* p = std::get_if<ProductTerm>(&t))
+                {
+                    const std::size_t v = varying_factors(p->terms);
+                    if (v >= 2U && kept < products)
+                    {
+                        keeps = true;
+                        ++kept;
+                        const T scale = constant_scale(p->terms);
+                        std::size_t v_idx = 0U;
+                        for (const auto& f : p->terms)
+                        {
+                            if (is_constant_term(f))
+                            {
+                                continue;
+                            }
+                            if (kept_bufs.rfp_depth() <= (offset + v_idx) || kept_bufs.rfp_stride() < rfp_len)
+                            {
+                                return std::unexpected(GprError::workspace_too_small());
+                            }
+                            auto kbuf = kept_bufs.rfp_level(offset + v_idx, n);
+                            RfpMut<T> tmp = scratch;
+                            std::size_t sub_level = 0U;
+                            if (r_idx > 0U && v_idx > 0U && !std::holds_alternative<LeafRef>(f))
+                            {
+                                std::optional<GprError> nested_err;
+                                if (!ensure_rfp_nested_ok(nested, 0U, n, nested_err))
+                                {
+                                    return std::unexpected(std::move(*nested_err));
+                                }
+                                tmp = nested.rfp_level(0U, n);
+                                sub_level = 1U;
+                            }
+                            if (auto res = eval_term_points_rfp(
+                                    f, x, kbuf, tmp, nested, sub_level, cache, ard_s2_buf, ard_s2_ready
+                                );
+                                !res.has_value())
+                            {
+                                return res;
+                            }
+                            if (v_idx == 0U)
+                            {
+                                detail::copy_rfp(target, kbuf.as_ref());
+                                if (scale != T{1})
+                                {
+                                    detail::scale_rfp(target, scale);
+                                }
+                            }
+                            else
+                            {
+                                detail::mul_rfp(target, kbuf.as_ref());
+                            }
+                            ++v_idx;
+                        }
+                        offset += v;
+                    }
+                }
+                if (!keeps)
+                {
+                    if (r_idx == 0U || std::holds_alternative<LeafRef>(t))
+                    {
+                        if (auto res = eval_term_points_rfp(
+                                t, x, target, scratch, nested, 0U, cache, ard_s2_buf, ard_s2_ready
+                            );
+                            !res.has_value())
+                        {
+                            return res;
+                        }
+                    }
+                    else
+                    {
+                        std::optional<GprError> nested_err;
+                        if (!ensure_rfp_nested_ok(nested, 0U, n, nested_err))
+                        {
+                            return std::unexpected(std::move(*nested_err));
+                        }
+                        auto nbuf = nested.rfp_level(0U, n);
+                        if (auto res =
+                                eval_term_points_rfp(t, x, nbuf, scratch, nested, 1U, cache, ard_s2_buf, ard_s2_ready);
+                            !res.has_value())
+                        {
+                            return res;
+                        }
+                        detail::add_rfp(out, nbuf.as_ref());
+                        continue;
+                    }
+                }
+                if (r_idx > 0U)
+                {
+                    detail::add_rfp(out, target.as_ref());
+                }
+            }
+            return {};
+        }
+
+        /// @brief Mutable state carried across single-pass RFP weighted gradient contractions.
+        struct WalkWeightedRfpCtx
+        {
+            /// @brief Training feature matrix view.
+            MatrixRef<T> x;
+            /// @brief Optional precomputed distance/ARD cache.
+            const DistanceCache<T>* cache;
+            /// @brief Forward-captured RFP-ordered ARD $s^2$ buffer.
+            std::span<const T> ard_s2_buf;
+            /// @brief Readiness bytes for `ard_s2_buf`.
+            std::span<const std::uint8_t> ard_s2_ready;
+            /// @brief Output hyperparameter gradient accumulator span.
+            std::span<double> out_grads;
+            /// @brief Non-aliasing RFP scratch matrix view.
+            RfpMut<T> rfp_scratch;
+            /// @brief Dense n x n scratch matrix view used only for custom leaves.
+            MatrixMut<T> custom_dense_scratch;
+            /// @brief Nested buffer pool for forward term/leaf evaluations.
+            NestedBuffers<T>& nested;
+            /// @brief Nested RFP adjoint pool for reverse-mode factor products.
+            NestedBuffers<T>& weighted_bufs;
+            /// @brief Per-column partial sum scratch for deterministic reductions.
+            std::span<double> col_partials;
+            /// @brief Product root term whose kept factor Grams reside in `weighted_bufs`, or nullptr.
+            const Term* kept_root;
+            /// @brief Slot offset inside `weighted_bufs` for kept product factors.
+            std::size_t kept_offset;
+            /// @brief Number of kept factor Grams available.
+            std::size_t kept_count;
+            /// @brief Shared error slot capturing the first failure.
+            std::optional<GprError>& err;
+        };
+
+        /// @brief Evaluates weighted parameter gradients and optional value contraction for one coordinate leaf in RFP.
+        /// @param[in] leaf Leaf AST reference.
+        /// @param[in] weight Incoming symmetric RFP adjoint weight matrix.
+        /// @param[out] out_grads Subspan receiving gradients for `leaf`.
+        /// @param[in] need_value True when parent product needs `<weight, K_leaf>_F`.
+        /// @param[in] ctx Shared contraction context.
+        /// @param[out] out_val Receives `<weight, K_leaf>_F` when `need_value` is true.
+        /// @return True on success, false if `ctx.err` captured a failure.
+        [[nodiscard]] CXXGPR_NOINLINE bool walk_weighted_rfp_leaf_step(
+            const LeafRef& leaf,
+            const RfpRef<T>& weight,
+            std::span<double> out_grads,
+            bool need_value,
+            const WalkWeightedRfpCtx& ctx,
+            double& out_val
+        ) const
+        {
+            const KernelLeaf& kl = leaves[leaf.leaf_idx];
+            if (const auto* ck = std::get_if<ConstantKernel>(&kl))
+            {
+                const double val = ck->constant() * detail::lower_sum_rfp(weight, ctx.col_partials);
+                out_grads[0] = val;
+                out_val = val;
+                return true;
+            }
+            if (const auto* wk = std::get_if<WhiteKernel>(&kl))
+            {
+                const double val = wk->variance() * detail::lower_diag_sum_rfp(weight);
+                out_grads[0] = val;
+                out_val = need_value ? val : 0.0;
+                return true;
+            }
+            if (leaf_needs_ard(kl))
+            {
+                const std::span<const T> ard_packed =
+                    (ctx.cache != nullptr && ctx.cache->has_ard()) ? ctx.cache->ard_packed() : std::span<const T>{};
+                std::span<const T> precomputed_s2{};
+                const std::size_t slot = leaf_ard_slots[leaf.leaf_idx];
+                const std::size_t per_dim = rfp_size(ctx.x.rows());
+                if (slot < ctx.ard_s2_ready.size() && ctx.ard_s2_ready[slot] != 0U && per_dim > 0U
+                    && (ctx.ard_s2_buf.size() / per_dim) > slot)
+                {
+                    precomputed_s2 = ctx.ard_s2_buf.subspan(slot * per_dim, per_dim);
+                }
+                return capture_expected_double(
+                    detail::leaf_ard_weighted_grads_rfp(
+                        kl, cached_ls[leaf.leaf_idx], ctx.x, ard_packed, weight, ctx.rfp_scratch, ctx.col_partials,
+                        out_grads, need_value, exp_mode, precomputed_s2
+                    ),
+                    out_val, ctx.err
+                );
+            }
+            if (std::holds_alternative<RbfKernel>(kl) || std::holds_alternative<MaternKernel>(kl)
+                || std::holds_alternative<PeriodicKernel>(kl) || std::holds_alternative<RationalQuadraticKernel>(kl)
+                || std::holds_alternative<LinearKernel>(kl))
+            {
+                const MatrixRef<T> dist_view =
+                    (ctx.cache != nullptr && ctx.cache->has_dist()) ? ctx.cache->dist_view() : MatrixRef<T>{};
+                return capture_expected_double(
+                    detail::leaf_iso_weighted_grads_rfp(
+                        kl, ctx.x, dist_view, weight, ctx.rfp_scratch, ctx.col_partials, out_grads, need_value, exp_mode
+                    ),
+                    out_val, ctx.err
+                );
+            }
+            const std::size_t n = ctx.x.rows();
+            if (ctx.custom_dense_scratch.rows() != n || ctx.custom_dense_scratch.cols() != n
+                || ctx.custom_dense_scratch.data() == nullptr)
+            {
+                return fail_workspace_too_small(ctx.err);
+            }
+            for (std::size_t p = 0U; p < leaf.param_count; ++p)
+            {
+                if (!capture_expected(
+                        grad_leaf_at(
+                            leaf.leaf_idx, ctx.x, ctx.cache, ctx.custom_dense_scratch, p, Triangle::Lower, ctx.nested, 0
+                        ),
+                        ctx.err
+                    ))
+                {
+                    return false;
+                }
+                if (!capture_expected(
+                        linalg::rfp::dense_lower_to_rfp(ctx.custom_dense_scratch.as_ref(), ctx.rfp_scratch), ctx.err
+                    ))
+                {
+                    return false;
+                }
+                out_grads[p] = detail::lower_frobenius_rfp(weight, ctx.rfp_scratch.as_ref(), ctx.col_partials);
+            }
+            if (need_value)
+            {
+                if (!capture_expected(
+                        eval_leaf_at(
+                            leaf.leaf_idx, ctx.x, ctx.custom_dense_scratch, Triangle::Lower, ctx.nested, 0, ctx.cache
+                        ),
+                        ctx.err
+                    ))
+                {
+                    return false;
+                }
+                if (!capture_expected(
+                        linalg::rfp::dense_lower_to_rfp(ctx.custom_dense_scratch.as_ref(), ctx.rfp_scratch), ctx.err
+                    ))
+                {
+                    return false;
+                }
+                out_val = detail::lower_frobenius_rfp(weight, ctx.rfp_scratch.as_ref(), ctx.col_partials);
+                return true;
+            }
+            out_val = 0.0;
+            return true;
+        }
+
+        /// @brief Writes weighted gradient for an all-constant product term in RFP mode.
+        /// @param[in] p Product AST node whose children are all ConstantKernels.
+        /// @param[in] weight Incoming RFP adjoint weight matrix.
+        /// @param[in] scale Precomputed product of constant leaf values.
+        /// @param[in] grad_offset Parameter offset into `ctx.out_grads`.
+        /// @param[in] ctx Shared contraction context.
+        /// @param[out] out_val Receives the full product contraction value.
+        CXXGPR_NOINLINE void walk_weighted_rfp_const_only(
+            const ProductTerm& p,
+            const RfpRef<T>& weight,
+            T scale,
+            std::size_t grad_offset,
+            const WalkWeightedRfpCtx& ctx,
+            double& out_val
+        ) const
+        {
+            const double val = static_cast<double>(scale) * detail::lower_sum_rfp(weight, ctx.col_partials);
+            std::size_t p_off = 0U;
+            for (const auto& f : p.terms)
+            {
+                const auto [fb, fe] = param_range(f);
+                ctx.out_grads[grad_offset + p_off] = val;
+                p_off += (fe - fb);
+            }
+            out_val = val;
+        }
+
+        /// @brief Applies constant-factor scaling to varying child gradients and fills constant-factor gradients.
+        /// @param[in] p Product AST node.
+        /// @param[in] scale Product of constant child factors.
+        /// @param[in] grad_offset Base offset into `ctx.out_grads`.
+        /// @param[in] varying_off Offset of the single varying child parameters relative to `grad_offset`.
+        /// @param[in] varying_count Parameter count of the single varying child.
+        /// @param[in] has_const True if `p` includes at least one constant child.
+        /// @param[in] ctx Shared contraction context.
+        /// @param[in,out] val Unscaled contraction value updated in place by `scale`.
+        CXXGPR_NOINLINE void walk_weighted_rfp_scale_and_fill_consts(
+            const ProductTerm& p,
+            T scale,
+            std::size_t grad_offset,
+            std::size_t varying_off,
+            std::size_t varying_count,
+            bool has_const,
+            const WalkWeightedRfpCtx& ctx,
+            double& val
+        ) const
+        {
+            if (has_const && scale != T{1})
+            {
+                const auto scale_d = static_cast<double>(scale);
+                val *= scale_d;
+                for (double& g : ctx.out_grads.subspan(grad_offset + varying_off, varying_count))
+                {
+                    g *= scale_d;
+                }
+            }
+            if (has_const)
+            {
+                std::size_t c_off = 0U;
+                for (const auto& f : p.terms)
+                {
+                    const auto [fb, fe] = param_range(f);
+                    if (is_constant_term(f))
+                    {
+                        ctx.out_grads[grad_offset + c_off] = val;
+                    }
+                    c_off += (fe - fb);
+                }
+            }
+        }
+
+        /// @brief Ensures all varying child factor RFP Grams reside in `ctx.weighted_bufs` prior to adjoint walk.
+        /// @param[in] p Product AST node.
+        /// @param[in] g_base Base slot index in `ctx.weighted_bufs`.
+        /// @param[in] next_cursor Scratch slot index following factor slots.
+        /// @param[in] varying Number of non-constant child terms.
+        /// @param[in] use_kept True when child Grams were already retained during forward `eval_keeping_rfp_impl`.
+        /// @param[in] ctx Shared contraction context.
+        /// @return True on success, false when `ctx.err` captures an error.
+        [[nodiscard]] CXXGPR_NOINLINE bool walk_weighted_rfp_prepare_factors(
+            const ProductTerm& p,
+            std::size_t g_base,
+            std::size_t next_cursor,
+            std::size_t varying,
+            bool use_kept,
+            const WalkWeightedRfpCtx& ctx
+        ) const
+        {
+            const std::size_t n = ctx.x.rows();
+            if (!use_kept)
+            {
+                std::size_t v_idx = 0U;
+                for (const auto& f : p.terms)
+                {
+                    if (is_constant_term(f))
+                    {
+                        continue;
+                    }
+                    if (!ensure_rfp_nested_ok(ctx.weighted_bufs, g_base + v_idx, n, ctx.err))
+                    {
+                        return false;
+                    }
+                    const auto g_buf = ctx.weighted_bufs.rfp_level(g_base + v_idx, n);
+                    if (!eval_term_points_rfp_rec(f, ctx.x, g_buf, ctx.rfp_scratch, ctx.nested, 0, ctx.cache, ctx.err))
+                    {
+                        return false;
+                    }
+                    ++v_idx;
+                }
+            }
+            else if (ctx.kept_count < varying)
+            {
+                return fail_workspace_too_small(ctx.err);
+            }
+            return ensure_rfp_nested_ok(ctx.weighted_bufs, next_cursor, n, ctx.err);
+        }
+
+        /// @brief Forms effective RFP adjoint `weight * scale * prod_{r != cur_v} G_r` in slot `next_cursor`.
+        /// @param[in] weight Incoming RFP adjoint weight matrix.
+        /// @param[in] scale Product of constant child factors.
+        /// @param[in] g_base Base slot index of varying child RFP Grams.
+        /// @param[in] next_cursor Output slot index receiving `w_eff`.
+        /// @param[in] varying Number of varying children.
+        /// @param[in] cur_v Index of excluded varying child.
+        /// @param[in] ctx Shared contraction context.
+        /// @return Immutable `RfpRef<T>` view over `w_eff`.
+        [[nodiscard]] CXXGPR_NOINLINE RfpRef<T> walk_weighted_rfp_build_weff(
+            const RfpRef<T>& weight,
+            T scale,
+            std::size_t g_base,
+            std::size_t next_cursor,
+            std::size_t varying,
+            std::size_t cur_v,
+            const WalkWeightedRfpCtx& ctx
+        ) const
+        {
+            const std::size_t n = ctx.x.rows();
+            const auto w_eff = ctx.weighted_bufs.rfp_level(next_cursor, n);
+            detail::copy_rfp(w_eff, weight);
+            if (scale != T{1})
+            {
+                detail::scale_rfp(w_eff, scale);
+            }
+            for (std::size_t r = 0U; r < varying; ++r)
+            {
+                if (r == cur_v)
+                {
+                    continue;
+                }
+                detail::mul_rfp(w_eff, ctx.weighted_bufs.rfp_level(g_base + r, n).as_ref());
+            }
+            return w_eff.as_ref();
+        }
+
+        /// @brief Finishes product contraction `<weight, K_p>_F` and populates constant-child gradients.
+        /// @param[in] p Product AST node.
+        /// @param[in] weight Incoming RFP adjoint weight matrix.
+        /// @param[in] scale Product of constant child factors.
+        /// @param[in] g_base Base slot index of varying child RFP Grams.
+        /// @param[in] next_cursor Scratch slot index used to accumulate factor product.
+        /// @param[in] varying Number of varying children.
+        /// @param[in] grad_offset Base offset into `ctx.out_grads`.
+        /// @param[in] has_const True if `p` includes at least one constant child.
+        /// @param[in] ctx Shared contraction context.
+        /// @return Full weighted contraction `<weight, K_p>_F`.
+        [[nodiscard]] CXXGPR_NOINLINE double walk_weighted_rfp_finish_product(
+            const ProductTerm& p,
+            const RfpRef<T>& weight,
+            T scale,
+            std::size_t g_base,
+            std::size_t next_cursor,
+            std::size_t varying,
+            std::size_t grad_offset,
+            bool has_const,
+            const WalkWeightedRfpCtx& ctx
+        ) const
+        {
+            const std::size_t n = ctx.x.rows();
+            const auto w_eff = ctx.weighted_bufs.rfp_level(next_cursor, n);
+            detail::copy_rfp(w_eff, weight);
+            if (scale != T{1})
+            {
+                detail::scale_rfp(w_eff, scale);
+            }
+            for (std::size_t r = 1U; r < varying; ++r)
+            {
+                detail::mul_rfp(w_eff, ctx.weighted_bufs.rfp_level(g_base + r, n).as_ref());
+            }
+            const double val = detail::lower_frobenius_rfp(
+                w_eff.as_ref(), ctx.weighted_bufs.rfp_level(g_base, n).as_ref(), ctx.col_partials
+            );
+            if (has_const)
+            {
+                std::size_t c_off = 0U;
+                for (const auto& f : p.terms)
+                {
+                    const auto [fb, fe] = param_range(f);
+                    if (is_constant_term(f))
+                    {
+                        ctx.out_grads[grad_offset + c_off] = val;
+                    }
+                    c_off += (fe - fb);
+                }
+            }
+            return val;
+        }
+
+        /// @brief Recursively propagates RFP adjoint weights down an AST term to accumulate parameter gradients.
+        /// @param[in] term Current AST term.
+        /// @param[in] weight Incoming symmetric RFP adjoint matrix.
+        /// @param[in] grad_offset Base offset into `ctx.out_grads`.
+        /// @param[in] walk_cursor Next free slot in `ctx.weighted_bufs`.
+        /// @param[in] need_value True when caller requires `<weight, K_term>_F`.
+        /// @param[in] ctx Shared contraction context.
+        /// @param[out] out_val Receives `<weight, K_term>_F` when `need_value` is true.
+        /// @return True on success, false if `ctx.err` records an error.
+        [[nodiscard]] bool walk_weighted_rfp_rec(
+            const Term& term,
+            const RfpRef<T>& weight,
+            std::size_t grad_offset,
+            std::size_t walk_cursor,
+            bool need_value,
+            const WalkWeightedRfpCtx& ctx,
+            double& out_val
+        ) const
+        {
+            if (const auto* s = std::get_if<SumTerm>(&term))
+            {
+                std::size_t p_off = 0U;
+                double value = 0.0;
+                for (const auto& child : s->terms)
+                {
+                    const auto [cb, ce] = param_range(child);
+                    double child_val = 0.0;
+                    if (!walk_weighted_rfp_rec(
+                            child, weight, grad_offset + p_off, walk_cursor, need_value, ctx, child_val
+                        ))
+                    {
+                        return false;
+                    }
+                    value += child_val;
+                    p_off += (ce - cb);
+                }
+                out_val = value;
+                return true;
+            }
+            if (const auto* leaf = std::get_if<LeafRef>(&term))
+            {
+                return walk_weighted_rfp_leaf_step(
+                    *leaf, weight, ctx.out_grads.subspan(grad_offset, leaf->param_count), need_value, ctx, out_val
+                );
+            }
+
+            const auto& p = std::get<ProductTerm>(term);
+            const std::size_t varying = varying_factors(p.terms);
+            const T scale = constant_scale(p.terms);
+            const bool has_const = (varying < p.terms.size());
+
+            if (varying == 0U)
+            {
+                walk_weighted_rfp_const_only(p, weight, scale, grad_offset, ctx, out_val);
+                return true;
+            }
+
+            if (varying == 1U)
+            {
+                double val = 0.0;
+                std::size_t p_off = 0U;
+                std::size_t varying_off = 0U;
+                std::size_t varying_count = 0U;
+                for (const auto& f : p.terms)
+                {
+                    const auto [fb, fe] = param_range(f);
+                    const std::size_t count = fe - fb;
+                    if (!is_constant_term(f))
+                    {
+                        varying_off = p_off;
+                        varying_count = count;
+                        if (!walk_weighted_rfp_rec(
+                                f, weight, grad_offset + p_off, walk_cursor, need_value || has_const, ctx, val
+                            ))
+                        {
+                            return false;
+                        }
+                    }
+                    p_off += count;
+                }
+                walk_weighted_rfp_scale_and_fill_consts(
+                    p, scale, grad_offset, varying_off, varying_count, has_const, ctx, val
+                );
+                out_val = val;
+                return true;
+            }
+
+            const bool use_kept = (ctx.kept_root == &term);
+            const std::size_t g_base = use_kept ? ctx.kept_offset : walk_cursor;
+            const std::size_t next_cursor = use_kept ? walk_cursor : (walk_cursor + varying);
+            if (!walk_weighted_rfp_prepare_factors(p, g_base, next_cursor, varying, use_kept, ctx))
+            {
+                return false;
+            }
+
+            std::size_t p_off = 0U;
+            std::size_t cur_v = 0U;
+            for (const auto& f : p.terms)
+            {
+                const auto [fb, fe] = param_range(f);
+                if (!is_constant_term(f))
+                {
+                    const RfpRef<T> w_eff_ref =
+                        walk_weighted_rfp_build_weff(weight, scale, g_base, next_cursor, varying, cur_v, ctx);
+                    double ignored_val = 0.0;
+                    if (!walk_weighted_rfp_rec(
+                            f, w_eff_ref, grad_offset + p_off, next_cursor + 1U, false, ctx, ignored_val
+                        ))
+                    {
+                        return false;
+                    }
+                    ++cur_v;
+                }
+                p_off += (fe - fb);
+            }
+
+            out_val = (need_value || has_const)
+                ? walk_weighted_rfp_finish_product(
+                      p, weight, scale, g_base, next_cursor, varying, grad_offset, has_const, ctx
+                  )
+                : 0.0;
+            return true;
+        }
+
+        /// @brief Drives single-pass RFP weighted gradient contraction across the root kernel term.
+        /// @param[in] term Root kernel term.
+        /// @param[in] x Coordinate matrix.
+        /// @param[in] cache Optional precomputed distance/ARD cache.
+        /// @param[in] weight Symmetric RFP adjoint matrix (e.g. `W = alpha*alpha^T - A^-1`).
+        /// @param[out] out_grads Output log-parameter gradient span.
+        /// @param[in,out] rfp_scratch Non-aliasing RFP scratch view.
+        /// @param[in,out] custom_dense_scratch Dense n x n scratch view used for custom leaves.
+        /// @param[in,out] nested Nested buffer pool for leaf evaluations.
+        /// @param[in,out] weighted_bufs Nested RFP pool for factor products and retained Grams.
+        /// @param[in] kept_offset Starting slot of retained factor Grams.
+        /// @param[in] kept_count Count of retained factor Grams.
+        /// @param[in] has_kept True when top-level product factors were retained.
+        /// @param[in] walk_cursor Initial free adjoint slot after kept buffers.
+        /// @param[in,out] col_partials Column partial sum scratch of length >= n.
+        /// @param[in] need_value True to compute and return `<weight, K>_F`.
+        /// @param[in] ard_s2_buf Optional captured ARD $s^2$ buffer.
+        /// @param[in] ard_s2_ready Captured ARD $s^2$ readiness flags.
+        /// @return Scalar `<weight, K>_F` on success, or GprError on failure.
+        [[nodiscard]] std::expected<double, GprError> walk_weighted_rfp(
+            const Term& term,
+            MatrixRef<T> x,
+            const DistanceCache<T>* cache,
+            RfpRef<T> weight,
+            std::span<double> out_grads,
+            RfpMut<T> rfp_scratch,
+            MatrixMut<T> custom_dense_scratch,
+            NestedBuffers<T>& nested,
+            NestedBuffers<T>& weighted_bufs,
+            std::size_t kept_offset,
+            std::size_t kept_count,
+            bool has_kept,
+            std::size_t walk_cursor,
+            std::span<double> col_partials,
+            bool need_value,
+            std::span<const T> ard_s2_buf = {},
+            std::span<const std::uint8_t> ard_s2_ready = {}
+        ) const
+        {
+            std::optional<GprError> err;
+            const WalkWeightedRfpCtx ctx{
+                .x = x,
+                .cache = cache,
+                .ard_s2_buf = ard_s2_buf,
+                .ard_s2_ready = ard_s2_ready,
+                .out_grads = out_grads,
+                .rfp_scratch = rfp_scratch,
+                .custom_dense_scratch = custom_dense_scratch,
+                .nested = nested,
+                .weighted_bufs = weighted_bufs,
+                .col_partials = col_partials,
+                .kept_root = has_kept ? &term : nullptr,
+                .kept_offset = kept_offset,
+                .kept_count = kept_count,
+                .err = err,
+            };
+            double val = 0.0;
+            if (!walk_weighted_rfp_rec(term, weight, 0U, walk_cursor, need_value, ctx, val))
+            {
+                return std::unexpected(
+                    err.has_value() ? std::move(*err)
+                                    : GprError::unsupported_kernel_operation("kernel evaluation failed")
+                );
+            }
+            return val;
+        }
     };
 
     // --- CompiledKernel<T> public methods ---
@@ -4173,6 +5464,32 @@ namespace cxxgpr
     NestedBuffers<T> CompiledKernel<T>::make_nested_buffers(std::size_t rows, std::size_t cols) const
     {
         return NestedBuffers<T>(impl_->nested_depth, rows, cols);
+    }
+
+    /// @brief Reports whether any flattened kernel leaf is a user-defined `CustomKernel`.
+    /// @tparam T Storage floating-point scalar type.
+    /// @return True iff at least one leaf holds a `CustomKernel`.
+    template <KernelScalarConcept T> bool CompiledKernel<T>::has_custom_leaf() const noexcept
+    {
+        return std::ranges::any_of(impl_->leaves, [](const KernelLeaf& kl) {
+            return std::holds_alternative<CustomKernel>(kl);
+        });
+    }
+
+    /// @brief Allocates packed RFP nested buffers (plus dense scratch only when a `CustomKernel` leaf is present).
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] order Matrix order `n`.
+    /// @return Pre-sized `NestedBuffers<T>` configured for RFP evaluation.
+    template <KernelScalarConcept T>
+    NestedBuffers<T> CompiledKernel<T>::make_rfp_nested_buffers(std::size_t order) const
+    {
+        NestedBuffers<T> nested;
+        nested.resize_rfp(impl_->nested_depth, order);
+        if (has_custom_leaf())
+        {
+            nested.resize(2U, order, order);
+        }
+        return nested;
     }
 
     /// @brief Writes all flattened log-space hyperparameters into `out`.
@@ -5145,6 +6462,19 @@ namespace cxxgpr
     /// @param[in] commit_s2 True to update `ard_s2_cache`/`prev_ls`; false for non-destructive trial evaluation.
     /// @return Empty expected on success, or index/validation/cache error.
     /// @retval GprErrorCode::IndexOutOfRange If `leaf_idx >= num_leaves()`.
+    /// @brief Evaluates a single leaf into RFP storage, using incremental ARD delta updates when valid.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf_idx Leaf index.
+    /// @param[in] x Column-major n x d coordinate matrix.
+    /// @param[in] cache Optional precomputed distance/ARD cache.
+    /// @param[out] out Normal lower RFP destination view.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @param[in,out] ard_s2_cache Caller-owned RFP-ordered ARD $s^2$ buffer.
+    /// @param[in,out] prev_ls Baseline lengthscales matching `ard_s2_cache`.
+    /// @param[in,out] s2_valid True while `ard_s2_cache` matches `prev_ls`.
+    /// @param[in,out] inc_steps Consecutive incremental delta updates applied.
+    /// @param[in] commit_s2 True to commit updates into `ard_s2_cache` and `prev_ls`.
+    /// @return Empty expected on success, or GprError.
     template <KernelScalarConcept T>
     std::expected<void, GprError> CompiledKernel<T>::apply_leaf_incremental(
         std::size_t leaf_idx,
@@ -5234,6 +6564,13 @@ namespace cxxgpr
     /// @retval GprErrorCode::EmptyInput If `out` is empty or null.
     /// @retval GprErrorCode::LengthMismatch If `out` is non-square, leaf count mismatches, or any leaf Gram shape
     /// differs from `out`.
+    /// @brief Reconstructs the composite RFP Gram matrix by combining precomputed per-leaf RFP views.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf_grams Span of immutable per-leaf RFP Gram views matching kernel leaves.
+    /// @param[out] out Normal lower RFP destination view.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view.
+    /// @param[in,out] nested Nested RFP buffer pool.
+    /// @return Empty expected on success, or GprError.
     template <KernelScalarConcept T>
     std::expected<void, GprError> CompiledKernel<T>::combine_from_leaf_grams(
         std::span<const MatrixRef<T>> leaf_grams,
@@ -5354,6 +6691,18 @@ namespace cxxgpr
     /// @param[out] ard_s2_buf Optional packed forward ARD $s^2$ storage.
     /// @param[in,out] ard_s2_ready Optional per-ARD-leaf readiness bytes.
     /// @return Empty expected on success, or validation/cache/workspace error.
+    /// @brief Evaluates the cached RFP Gram matrix while retaining top-level product factor Grams and ARD $s^2$.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[in] cache Precomputed distance and ARD cache.
+    /// @param[out] out Normal lower RFP destination view.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @param[in,out] kept_bufs Nested RFP buffer pool storing retained factor Grams.
+    /// @param[in] products Number of top-level product terms to retain.
+    /// @param[out] ard_s2_buf Optional pre-allocated RFP-ordered ARD $s^2$ storage.
+    /// @param[in,out] ard_s2_ready Readiness flags populated for captured ARD slots.
+    /// @return Empty expected on success, or GprError.
     template <KernelScalarConcept T>
     std::expected<void, GprError> CompiledKernel<T>::apply_cached_keeping(
         MatrixRef<T> x,
@@ -5406,6 +6755,21 @@ namespace cxxgpr
     /// @return Empty expected on success, or length/shape/cache/workspace error.
     /// @retval GprErrorCode::LengthMismatch If `out_grads.size() != num_params()` or cache/input dimensions mismatch.
     /// @retval GprErrorCode::WorkspaceTooSmall If `col_partials` or `weighted_bufs` is smaller than required.
+    /// @brief Contracts `<weight, dK/dtheta_p>_F` across all log-parameters directly over RFP buffers.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[in] cache Optional precomputed distance/ARD cache.
+    /// @param[in] weight Normal lower RFP symmetric adjoint weight matrix.
+    /// @param[out] out_grads Output log-parameter gradient span of length `num_params()`.
+    /// @param[in,out] rfp_scratch Non-aliasing RFP scratch view of order n.
+    /// @param[in,out] custom_dense_scratch Optional n x n dense scratch for `CustomKernel` leaves.
+    /// @param[in,out] nested Nested buffer pool for forward term/leaf evaluations.
+    /// @param[in,out] weighted_bufs Nested RFP adjoint pool retaining factor Grams.
+    /// @param[in] products Number of top-level product terms whose factors were kept.
+    /// @param[in,out] col_partials Per-column partial sum scratch of length >= n.
+    /// @param[in] ard_s2_buf Optional captured RFP-ordered ARD $s^2$ storage.
+    /// @param[in] ard_s2_ready Optional captured ARD $s^2$ readiness bytes.
+    /// @return Empty expected on success, or GprError.
     template <KernelScalarConcept T>
     std::expected<void, GprError> CompiledKernel<T>::weighted_grads(
         MatrixRef<T> x,
@@ -5475,6 +6839,439 @@ namespace cxxgpr
                 t, x, cache, weight_lower, out_grads.subspan(p_off, count), kernel_scratch, nested, weighted_bufs,
                 has_kept ? kept_off : 0U, has_kept ? v : 0U, has_kept, kept_total, col_partials, false, ard_s2_buf,
                 ard_s2_ready
+            );
+            if (!res.has_value())
+            {
+                return std::unexpected(std::move(res).error());
+            }
+            if (has_kept)
+            {
+                kept_off += v;
+            }
+            p_off += count;
+        }
+        return {};
+    }
+
+    /// @brief Evaluates the distance-based kernel matrix directly into normal lower RFP storage.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] dist Symmetric n x n lower-triangular squared-distance matrix.
+    /// @param[out] out Normal lower RFP destination matrix of order n.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view of order n.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::apply(
+        MatrixRef<T> dist, RfpMut<T> out, RfpMut<T> scratch, NestedBuffers<T>& nested
+    ) const
+    {
+        if (auto v = impl_->validate_rfp_dist_call(dist, out.as_ref()); !v.has_value())
+        {
+            return v;
+        }
+        if (auto sc = detail::require_rfp_scratch(out.as_ref(), scratch); !sc.has_value())
+        {
+            return sc;
+        }
+        return impl_->eval_term_dist_rfp(impl_->root, dist, out, scratch, nested);
+    }
+
+    /// @brief Evaluates the distance-based kernel matrix directly into RFP storage with local nested buffers.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] dist Symmetric n x n lower-triangular squared-distance matrix.
+    /// @param[out] out Normal lower RFP destination matrix of order n.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view of order n.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::apply(MatrixRef<T> dist, RfpMut<T> out, RfpMut<T> scratch) const
+    {
+        auto nested = make_rfp_nested_buffers(out.order());
+        return apply(dist, out, scratch, nested);
+    }
+
+    /// @brief Evaluates the coordinate kernel matrix directly into normal lower RFP storage.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[out] out Normal lower RFP destination matrix of order n.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view of order n.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::apply_points(
+        MatrixRef<T> x, RfpMut<T> out, RfpMut<T> scratch, NestedBuffers<T>& nested
+    ) const
+    {
+        if (auto v = impl_->validate_rfp_points_call(x, out.as_ref()); !v.has_value())
+        {
+            return v;
+        }
+        if (auto sc = detail::require_rfp_scratch(out.as_ref(), scratch); !sc.has_value())
+        {
+            return sc;
+        }
+        return impl_->eval_term_points_rfp(impl_->root, x, out, scratch, nested, 0);
+    }
+
+    /// @brief Evaluates the coordinate kernel matrix directly into RFP storage with local nested buffers.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[out] out Normal lower RFP destination matrix of order n.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view of order n.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::apply_points(
+        MatrixRef<T> x, RfpMut<T> out, RfpMut<T> scratch
+    ) const
+    {
+        auto nested = make_rfp_nested_buffers(out.order());
+        return apply_points(x, out, scratch, nested);
+    }
+
+    /// @brief Evaluates the coordinate kernel matrix directly into RFP storage reusing a DistanceCache.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[in] cache Precomputed distance and ARD squared-difference cache.
+    /// @param[out] out Normal lower RFP destination matrix of order n.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view of order n.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::apply_cached(
+        MatrixRef<T> x, const DistanceCache<T>& cache, RfpMut<T> out, RfpMut<T> scratch, NestedBuffers<T>& nested
+    ) const
+    {
+        if (auto v = impl_->validate_rfp_points_call(x, out.as_ref()); !v.has_value())
+        {
+            return v;
+        }
+        if (auto sc = detail::require_rfp_scratch(out.as_ref(), scratch); !sc.has_value())
+        {
+            return sc;
+        }
+        if (auto cs = impl_->validate_cache_shape(x, cache); !cs.has_value())
+        {
+            return cs;
+        }
+        return impl_->eval_term_points_rfp(impl_->root, x, out, scratch, nested, 0, &cache);
+    }
+
+    /// @brief Evaluates the coordinate kernel matrix into RFP storage using a DistanceCache and local nested buffers.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[in] cache Precomputed distance and ARD squared-difference cache.
+    /// @param[out] out Normal lower RFP destination matrix of order n.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view of order n.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::apply_cached(
+        MatrixRef<T> x, const DistanceCache<T>& cache, RfpMut<T> out, RfpMut<T> scratch
+    ) const
+    {
+        auto nested = make_rfp_nested_buffers(out.order());
+        return apply_cached(x, cache, out, scratch, nested);
+    }
+
+    /// @brief Evaluates the RFP Gram matrix while retaining top-level product factor Grams and optional ARD $s^2$.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[out] out Normal lower RFP destination view.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @param[in,out] kept_bufs Nested RFP buffer pool storing retained factor Grams.
+    /// @param[in] products Number of top-level product terms to retain.
+    /// @param[out] ard_s2_buf Optional pre-allocated RFP-ordered ARD $s^2$ storage.
+    /// @param[in,out] ard_s2_ready Readiness flags populated for captured ARD slots.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::apply_keeping(
+        MatrixRef<T> x,
+        RfpMut<T> out,
+        RfpMut<T> scratch,
+        NestedBuffers<T>& nested,
+        NestedBuffers<T>& kept_bufs,
+        std::size_t products,
+        std::span<T> ard_s2_buf,
+        std::span<std::uint8_t> ard_s2_ready
+    ) const
+    {
+        if (auto v = impl_->validate_rfp_points_call(x, out.as_ref()); !v.has_value())
+        {
+            return v;
+        }
+        if (auto sc = detail::require_rfp_scratch(out.as_ref(), scratch); !sc.has_value())
+        {
+            return sc;
+        }
+        return impl_->eval_keeping_rfp_impl(
+            x, nullptr, out, scratch, nested, kept_bufs, products, ard_s2_buf, ard_s2_ready
+        );
+    }
+
+    /// @brief Evaluates the cached RFP Gram matrix while retaining top-level product factor Grams and ARD $s^2$.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[in] cache Precomputed distance and ARD cache.
+    /// @param[out] out Normal lower RFP destination view.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @param[in,out] kept_bufs Nested RFP buffer pool storing retained factor Grams.
+    /// @param[in] products Number of top-level product terms to retain.
+    /// @param[out] ard_s2_buf Optional pre-allocated RFP-ordered ARD $s^2$ storage.
+    /// @param[in,out] ard_s2_ready Readiness flags populated for captured ARD slots.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::apply_cached_keeping(
+        MatrixRef<T> x,
+        const DistanceCache<T>& cache,
+        RfpMut<T> out,
+        RfpMut<T> scratch,
+        NestedBuffers<T>& nested,
+        NestedBuffers<T>& kept_bufs,
+        std::size_t products,
+        std::span<T> ard_s2_buf,
+        std::span<std::uint8_t> ard_s2_ready
+    ) const
+    {
+        if (auto v = impl_->validate_rfp_points_call(x, out.as_ref()); !v.has_value())
+        {
+            return v;
+        }
+        if (auto sc = detail::require_rfp_scratch(out.as_ref(), scratch); !sc.has_value())
+        {
+            return sc;
+        }
+        if (auto cs = impl_->validate_cache_shape(x, cache); !cs.has_value())
+        {
+            return cs;
+        }
+        return impl_->eval_keeping_rfp_impl(
+            x, &cache, out, scratch, nested, kept_bufs, products, ard_s2_buf, ard_s2_ready
+        );
+    }
+
+    /// @brief Evaluates a single leaf into RFP storage, using incremental ARD delta updates when valid.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf_idx Leaf index.
+    /// @param[in] x Column-major n x d coordinate matrix.
+    /// @param[in] cache Optional precomputed distance/ARD cache.
+    /// @param[out] out Normal lower RFP destination view.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @param[in,out] ard_s2_cache Caller-owned RFP-ordered ARD $s^2$ buffer.
+    /// @param[in,out] prev_ls Baseline lengthscales matching `ard_s2_cache`.
+    /// @param[in,out] s2_valid True while `ard_s2_cache` matches `prev_ls`.
+    /// @param[in,out] inc_steps Consecutive incremental delta updates applied.
+    /// @param[in] commit_s2 True to commit updates into `ard_s2_cache` and `prev_ls`.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::apply_leaf_incremental(
+        std::size_t leaf_idx,
+        MatrixRef<T> x,
+        const DistanceCache<T>* cache,
+        RfpMut<T> out,
+        NestedBuffers<T>& nested,
+        std::span<T> ard_s2_cache,
+        std::span<double> prev_ls,
+        bool& s2_valid,
+        std::size_t& inc_steps,
+        bool commit_s2
+    ) const
+    {
+        if (leaf_idx >= impl_->leaves.size())
+        {
+            return std::unexpected(GprError::index_out_of_range("kernel leaf index out of range"));
+        }
+        if (auto v = impl_->validate_rfp_points_shape(x, out.as_ref()); !v.has_value())
+        {
+            return v;
+        }
+        if (cache != nullptr)
+        {
+            if (auto cs = impl_->validate_cache_shape(x, *cache); !cs.has_value())
+            {
+                return cs;
+            }
+        }
+        return impl_->eval_leaf_ard_incremental_rfp(
+            leaf_idx, x, cache, out, nested, ard_s2_cache, prev_ls, s2_valid, inc_steps, commit_s2
+        );
+    }
+
+    /// @brief Commits accepted lengthscales of `leaf_idx` to its RFP-ordered `ard_s2_cache` baseline.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf_idx Leaf index.
+    /// @param[in] x Column-major n x d coordinate matrix.
+    /// @param[in] cache Optional precomputed distance/ARD cache.
+    /// @param[in,out] ard_s2_cache Caller-owned RFP-ordered ARD $s^2$ buffer.
+    /// @param[in,out] prev_ls Baseline lengthscales updated upon commit.
+    /// @param[in,out] s2_valid Set true when the baseline cache is valid.
+    /// @param[in,out] inc_steps Reset incremental delta counter on commit.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::commit_leaf_ard_s2_rfp(
+        std::size_t leaf_idx,
+        MatrixRef<T> x,
+        const DistanceCache<T>* cache,
+        std::span<T> ard_s2_cache,
+        std::span<double> prev_ls,
+        bool& s2_valid,
+        std::size_t& inc_steps
+    ) const
+    {
+        if (leaf_idx >= impl_->leaves.size())
+        {
+            return std::unexpected(GprError::index_out_of_range("kernel leaf index out of range"));
+        }
+        if (x.is_empty() || x.data() == nullptr)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        if (cache != nullptr)
+        {
+            if (auto cs = impl_->validate_cache_shape(x, *cache); !cs.has_value())
+            {
+                return cs;
+            }
+        }
+        const KernelLeaf& kl = impl_->leaves[leaf_idx];
+        if (!leaf_needs_ard(kl))
+        {
+            return {};
+        }
+        const std::span<const T> ard_packed =
+            (cache != nullptr && cache->has_ard()) ? cache->ard_packed() : std::span<const T>{};
+        return detail::leaf_commit_ard_s2_rfp(
+            kl, impl_->cached_ls[leaf_idx], x, ard_packed, x.rows(), ard_s2_cache, prev_ls, s2_valid, inc_steps
+        );
+    }
+
+    /// @brief Reconstructs the composite RFP Gram matrix by combining precomputed per-leaf RFP views.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] leaf_grams Span of immutable per-leaf RFP Gram views matching kernel leaves.
+    /// @param[out] out Normal lower RFP destination view.
+    /// @param[in,out] scratch Non-aliasing RFP scratch view.
+    /// @param[in,out] nested Nested RFP buffer pool.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::combine_from_leaf_grams(
+        std::span<const RfpRef<T>> leaf_grams, RfpMut<T> out, RfpMut<T> scratch, NestedBuffers<T>& nested
+    ) const
+    {
+        if (out.is_empty() || out.data() == nullptr)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        if (auto sc = detail::require_rfp_scratch(out.as_ref(), scratch); !sc.has_value())
+        {
+            return sc;
+        }
+        if (leaf_grams.size() != impl_->leaves.size())
+        {
+            return std::unexpected(GprError::length_mismatch("leaf Gram count does not match compiled kernel leaves"));
+        }
+        for (const auto& gram : leaf_grams)
+        {
+            if (gram.order() != out.order() || gram.data() == nullptr)
+            {
+                return std::unexpected(GprError::length_mismatch("leaf Gram matrix order mismatch"));
+            }
+        }
+        std::optional<GprError> err;
+        const typename Impl::CombineRfpCtx ctx{
+            .leaf_grams = leaf_grams,
+            .nested = nested,
+            .err = err,
+        };
+        if (!impl_->eval_combine_rfp_rec(impl_->root, out, 0U, ctx))
+        {
+            return std::unexpected(
+                err.has_value() ? std::move(*err) : GprError::unsupported_kernel_operation("kernel evaluation failed")
+            );
+        }
+        return {};
+    }
+
+    /// @brief Contracts `<weight, dK/dtheta_p>_F` across all log-parameters directly over RFP buffers.
+    /// @tparam T Storage floating-point scalar type.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[in] cache Optional precomputed distance/ARD cache.
+    /// @param[in] weight Normal lower RFP symmetric adjoint weight matrix.
+    /// @param[out] out_grads Output log-parameter gradient span of length `num_params()`.
+    /// @param[in,out] rfp_scratch Non-aliasing RFP scratch view of order n.
+    /// @param[in,out] custom_dense_scratch Optional n x n dense scratch for `CustomKernel` leaves.
+    /// @param[in,out] nested Nested buffer pool for forward term/leaf evaluations.
+    /// @param[in,out] weighted_bufs Nested RFP adjoint pool retaining factor Grams.
+    /// @param[in] products Number of top-level product terms whose factors were kept.
+    /// @param[in,out] col_partials Per-column partial sum scratch of length >= n.
+    /// @param[in] ard_s2_buf Optional captured RFP-ordered ARD $s^2$ storage.
+    /// @param[in] ard_s2_ready Optional captured ARD $s^2$ readiness bytes.
+    /// @return Empty expected on success, or GprError.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> CompiledKernel<T>::weighted_grads(
+        MatrixRef<T> x,
+        const DistanceCache<T>* cache,
+        RfpRef<T> weight,
+        std::span<double> out_grads,
+        RfpMut<T> rfp_scratch,
+        MatrixMut<T> custom_dense_scratch,
+        NestedBuffers<T>& nested,
+        NestedBuffers<T>& weighted_bufs,
+        std::size_t products,
+        std::span<double> col_partials,
+        std::span<const T> ard_s2_buf,
+        std::span<const std::uint8_t> ard_s2_ready
+    ) const
+    {
+        if (out_grads.size() != impl_->bindings.size())
+        {
+            return std::unexpected(GprError::length_mismatch("weighted_grads output length mismatch"));
+        }
+        if (auto v = impl_->validate_rfp_points_call(x, weight); !v.has_value())
+        {
+            return v;
+        }
+        if (cache != nullptr)
+        {
+            if (auto cs = impl_->validate_cache_shape(x, *cache); !cs.has_value())
+            {
+                return cs;
+            }
+        }
+        if (auto sc = detail::require_rfp_scratch(weight, rfp_scratch); !sc.has_value())
+        {
+            return sc;
+        }
+        if (col_partials.size() < x.rows())
+        {
+            return std::unexpected(GprError::workspace_too_small());
+        }
+        const std::size_t needed_bufs = weighted_buffers(products);
+        if (weighted_bufs.rfp_depth() < needed_bufs || weighted_bufs.rfp_stride() < rfp_size(x.rows()))
+        {
+            return std::unexpected(GprError::workspace_too_small());
+        }
+        const std::size_t kept_total = impl_->kept_grams_count(products);
+        std::size_t p_off = 0U;
+        std::size_t kept_idx = 0U;
+        std::size_t kept_off = 0U;
+        for (const auto& t : impl_->root_terms())
+        {
+            const auto [tb, te] = Impl::param_range(t);
+            const std::size_t count = te - tb;
+            std::size_t v = 0U;
+            bool has_kept = false;
+            if (const auto* p = std::get_if<typename Impl::ProductTerm>(&t))
+            {
+                v = impl_->varying_factors(p->terms);
+                if (v >= 2U && kept_idx < products)
+                {
+                    has_kept = true;
+                    ++kept_idx;
+                }
+            }
+            auto res = impl_->walk_weighted_rfp(
+                t, x, cache, weight, out_grads.subspan(p_off, count), rfp_scratch, custom_dense_scratch, nested,
+                weighted_bufs, has_kept ? kept_off : 0U, has_kept ? v : 0U, has_kept, kept_total, col_partials, false,
+                ard_s2_buf, ard_s2_ready
             );
             if (!res.has_value())
             {

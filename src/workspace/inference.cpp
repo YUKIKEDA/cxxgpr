@@ -22,6 +22,7 @@
 #endif
 
 #include "linalg/blas_backend.hpp"
+#include "linalg/rfp.hpp"
 #include "workspace/predict_diagonal.hpp"
 #include "workspace/sample_draws.hpp"
 
@@ -46,19 +47,20 @@ namespace cxxgpr
         template <PrecisionPolicyConcept P>
         [[nodiscard]] std::expected<void, GprError> validate_predict_inputs(
             MatrixRef<typename P::Storage> x_train,
-            MatrixRef<typename P::Storage> l_factor,
+            RfpRef<typename P::Storage> l_factor,
             std::span<const typename P::Refine> alpha,
             MatrixRef<typename P::Storage> x_query
         )
         {
             // Enforce validation order: non-empty -> factor & alpha dimensions -> feature dim -> finiteness.
-            if (x_train.is_empty() || x_query.is_empty() || l_factor.is_empty() || alpha.empty())
+            if (x_train.is_empty() || x_query.is_empty() || l_factor.is_empty() || l_factor.data() == nullptr
+                || alpha.empty())
             {
                 return std::unexpected(GprError::empty_input());
             }
             const std::size_t n = x_train.rows();
             const std::size_t d = x_train.cols();
-            if (l_factor.rows() != n || l_factor.cols() != n)
+            if (l_factor.order() != n)
             {
                 return std::unexpected(
                     GprError::length_mismatch("Cholesky factor dimension must match training samples")
@@ -106,7 +108,7 @@ namespace cxxgpr
         [[nodiscard]] std::expected<void, GprError> compute_mean_and_v_into(
             const CompiledKernel<typename P::Storage>& kernel,
             MatrixRef<typename P::Storage> x_train,
-            MatrixRef<typename P::Storage> l_factor,
+            RfpRef<typename P::Storage> l_factor,
             std::span<const typename P::Refine> alpha,
             MatrixRef<typename P::Storage> x_query,
             QueryWorkspace<P>& workspace,
@@ -162,7 +164,8 @@ namespace cxxgpr
             }
 
             // Overwrite K_* in place with V = L^-1 * K_* for subsequent variance/covariance projection.
-            if (auto solve = linalg::detail::solve_lower(l_factor, k_star_mut, validation); !solve.has_value())
+            if (auto solve = linalg::rfp::rfp_solve_lower_in_place(l_factor, k_star_mut, validation);
+                !solve.has_value())
             {
                 return solve;
             }
@@ -199,7 +202,7 @@ namespace cxxgpr
         const CompiledKernel<typename P::Storage>& kernel,
         const GaussianLikelihood& likelihood,
         MatrixRef<typename P::Storage> x_train,
-        MatrixRef<typename P::Storage> l_factor,
+        RfpRef<typename P::Storage> l_factor,
         std::span<const typename P::Refine> alpha,
         MatrixRef<typename P::Storage> x_query,
         const PredictOptions& options,
@@ -293,7 +296,7 @@ namespace cxxgpr
         const CompiledKernel<typename P::Storage>& kernel,
         const GaussianLikelihood& likelihood,
         MatrixRef<typename P::Storage> x_train,
-        MatrixRef<typename P::Storage> l_factor,
+        RfpRef<typename P::Storage> l_factor,
         std::span<const typename P::Refine> alpha,
         MatrixRef<typename P::Storage> x_query,
         const PredictOptions& options,
@@ -331,7 +334,7 @@ namespace cxxgpr
         const CompiledKernel<typename P::Storage>& kernel,
         const GaussianLikelihood& likelihood,
         MatrixRef<typename P::Storage> x_train,
-        MatrixRef<typename P::Storage> l_factor,
+        RfpRef<typename P::Storage> l_factor,
         std::span<const typename P::Refine> alpha,
         MatrixRef<typename P::Storage> x_query,
         const PredictOptions& options,
@@ -373,7 +376,7 @@ namespace cxxgpr
         const CompiledKernel<typename P::Storage>& kernel,
         const GaussianLikelihood& likelihood,
         MatrixRef<typename P::Storage> x_train,
-        MatrixRef<typename P::Storage> l_factor,
+        RfpRef<typename P::Storage> l_factor,
         std::span<const typename P::Refine> alpha,
         MatrixRef<typename P::Storage> x_query,
         const PredictOptions& options,
@@ -457,7 +460,7 @@ namespace cxxgpr
         const CompiledKernel<typename P::Storage>& kernel,
         const GaussianLikelihood& likelihood,
         MatrixRef<typename P::Storage> x_train,
-        MatrixRef<typename P::Storage> l_factor,
+        RfpRef<typename P::Storage> l_factor,
         std::span<const typename P::Refine> alpha,
         MatrixRef<typename P::Storage> x_query,
         const PredictOptions& options,
@@ -606,7 +609,7 @@ namespace cxxgpr
         const CompiledKernel<typename P::Storage>& kernel,
         const GaussianLikelihood& likelihood,
         MatrixRef<typename P::Storage> x_train,
-        MatrixRef<typename P::Storage> l_factor,
+        RfpRef<typename P::Storage> l_factor,
         std::span<const typename P::Refine> alpha,
         MatrixRef<typename P::Storage> x_query,
         std::size_t n_draws,
@@ -645,7 +648,7 @@ namespace cxxgpr
     /// @param[in] alpha Pre-solved weight vector A^-1 * y in refine precision (length n).
     /// @param[in] y_train Transformed training target vector y in refine precision (length n).
     /// @param[in] options Prediction configuration selecting latent or observation LOO variance.
-    /// @param[in,out] scratch_n_by_n Caller-provided n x n mutable workspace for L^-1 computation.
+    /// @param[in,out] scratch_rfp Caller-provided order-n mutable RFP workspace for L^-1 computation.
     /// @param[in,out] scratch_diag Caller-provided length-n mutable span receiving [A^-1]_ii.
     /// @param[out] out Destination Prediction structure populated with LOO means and variances.
     /// @return Empty expected on success, or GprError on invalid inputs, buffers, or non-positive q_ii.
@@ -658,27 +661,23 @@ namespace cxxgpr
     template <PrecisionPolicyConcept P>
     std::expected<void, GprError> loo_predict_into(
         const GaussianLikelihood& likelihood,
-        MatrixRef<typename P::Storage> l_factor,
+        RfpRef<typename P::Storage> l_factor,
         std::span<const typename P::Refine> alpha,
         std::span<const typename P::Refine> y_train,
         const PredictOptions& options,
-        MatrixMut<typename P::Storage> scratch_n_by_n,
-        std::span<typename P::Storage> scratch_diag,
+        RfpMut<typename P::Storage> scratch_rfp,
+        std::span<double> scratch_diag,
         Prediction<typename P::Refine>& out
     )
     {
         using Refine = P::Refine;
 
-        // Validate non-emptiness, square factor geometry, vector lengths, and finiteness upfront.
-        if (l_factor.is_empty() || alpha.empty() || y_train.empty())
+        // Validate non-emptiness, factor geometry, vector lengths, and finiteness upfront.
+        if (l_factor.is_empty() || l_factor.data() == nullptr || alpha.empty() || y_train.empty())
         {
             return std::unexpected(GprError::empty_input());
         }
-        if (!l_factor.is_square())
-        {
-            return std::unexpected(GprError::length_mismatch("Cholesky factor must be square"));
-        }
-        const std::size_t n = l_factor.rows();
+        const std::size_t n = l_factor.order();
         if (alpha.size() != n)
         {
             return std::unexpected(GprError::length_mismatch("alpha length must match factor dimension"));
@@ -695,8 +694,11 @@ namespace cxxgpr
             }
         }
 
-        // Compute diagonal of A^-1 = (L * L^T)^-1 without allocating heap buffers.
-        if (auto inv_res = linalg::inv_diag_from_chol_l(l_factor, scratch_diag, scratch_n_by_n); !inv_res.has_value())
+        // Compute diagonal of A^-1 = (L * L^T)^-1 in double precision without allocating heap buffers.
+        if (auto inv_res = linalg::rfp::rfp_inv_diag_from_l(
+                l_factor, scratch_rfp, scratch_diag, linalg::detail::FactorValidation::Check
+            );
+            !inv_res.has_value())
         {
             return inv_res;
         }
@@ -749,7 +751,7 @@ namespace cxxgpr
     template <PrecisionPolicyConcept P>
     std::expected<Prediction<typename P::Refine>, GprError> loo_predict(
         const GaussianLikelihood& likelihood,
-        MatrixRef<typename P::Storage> l_factor,
+        RfpRef<typename P::Storage> l_factor,
         std::span<const typename P::Refine> alpha,
         std::span<const typename P::Refine> y_train,
         const PredictOptions& options
@@ -757,19 +759,19 @@ namespace cxxgpr
     {
         using Storage = P::Storage;
 
-        if (l_factor.is_empty())
+        if (l_factor.is_empty() || l_factor.data() == nullptr)
         {
             return std::unexpected(GprError::empty_input());
         }
-        const std::size_t n = l_factor.rows();
-        auto nn = checked_mul(n, n);
-        if (!nn.has_value())
+        const std::size_t n = l_factor.order();
+        auto rfp_len = checked_rfp_size(n);
+        if (!rfp_len.has_value())
         {
-            return std::unexpected(std::move(nn).error());
+            return std::unexpected(std::move(rfp_len).error());
         }
-        std::vector<Storage> scratch_mat(*nn);
-        std::vector<Storage> scratch_diag(n);
-        MatrixMut<Storage> scratch_mut(scratch_mat.data(), n, n, n);
+        std::vector<Storage> scratch_rfp(*rfp_len);
+        std::vector<double> scratch_diag(n);
+        RfpMut<Storage> scratch_mut(scratch_rfp.data(), n);
 
         Prediction<typename P::Refine> result;
         if (auto res =
@@ -785,7 +787,7 @@ namespace cxxgpr
         const CompiledKernel<double>&,
         const GaussianLikelihood&,
         MatrixRef<double>,
-        MatrixRef<double>,
+        RfpRef<double>,
         std::span<const double>,
         MatrixRef<double>,
         const PredictOptions&,
@@ -797,7 +799,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const float>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -809,7 +811,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -821,7 +823,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -834,7 +836,7 @@ namespace cxxgpr
         const CompiledKernel<double>&,
         const GaussianLikelihood&,
         MatrixRef<double>,
-        MatrixRef<double>,
+        RfpRef<double>,
         std::span<const double>,
         MatrixRef<double>,
         const PredictOptions&,
@@ -845,7 +847,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const float>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -856,7 +858,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -867,7 +869,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -879,7 +881,7 @@ namespace cxxgpr
         const CompiledKernel<double>&,
         const GaussianLikelihood&,
         MatrixRef<double>,
-        MatrixRef<double>,
+        RfpRef<double>,
         std::span<const double>,
         MatrixRef<double>,
         const PredictOptions&,
@@ -889,7 +891,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const float>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -899,7 +901,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -909,7 +911,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -920,7 +922,7 @@ namespace cxxgpr
         const CompiledKernel<double>&,
         const GaussianLikelihood&,
         MatrixRef<double>,
-        MatrixRef<double>,
+        RfpRef<double>,
         std::span<const double>,
         MatrixRef<double>,
         const PredictOptions&,
@@ -931,7 +933,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const float>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -942,7 +944,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -953,7 +955,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -965,7 +967,7 @@ namespace cxxgpr
         const CompiledKernel<double>&,
         const GaussianLikelihood&,
         MatrixRef<double>,
-        MatrixRef<double>,
+        RfpRef<double>,
         std::span<const double>,
         MatrixRef<double>,
         const PredictOptions&,
@@ -975,7 +977,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const float>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -985,7 +987,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -995,7 +997,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         const PredictOptions&,
@@ -1006,7 +1008,7 @@ namespace cxxgpr
         const CompiledKernel<double>&,
         const GaussianLikelihood&,
         MatrixRef<double>,
-        MatrixRef<double>,
+        RfpRef<double>,
         std::span<const double>,
         MatrixRef<double>,
         std::size_t,
@@ -1019,7 +1021,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const float>,
         MatrixRef<float>,
         std::size_t,
@@ -1032,7 +1034,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         std::size_t,
@@ -1045,7 +1047,7 @@ namespace cxxgpr
         const CompiledKernel<float>&,
         const GaussianLikelihood&,
         MatrixRef<float>,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         MatrixRef<float>,
         std::size_t,
@@ -1057,69 +1059,65 @@ namespace cxxgpr
 
     template std::expected<void, GprError> loo_predict_into<DoublePrecision>(
         const GaussianLikelihood&,
-        MatrixRef<double>,
+        RfpRef<double>,
         std::span<const double>,
         std::span<const double>,
         const PredictOptions&,
-        MatrixMut<double>,
+        RfpMut<double>,
         std::span<double>,
         Prediction<double>&
     );
     template std::expected<void, GprError> loo_predict_into<SinglePrecision>(
         const GaussianLikelihood&,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const float>,
         std::span<const float>,
         const PredictOptions&,
-        MatrixMut<float>,
-        std::span<float>,
+        RfpMut<float>,
+        std::span<double>,
         Prediction<float>&
     );
     template std::expected<void, GprError> loo_predict_into<MixedPrecision<PromoteStorage>>(
         const GaussianLikelihood&,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         std::span<const double>,
         const PredictOptions&,
-        MatrixMut<float>,
-        std::span<float>,
+        RfpMut<float>,
+        std::span<double>,
         Prediction<double>&
     );
     template std::expected<void, GprError> loo_predict_into<MixedPrecision<ReevaluateKernel>>(
         const GaussianLikelihood&,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         std::span<const double>,
         const PredictOptions&,
-        MatrixMut<float>,
-        std::span<float>,
+        RfpMut<float>,
+        std::span<double>,
         Prediction<double>&
     );
 
     template std::expected<Prediction<double>, GprError> loo_predict<DoublePrecision>(
         const GaussianLikelihood&,
-        MatrixRef<double>,
+        RfpRef<double>,
         std::span<const double>,
         std::span<const double>,
         const PredictOptions&
     );
     template std::expected<Prediction<float>, GprError> loo_predict<SinglePrecision>(
-        const GaussianLikelihood&,
-        MatrixRef<float>,
-        std::span<const float>,
-        std::span<const float>,
-        const PredictOptions&
+        const GaussianLikelihood&, RfpRef<float>, std::span<const float>, std::span<const float>, const PredictOptions&
     );
     template std::expected<Prediction<double>, GprError> loo_predict<MixedPrecision<PromoteStorage>>(
         const GaussianLikelihood&,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         std::span<const double>,
         const PredictOptions&
     );
     template std::expected<Prediction<double>, GprError> loo_predict<MixedPrecision<ReevaluateKernel>>(
         const GaussianLikelihood&,
-        MatrixRef<float>,
+        RfpRef<float>,
         std::span<const double>,
         std::span<const double>,
         const PredictOptions&

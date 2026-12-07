@@ -575,6 +575,9 @@ namespace
         EXPECT_EQ(cxxgpr::refinement_stagnation_steps, 2U);
         EXPECT_EQ(cxxgpr::refinement_column_block, 32U);
         EXPECT_DOUBLE_EQ(cxxgpr::refinement_tolerance(40U), 10.0 * 40.0 * std::numeric_limits<double>::epsilon());
+        const cxxgpr::RefinementSummary float_fail{.status = cxxgpr::RefinementStatus::FloatFactorFailed};
+        EXPECT_TRUE(float_fail.used_fallback());
+        EXPECT_NE(float_fail, (cxxgpr::RefinementSummary{.status = cxxgpr::RefinementStatus::Converged}));
 
         EXPECT_DOUBLE_EQ(cxxgpr::inf_norm({}), 0.0);
         const std::array<double, 4> vals{-1.5, 4.25, -7.5, 2.0};

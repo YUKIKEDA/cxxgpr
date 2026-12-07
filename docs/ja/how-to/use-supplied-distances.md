@@ -131,7 +131,7 @@ K(0,0) = 2.1  K(1,0) = 1.21306  K(3,0) = 0.0995741  K(4,0) = 0.913896
 | $\partial K/\partial\log\theta_p$ | `grad` |
 | $\partial^2 K/\partial\log\theta_i\partial\log\theta_j$ | `hess` |
 
-どれにも、確保なしで使える `NestedBuffers` 付きのオーバーロードと、自前で確保するオーバーロードがある。`make_nested_buffers`、`nested_depth`、`num_params`、`num_leaves`、`get_params`、`set_params`、`bounds_into`、`parameter_bindings`、`slots`、`kernel_exp`、`set_kernel_exp` は `CompiledKernel` と同じ働きをする。`requires_points` は、カーネルが座標も読むかどうかを返す。
+どれにも、確保なしで使える `NestedBuffers` 付きのオーバーロードと、自前で確保するオーバーロードがある。`make_nested_buffers`、`make_rfp_nested_buffers`、`nested_depth`、`num_params`、`num_leaves`、`has_custom_leaf`、`get_params`、`set_params`、`bounds_into`、`parameter_bindings`、`slots`、`kernel_exp`、`set_kernel_exp` は `CompiledKernel` と同じ働きをする。`requires_points` は、カーネルが座標も読むかどうかを返す。
 
 クエリ点と学習点の間の交差共分散には、クエリごとに 1 行の表を使う。`prepare_cross` でストアを作り、白色ノイズは寄与しない。
 
@@ -228,6 +228,6 @@ cache: points = 3, dims = 2, has_dist = true, has_ard = true, packed size = 12
 | `DistanceKernel<Mode>` | 式の木: `with_points`、`num_params`、`get_params`、`set_params`、`bounds_into`、`parameter_bindings`、`slots`、`num_scalar_slots`、`num_ard_slots`、`compile`、`operator+`、`operator*` |
 | `DistanceSource` | `bind_scalar`（`double`/`float`）、`bind_ard`（`double`/`float`）、`tidy`、`tidy_tolerance`、`assume_valid`、`assumes_valid` |
 | `CheckedDistanceStore<T>` | コピー可能（共有不変保持・$O(1)$）かつムーブ可能な検証済みの表: `rows`、`cols`、`is_square` |
-| `CompiledDistanceKernel<T>` | `num_params`、`num_leaves`、`requires_points`、`nested_depth`、`kernel_exp`、`set_kernel_exp`、`make_nested_buffers`、`get_params`、`set_params`、`bounds_into`、`parameter_bindings`、`slots`、`prepare_square`、`prepare_cross`、`apply`、`apply_cross`、`fill_diag`、`grad`、`hess` |
+| `CompiledDistanceKernel<T>` | `num_params`、`num_leaves`、`requires_points`、`has_custom_leaf`、`nested_depth`、`kernel_exp`、`set_kernel_exp`、`make_nested_buffers`、`make_rfp_nested_buffers`、`get_params`、`set_params`、`bounds_into`、`parameter_bindings`、`slots`、`prepare_square`、`prepare_cross`、`apply`、`apply_cross`、`fill_diag`、`grad`、`hess` |
 | `DistanceCachePolicy` | `Cached`、`Uncached` |
 | `DistanceCache<T>` | `build`、`ensure`、`reset`、`policy`、`num_points`、`num_dims`、`has_dist`、`has_ard`、`dist_view`、`dist_mut`、`ard_packed`、`ard_packed_mut` |

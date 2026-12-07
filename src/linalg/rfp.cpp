@@ -49,7 +49,7 @@ namespace cxxgpr::linalg::rfp
         /// @return Empty expected on success, or `NonPositiveDefiniteMatrix` on non-positive/non-finite pivot.
         template <KernelScalarConcept T> [[nodiscard]] std::expected<void, GprError> require_positive_diag(RfpView<T> l)
         {
-            const auto blk = l.blocks();
+            const auto blk = rfp_blocks(l);
             for (std::size_t j = 0U; j < blk.n1; ++j)
             {
                 const T d = blk.a11[(j * blk.lda) + j];
@@ -163,7 +163,7 @@ namespace cxxgpr::linalg::rfp
         /// @param[in,out] rhs Matrix updated in place.
         template <KernelScalarConcept T> void run_rfp_solve_lower_matrix(RfpView<T> l, MatrixMut<T> rhs) noexcept
         {
-            const auto blk = l.blocks();
+            const auto blk = rfp_blocks(l);
             const std::size_t nrhs = rhs.cols();
             const std::size_t ldx = rhs.col_stride();
             T* const x1 = rhs.data();
@@ -196,7 +196,7 @@ namespace cxxgpr::linalg::rfp
         template <KernelScalarConcept T>
         void run_rfp_solve_lower_transpose_matrix(RfpView<T> l, MatrixMut<T> rhs) noexcept
         {
-            const auto blk = l.blocks();
+            const auto blk = rfp_blocks(l);
             const std::size_t nrhs = rhs.cols();
             const std::size_t ldx = rhs.col_stride();
             T* const x1 = rhs.data();
@@ -262,7 +262,7 @@ namespace cxxgpr::linalg::rfp
             return std::unexpected(GprError::length_mismatch("dense and RFP matrix orders must match"));
         }
         const std::size_t n = rfp.order();
-        const auto blk = rfp.blocks();
+        const auto blk = rfp_blocks(rfp);
         const auto n1_s = static_cast<std::ptrdiff_t>(blk.n1);
         const auto k_s = static_cast<std::ptrdiff_t>(blk.k);
         // Copy A11+A21 directly down columns and transpose A22's lower triangle into upper T22 rows.
@@ -329,7 +329,7 @@ namespace cxxgpr::linalg::rfp
             return std::unexpected(GprError::length_mismatch("dense and RFP matrix orders must match"));
         }
         const std::size_t n = rfp.order();
-        const auto blk = rfp.blocks();
+        const auto blk = rfp_blocks(rfp);
         const auto n1_s = static_cast<std::ptrdiff_t>(blk.n1);
         const auto k_s = static_cast<std::ptrdiff_t>(blk.k);
 #ifdef _OPENMP
@@ -485,7 +485,7 @@ namespace cxxgpr::linalg::rfp
         {
             return std::unexpected(GprError::non_finite_input());
         }
-        const auto blk = a.blocks();
+        const auto blk = rfp_blocks(a);
         for (std::size_t j = 0U; j < blk.n1; ++j)
         {
             blk.a11[(j * blk.lda) + j] += delta;
@@ -516,7 +516,7 @@ namespace cxxgpr::linalg::rfp
                 return std::unexpected(fin.error());
             }
         }
-        const auto blk = l.blocks();
+        const auto blk = rfp_blocks(l);
         double sum = 0.0;
         double comp = 0.0;
         // Compensate rounding loss when summing large log-diagonal vectors.
@@ -568,8 +568,8 @@ namespace cxxgpr::linalg::rfp
             return 0.0;
         }
         const std::size_t n = a.order();
-        const auto ba = a.blocks();
-        const auto bb = b.blocks();
+        const auto ba = rfp_blocks(a);
+        const auto bb = rfp_blocks(b);
         // Each column sums diagonal plus 2x strictly off-diagonal inner products in deterministic ascending index
         // order.
         auto col_contribution = [&](std::size_t col) noexcept -> double
@@ -677,7 +677,7 @@ namespace cxxgpr::linalg::rfp
             return {};
         }
 
-        const auto blk = a.blocks();
+        const auto blk = rfp_blocks(a);
         for (std::size_t col = 0U; col < blk.n1; ++col)
         {
             const T* const a_col = blk.a11 + (col * blk.lda);
@@ -756,7 +756,7 @@ namespace cxxgpr::linalg::rfp
         std::fill_n(row_abs_scratch.data(), n, 0.0);
         std::fill_n(sum_scratch.data(), n, 0.0);
 
-        const auto blk = a_f32.blocks();
+        const auto blk = rfp_blocks(a_f32);
         for (std::size_t col = 0U; col < blk.n1; ++col)
         {
             const float* const a_col = blk.a11 + (col * blk.lda);
@@ -824,7 +824,7 @@ namespace cxxgpr::linalg::rfp
         {
             return false;
         }
-        const auto blk = a.blocks();
+        const auto blk = rfp_blocks(a);
         for (std::size_t j = 0U; j < blk.n1; ++j)
         {
             const T d = blk.a11[(j * blk.lda) + j];
@@ -1265,7 +1265,7 @@ namespace cxxgpr::linalg::rfp
             return std::unexpected(GprError::non_positive_definite_matrix());
         }
 
-        const auto blk = z_rfp_scratch.blocks();
+        const auto blk = rfp_blocks(z_rfp_scratch);
         const auto n1_s = static_cast<std::ptrdiff_t>(blk.n1);
         const auto k_s = static_cast<std::ptrdiff_t>(blk.k);
 #ifdef _OPENMP

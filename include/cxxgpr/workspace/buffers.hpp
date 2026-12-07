@@ -119,6 +119,14 @@ namespace cxxgpr
         /// @return Mutable n x n column-major view of scratch_c.
         [[nodiscard]] MatrixMut<S> scratch_c_mut() noexcept;
 
+        /// @brief Returns a mutable n x n column-major view of the dense derivative matrix buffer.
+        /// @return Mutable n x n column-major view of d_a_buf.
+        [[nodiscard]] MatrixMut<S> d_a_mut() noexcept;
+
+        /// @brief Returns an immutable n x n column-major view of the dense derivative matrix buffer.
+        /// @return Immutable n x n column-major view of d_a_buf.
+        [[nodiscard]] MatrixRef<S> d_a_ref() const noexcept;
+
         /// @brief Training order n configured by the last successful ensure() call.
         std::size_t order_ = 0;
         /// @brief Total parameter count p configured by the last successful ensure() call.
@@ -131,6 +139,8 @@ namespace cxxgpr
         std::vector<S> u;
         /// @brief Auxiliary n x n scratch matrix for second-derivative tree evaluation.
         std::vector<S> scratch_c;
+        /// @brief Auxiliary n x n dense matrix buffer for Hessian first- and second-derivative evaluations.
+        std::vector<S> d_a_buf;
     };
 
     /// @brief Reusable core training buffers shared across MLL, gradient, and Hessian evaluations.
@@ -143,12 +153,12 @@ namespace cxxgpr
         using Storage = typename P::Storage;
 
         /// @brief Allocates core buffers sized for n training points.
-        /// @details Validates n > 0 and checks n * n against std::size_t overflow before allocating k_matrix,
+        /// @details Validates n > 0 and checks rfp_size(n) against std::size_t overflow before allocating k_matrix,
         /// exp_buf, rhs, and col_partials; kernel_scratch, weighted, and hessian remain lazily allocated.
         /// @param[in] n Training sample count (matrix order).
-        /// @return Allocated WorkspaceCore<P>, or GprError if n == 0 or n * n overflows.
+        /// @return Allocated WorkspaceCore<P>, or GprError if n == 0 or rfp_size(n) overflows.
         /// @retval GprErrorCode::EmptyInput When n == 0.
-        /// @retval GprErrorCode::SizeOverflow When n * n overflows std::size_t.
+        /// @retval GprErrorCode::SizeOverflow When rfp_size(n) overflows std::size_t.
         [[nodiscard]] static std::expected<WorkspaceCore<P>, GprError> create(std::size_t n);
 
         /// @brief Returns the training sample count n this workspace was allocated for.
@@ -156,37 +166,38 @@ namespace cxxgpr
         /// @return Training order n.
         [[nodiscard]] std::size_t order() const noexcept { return order_; }
 
-        /// @brief Returns a mutable n x n column-major view of k_matrix.
+        /// @brief Returns a mutable normal lower RFP view of k_matrix.
         /// @details Addresses the system matrix A = K + sigma_n^2 I or its lower Cholesky factor L.
-        /// @return Mutable n x n column-major view of k_matrix.
-        [[nodiscard]] MatrixMut<Storage> k_mut() noexcept;
-        /// @brief Returns an immutable n x n column-major view of k_matrix.
+        /// @return Mutable normal lower RFP view of k_matrix.
+        [[nodiscard]] RfpMut<Storage> k_mut() noexcept;
+        /// @brief Returns an immutable normal lower RFP view of k_matrix.
         /// @details Addresses the factored lower Cholesky triangle L after factor_and_mll().
-        /// @return Immutable n x n column-major view of k_matrix.
-        [[nodiscard]] MatrixRef<Storage> k_ref() const noexcept;
-        /// @brief Returns a mutable n x n column-major view of exp_buf.
+        /// @return Immutable normal lower RFP view of k_matrix.
+        [[nodiscard]] RfpRef<Storage> k_ref() const noexcept;
+        /// @brief Returns a mutable normal lower RFP view of exp_buf.
         /// @details Used as kernel evaluation scratch, Cholesky jitter backup, and derivative/inverse scratch.
-        /// @return Mutable n x n column-major view of exp_buf.
-        [[nodiscard]] MatrixMut<Storage> exp_mut() noexcept;
-        /// @brief Returns an immutable n x n column-major view of exp_buf.
+        /// @return Mutable normal lower RFP view of exp_buf.
+        [[nodiscard]] RfpMut<Storage> exp_mut() noexcept;
+        /// @brief Returns an immutable normal lower RFP view of exp_buf.
         /// @details Reads intermediate kernel derivative or inverse scratch populated in exp_buf.
-        /// @return Immutable n x n column-major view of exp_buf.
-        [[nodiscard]] MatrixRef<Storage> exp_ref() const noexcept;
+        /// @return Immutable normal lower RFP view of exp_buf.
+        [[nodiscard]] RfpRef<Storage> exp_ref() const noexcept;
         /// @brief Returns a mutable n x n column-major view of kernel_scratch (empty until ensured).
         /// @details Returns a default empty view when ensure_kernel_scratch() has not yet been called.
         /// @return Mutable n x n column-major view of kernel_scratch, or an empty view if unallocated.
         [[nodiscard]] MatrixMut<Storage> kernel_scratch_mut() noexcept;
 
         /// @brief Ensures kernel_scratch is allocated to n x n without reallocating if already sized.
-        /// @details Lazily initializes kernel_scratch on the first gradient or Hessian call.
+        /// @details Lazily initializes dense n x n scratch when custom leaves or Hessians require dense layout.
         /// @return Empty expected on success, or GprError if workspace order is zero or size overflows.
         /// @retval GprErrorCode::EmptyInput When order_ == 0.
         /// @retval GprErrorCode::SizeOverflow When order_ * order_ overflows std::size_t.
         [[nodiscard]] std::expected<void, GprError> ensure_kernel_scratch();
 
-        /// @brief Ensures weighted holds at least n_bufs n x n buffers without reallocating when sufficient.
-        /// @details Sizes NestedBuffers for keep_plan factor-Gram retention and single-pass weighted_grads().
-        /// @param[in] n_bufs Minimum number of n x n buffer levels required in weighted.
+        /// @brief Ensures weighted holds at least n_bufs RFP buffers without reallocating when sufficient.
+        /// @details Sizes NestedBuffers in RFP layout for keep_plan factor-Gram retention and single-pass
+        /// weighted_grads().
+        /// @param[in] n_bufs Minimum number of RFP buffer levels required in weighted.
         /// @return Empty expected on success, or GprError if workspace order is zero.
         /// @retval GprErrorCode::EmptyInput When order_ == 0.
         [[nodiscard]] std::expected<void, GprError> ensure_weighted(std::size_t n_bufs);
@@ -215,11 +226,11 @@ namespace cxxgpr
 
         /// @brief Training order n.
         std::size_t order_ = 0;
-        /// @brief System matrix A = K + sigma_n^2 I, then lower Cholesky factor L.
+        /// @brief System matrix A = K + sigma_n^2 I, then lower Cholesky factor L (packed in normal lower RFP).
         std::vector<Storage> k_matrix;
-        /// @brief Reusable n x n scratch for kernel evaluation, Cholesky jitter backup, and solves.
+        /// @brief Reusable RFP scratch for kernel evaluation, Cholesky jitter backup, and solves.
         std::vector<Storage> exp_buf;
-        /// @brief Distinct n x n scratch for leaf gradients during joint gradient and Hessian walks.
+        /// @brief Lazy n x n dense scratch for custom leaf gradients and Hessian tree walks.
         std::vector<Storage> kernel_scratch;
         /// @brief Right-hand side y then Cholesky solution alpha (length n).
         std::vector<Storage> rhs;
@@ -278,21 +289,21 @@ namespace cxxgpr
         /// @return True when w_mut() aliases core.k_matrix.
         [[nodiscard]] bool overwrites_cholesky() const noexcept { return buffer_policy == CholeskyBuffer::Reuse; }
 
-        /// @brief Returns a mutable n x n column-major view of the W buffer (dedicated w_matrix or k_matrix).
+        /// @brief Returns a mutable normal lower RFP view of the W buffer (dedicated w_matrix or k_matrix).
         /// @details Points to w_matrix when buffer_policy == Retain, or core.k_mut() when Reuse.
-        /// @return Mutable n x n column-major view for storing W = alpha * alpha^T - A^-1.
-        [[nodiscard]] MatrixMut<Storage> w_mut() noexcept;
+        /// @return Mutable normal lower RFP view for storing W = alpha * alpha^T - A^-1.
+        [[nodiscard]] RfpMut<Storage> w_mut() noexcept;
 
-        /// @brief Returns an immutable n x n column-major view of the W buffer.
+        /// @brief Returns an immutable normal lower RFP view of the W buffer.
         /// @details Points to w_matrix when buffer_policy == Retain, or core.k_ref() when Reuse.
-        /// @return Immutable n x n column-major view of W.
-        [[nodiscard]] MatrixRef<Storage> w_ref() const noexcept;
+        /// @return Immutable normal lower RFP view of W.
+        [[nodiscard]] RfpRef<Storage> w_ref() const noexcept;
 
         /// @brief Core factorization and gradient scratch buffers.
         WorkspaceCore<P> core;
         /// @brief Optional training distance cache (present when cache_policy == Cached).
         std::optional<DistanceCache<Storage>> dist;
-        /// @brief Dedicated W = alpha * alpha^T - A^-1 buffer when buffer_policy == Retain.
+        /// @brief Dedicated W = alpha * alpha^T - A^-1 RFP buffer when buffer_policy == Retain.
         std::vector<Storage> w_matrix;
         /// @brief Distance cache policy for this fit buffer set.
         DistanceCachePolicy cache_policy = DistanceCachePolicy::Cached;

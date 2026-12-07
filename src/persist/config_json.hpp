@@ -31,6 +31,15 @@
 namespace cxxgpr::persist::detail
 {
 
+    /// @brief Storage layout of the persisted Cholesky factor tensor `l`.
+    enum class FactorLayout
+    {
+        /// @brief Legacy column-major dense `n x n` lower-triangular factor layout.
+        Dense,
+        /// @brief Normal lower Rectangular Full Packed 1D layout (`n * (n + 1) / 2` scalars).
+        Rfp,
+    };
+
     /// @brief Validated configuration metadata parsed from a persisted config.json file.
     /// @details Holds model dimensions, factor metadata, precision policy, kernel tree, likelihood,
     /// jitter policy, and both unfitted and fitted input/target transforms.
@@ -42,6 +51,8 @@ namespace cxxgpr::persist::detail
         std::size_t d{0};
         /// @brief True when model.safetensors stores precomputed Cholesky factor l and weight vector alpha.
         bool has_factor{false};
+        /// @brief Persisted Cholesky factor tensor layout (`"rfp"` or legacy `"dense"`).
+        FactorLayout factor_layout{FactorLayout::Dense};
         /// @brief Accepted diagonal jitter offset recorded during the persisted factorization.
         double factor_jitter{0.0};
         /// @brief Precision and residual evaluation mode encoded in config.json.

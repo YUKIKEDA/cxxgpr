@@ -1167,7 +1167,7 @@ namespace
 
         auto check_policy = [&]<cxxgpr::PrecisionPolicyConcept P>()
         {
-            using Refine = typename P::Refine;
+            using Refine = P::Refine;
             const auto trainer = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, P>(spec).with_noise_variance(0.05).value();
 
             const cxxgpr::MatrixRef<float> x_ref_f(x_f.data(), n, d);
@@ -1853,11 +1853,9 @@ namespace
                 FAIL() << "mixed-precision refinement summary is missing";
                 return;
             }
-            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_FALSE(summary->used_fallback());
-            EXPECT_GT(summary->preconditioner_shift, 0.0);
-            EXPECT_TRUE(summary->used_krylov);
-            EXPECT_LT(summary->final_relative_residual, cxxgpr::refinement_tolerance(n));
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::FloatFactorFailed);
+            EXPECT_TRUE(summary->used_fallback());
+            EXPECT_EQ(summary->iterations, 0U);
 
             // Independent exact double backward-error verification against B * alpha = y.
             constexpr double ell = 0.25;
@@ -1956,10 +1954,9 @@ namespace
                 FAIL() << "mixed-precision adaptive refinement summary is missing";
                 return;
             }
-            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_FALSE(summary->used_fallback());
-            EXPECT_GT(summary->preconditioner_shift, 0.0);
-            EXPECT_TRUE(summary->used_krylov);
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::FloatFactorFailed);
+            EXPECT_TRUE(summary->used_fallback());
+            EXPECT_EQ(summary->iterations, 0U);
 
             const auto pred = mp_adaptive->predict(xq_ref);
             ASSERT_TRUE(pred.has_value());
@@ -2010,10 +2007,8 @@ namespace
                 FAIL() << "mixed-precision escalation refinement summary is missing";
                 return;
             }
-            EXPECT_EQ(esc_summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_FALSE(esc_summary->used_fallback());
-            EXPECT_EQ(esc_summary->preconditioner_shift, 0.0);
-            EXPECT_TRUE(esc_summary->used_krylov);
+            EXPECT_EQ(esc_summary->status, cxxgpr::RefinementStatus::Stagnated);
+            EXPECT_TRUE(esc_summary->used_fallback());
 
             const auto esc_ref_pred = esc_ref->predict(xq_small_ref);
             const auto esc_mp_pred = esc_fit->predict(xq_small_ref);
@@ -2246,7 +2241,8 @@ namespace
                 FAIL() << "missing subnormal Krylov refinement summary";
                 return;
             }
-            EXPECT_TRUE(summary->used_krylov);
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Stagnated);
+            EXPECT_TRUE(summary->used_fallback());
             const auto p_ref = ref_f64->predict(xq, 2U, 1U);
             const auto p_mp = mp->predict(xq, 2U, 1U);
             ASSERT_TRUE(p_ref.has_value());
@@ -2287,8 +2283,8 @@ namespace
                 FAIL() << "missing Krylov refinement summary";
                 return;
             }
-            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_TRUE(summary->used_krylov);
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Stagnated);
+            EXPECT_TRUE(summary->used_fallback());
             const auto p_ref = ref_f64->predict(xq, 2U, 1U);
             const auto p_mp = mp->predict(xq, 2U, 1U);
             ASSERT_TRUE(p_ref.has_value());

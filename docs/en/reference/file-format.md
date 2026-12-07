@@ -39,6 +39,7 @@ The file is a single JSON object. The writer emits it with two-space indentation
 | `d` | integer, $> 0$ (0 for a distance-only model) | yes | — | number of features |
 | `has_factor` | boolean | yes | — | `true` if `model.safetensors` contains `l` and `alpha` |
 | `factor_kind` | string | yes | — | must be `"llt"` (Cholesky $LL^\top$) |
+| `factor_layout` | string | no | `"dense"` | `"rfp"` (`[n(n+1)/2]`) or legacy `"dense"` (`[n, n]`); `save_with_factor` writes `"rfp"` and `save` omits it |
 | `factor_jitter` | number, $\ge 0$ | no | `0.0` | diagonal jitter accepted when the model was factored |
 | `precision` | string | no | `"double"` | `"double"`, `"single"` or `"mixed"` |
 | `residual` | string | no | `"promote_storage"` | for `"mixed"` only: `"promote_storage"` or `"reevaluate_kernel"` |
@@ -241,7 +242,7 @@ The writer pads the header so that $8 + H$ is a multiple of 8, and starts every 
 |---|---|---|---|---|
 | `x` | `[n, d]` | `F64` | always (omitted for a distance-only model, where $d = 0$) | training inputs before the input transform |
 | `y` | `[n]` | `F64` | always | training targets before the target transform |
-| `l` | `[n, n]` | `double`: `F64`; `single`, `mixed`: `F32` | `has_factor` is `true` | lower-triangular Cholesky factor $L$ of $K + (\sigma_n^2 + j) I$, with the upper triangle zero-filled |
+| `l` | `[n(n+1)/2]` (`"rfp"`) or `[n, n]` (legacy `"dense"`) | `double`: `F64`; `single`, `mixed`: `F32` | `has_factor` is `true` | lower-triangular Cholesky factor $L$ of $K + (\sigma_n^2 + j) I$: 1D normal lower RFP (`TRANSR='N'`, `UPLO='L'`) under `"rfp"`, or zero-upper-filled column-major matrix under `"dense"` |
 | `alpha` | `[n]` | `single`: `F32`; `double`, `mixed`: `F64` | `has_factor` is `true` | weights $\alpha = (K + (\sigma_n^2 + j) I)^{-1}\mathbf{y}'$ in transformed target space, where $j$ is `factor_jitter` |
 | `d2.<k>` | scalar slot: `[n(n+1)/2]`; ARD slot: `[dims, n(n+1)/2]` | `double`: `F64`; `single`, `mixed`: `F32` | supplied-distance models, one per slot $k$ | the lower triangle of the validated training distances of slot $k$ (see below) |
 
@@ -249,20 +250,20 @@ Every element of every tensor must be finite.
 
 ### Layout and byte order
 
-Matrices `x` and `l` are stored **column-major** (Fortran order): element $(i, j)$ is at flat index $j \cdot n + i$ (`x` has $n$ rows and $d$ columns; `l` is $n$ by $n$). A one-dimensional tensor is a plain array.
+Matrix `x` (and legacy `"dense"` `l`) is stored **column-major** (Fortran order): element $(i, j)$ is at flat index $j \cdot n + i$. Under `"rfp"`, `l` is a 1D tensor of length $n(n+1)/2$ in BLAS/LAPACK normal lower Rectangular Full Packed order (`TRANSR='N'`, `UPLO='L'`). Other one-dimensional tensors are plain arrays.
 
-A model with six training points and one feature, saved with `save_with_factor` in double precision, has this header (shown formatted; the file stores it without extra whitespace):
+A model with six training points and one feature, saved with `save_with_factor` in double precision (`n(n+1)/2 = 21`), has this header (shown formatted; the file stores it without extra whitespace):
 
 ```json
 {
-  "alpha": { "dtype": "F64", "shape": [6],    "data_offsets": [384, 432] },
-  "l":     { "dtype": "F64", "shape": [6, 6], "data_offsets": [96, 384] },
+  "alpha": { "dtype": "F64", "shape": [6],  "data_offsets": [264, 312] },
+  "l":     { "dtype": "F64", "shape": [21], "data_offsets": [96, 264] },
   "x":     { "dtype": "F64", "shape": [6, 1], "data_offsets": [0, 48] },
-  "y":     { "dtype": "F64", "shape": [6],    "data_offsets": [48, 96] }
+  "y":     { "dtype": "F64", "shape": [6],  "data_offsets": [48, 96] }
 }
 ```
 
-In a `"mixed"` model the same header lists `l` as `F32` (`data_offsets` spanning $4 n^2$ bytes) and `alpha` as `F64`.
+In a `"mixed"` model the same header lists `l` as `F32` (`data_offsets` spanning $2 n(n+1)$ bytes) and `alpha` as `F64`.
 
 ### Reading with Python
 
@@ -278,13 +279,19 @@ def read_safetensors(path):
     dtypes = {"F64": "<f8", "F32": "<f4"}
     tensors = {}
     for name, meta in header.items():
+        if name == "__metadata__":
+            continue
         lo, hi = meta["data_offsets"]
         flat = np.frombuffer(data[lo:hi], dtype=dtypes[meta["dtype"]])
-        tensors[name] = flat.reshape(meta["shape"], order="F")  # column-major
+        if len(meta["shape"]) >= 2:
+            order = "C" if name.startswith("d2.") else "F"
+            tensors[name] = flat.reshape(meta["shape"], order=order)
+        else:
+            tensors[name] = flat
     return tensors
 ```
 
-`order="F"` restores `x` and `l` to their stored shape and meaning bit for bit; for the one-dimensional tensors `y` and `alpha` it makes no difference.
+`order="F"` restores `x` (and legacy `"dense"` `l`) cleanly; for one-dimensional tensors (`y`, `alpha`, `"rfp"` `l`) it is already flat.
 
 ## Loading behaviour
 
@@ -301,15 +308,15 @@ def read_safetensors(path):
 9. Custom nodes are looked up in the registry. An unknown `persist_id`: `PersistErrorKind::UnregisteredId`.
 10. If `has_factor` is `false`, the factorization is recomputed from the stored data and hyperparameters. Failure: `GprErrorCode::CholeskyFailed`.
 
-With `has_factor == true`, the loader uses `l` and `alpha` as stored and does not refactor. For `double` precision it binds `l` directly to a read-only memory map; every other `l` is copied into memory.
+With `has_factor == true`, the loader uses `l` and `alpha` as stored and does not refactor. For `double` precision with `factor_layout: "rfp"` it binds `l` directly to a read-only memory map; legacy `"dense"` checkpoints pack `l` into owned RFP memory, and every other `l` is copied into memory.
 
 ## Errors
 
 | Condition | Error |
 |---|---|
 | file cannot be opened, read, written or mapped | `PersistFailed`, `PersistErrorKind::Io` |
-| invalid JSON, missing or mistyped key, malformed `save_id`, nesting deeper than 128 (on load, or in the `config.json` that saving would write) | `PersistFailed`, `PersistErrorKind::Config` |
-| missing tensor, wrong shape or `dtype`, misaligned data, non-finite element, malformed `__metadata__` / `cxxgpr.save_id`, or mismatched / one-sided pairing identifier | `PersistFailed`, `PersistErrorKind::Tensor` |
+| invalid JSON, missing or mistyped key, unsupported `factor_layout`, malformed `save_id`, nesting deeper than 128 (on load, or in the `config.json` that saving would write) | `PersistFailed`, `PersistErrorKind::Config` |
+| missing tensor, wrong shape, rank/`factor_layout` mismatch or wrong `dtype`, misaligned data, non-finite element, malformed `__metadata__` / `cxxgpr.save_id`, or mismatched / one-sided pairing identifier | `PersistFailed`, `PersistErrorKind::Tensor` |
 | `model` key, `distance` key in `LoadedGpr`, missing `distance` key or other `distance.points` in `LoadedDistanceGpr`, `factor_kind` other than `"llt"`, or a precision mismatch in `into_fitted` | `PersistFailed`, `PersistErrorKind::WrongModel` |
 | `persist_id` in the file has no registered factory | `PersistFailed`, `PersistErrorKind::UnregisteredId` |
 | `persist_id` empty, starting with `cxxgpr.` or not valid UTF-8, or registered twice | `PersistFailed`, `PersistErrorKind::InvalidPersistId` |

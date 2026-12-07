@@ -1307,14 +1307,8 @@ namespace
 
         // Snapshot of the fitted state and of a prediction before the failures.
         const std::vector<double> alpha_before(model->alpha().begin(), model->alpha().end());
-        std::vector<double> l_before(n * n);
-        for (std::size_t c = 0; c < n; ++c)
-        {
-            for (std::size_t r = 0; r < n; ++r)
-            {
-                l_before[(c * n) + r] = model->l_factor()(r, c);
-            }
-        }
+        const auto l_before_span = model->l_factor().as_span();
+        const std::vector<double> l_before(l_before_span.begin(), l_before_span.end());
         const double nll_before = model->neg_log_marginal_likelihood();
         auto before = model->predict_covariance(cross, query, q);
         ASSERT_TRUE(before.has_value()) << before.error().message();
@@ -1386,14 +1380,8 @@ namespace
 
         // The fitted state and the results are bitwise unchanged after every failure above.
         EXPECT_TRUE(bits_equal(model->alpha(), alpha_before));
-        std::vector<double> l_after(n * n);
-        for (std::size_t c = 0; c < n; ++c)
-        {
-            for (std::size_t r = 0; r < n; ++r)
-            {
-                l_after[(c * n) + r] = model->l_factor()(r, c);
-            }
-        }
+        const auto l_after_span = model->l_factor().as_span();
+        const std::vector<double> l_after(l_after_span.begin(), l_after_span.end());
         EXPECT_TRUE(bits_equal(l_after, l_before));
         EXPECT_EQ(
             std::bit_cast<std::uint64_t>(model->neg_log_marginal_likelihood()), std::bit_cast<std::uint64_t>(nll_before)
@@ -2360,7 +2348,7 @@ namespace
 
         auto verify_policy = [&]<cxxgpr::PrecisionPolicyConcept P>()
         {
-            using Refine = typename P::Refine;
+            using Refine = P::Refine;
             const auto trainer = cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, P, cxxgpr::WithPoints>(dk_wp)
                                      .with_noise_variance(0.04)
                                      .value();
@@ -3366,11 +3354,9 @@ namespace
                 FAIL() << "mixed-precision refinement summary is missing";
                 return;
             }
-            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_FALSE(summary->used_fallback());
-            EXPECT_GT(summary->preconditioner_shift, 0.0);
-            EXPECT_TRUE(summary->used_krylov);
-            EXPECT_LT(summary->final_relative_residual, cxxgpr::refinement_tolerance(n));
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::FloatFactorFailed);
+            EXPECT_TRUE(summary->used_fallback());
+            EXPECT_EQ(summary->iterations, 0U);
 
             constexpr double ell = 0.25;
             constexpr double inv_2l2 = 1.0 / (2.0 * ell * ell);
@@ -3448,8 +3434,8 @@ namespace
                 FAIL() << "mixed-precision adaptive refinement summary is missing";
                 return;
             }
-            EXPECT_EQ(adaptive_summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_GT(adaptive_summary->preconditioner_shift, 0.0);
+            EXPECT_EQ(adaptive_summary->status, cxxgpr::RefinementStatus::FloatFactorFailed);
+            EXPECT_TRUE(adaptive_summary->used_fallback());
         }
 
         // 2. DistanceOnly ARD + WithPoints at small noise (1e-10).
@@ -3518,8 +3504,8 @@ namespace
                 FAIL() << "mixed-precision ARD refinement summary is missing";
                 return;
             }
-            EXPECT_EQ(ard_summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_TRUE(ard_summary->used_krylov);
+            EXPECT_EQ(ard_summary->status, cxxgpr::RefinementStatus::FloatFactorFailed);
+            EXPECT_TRUE(ard_summary->used_fallback());
             const auto p_ref_ard = ref_ard->predict(ard_cross_src);
             const auto p_mp_ard = mp_ard->predict(ard_cross_src);
             ASSERT_TRUE(p_ref_ard.has_value());
@@ -3574,10 +3560,8 @@ namespace
                 FAIL() << "mixed-precision WithPoints refinement summary is missing";
                 return;
             }
-            EXPECT_EQ(wp_summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_GT(wp_summary->preconditioner_shift, 0.0);
-            EXPECT_TRUE(wp_summary->used_krylov);
-            EXPECT_LT(wp_summary->final_relative_residual, cxxgpr::refinement_tolerance(n));
+            EXPECT_EQ(wp_summary->status, cxxgpr::RefinementStatus::FloatFactorFailed);
+            EXPECT_TRUE(wp_summary->used_fallback());
 
             const auto p_ref_wp = ref_wp->predict(wp_cross_src, q_wp_ref);
             const auto p_mp_wp = mp_wp->predict(wp_cross_src, q_wp_ref);

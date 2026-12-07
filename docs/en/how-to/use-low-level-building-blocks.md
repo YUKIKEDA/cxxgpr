@@ -21,6 +21,7 @@ If you only want to fit and predict, stay with the high-level API ({doc}`configu
 Conventions shared by every function:
 
 - **Matrices are column-major views.** `MatrixRef<T>` (read-only) and `MatrixMut<T>` (writable) hold a pointer, the row and column counts and `col_stride()`, the distance in elements between the starts of two columns. `MatrixMut<T>` converts implicitly to `MatrixRef<T>`.
+- **Packed symmetric views use normal-lower RFP.** `RfpRef<T>` (with `unpack_lower` to expand into a dense lower triangle) and `RfpMut<T>` (exposing `value_type` and `at_symmetric` alongside element mutators) store symmetric $n \times n$ matrices in $n(n+1)/2$ scalars. When evaluating composite kernel expressions in RFP storage, `NestedBuffers` exposes `rfp_depth`, `rfp_level`, and `rfp_stride`.
 - **Scalars are `float` or `double`**, as required by `KernelScalarConcept`. Functions that take a precision policy `P` use `P::Storage` for matrices and factors and `P::Refine` for weights and outputs.
 - **Errors are values.** Every function returns `std::expected<T, GprError>`; none throws. The common codes are `EmptyInput`, `SizeOverflow`, `LengthMismatch`, `DimensionMismatch`, `NonFiniteInput`, `NonPositiveDefiniteMatrix`, `CholeskyFailed` and `WorkspaceTooSmall`.
 - **Lower triangle only.** Symmetric matrices are stored and read through their lower triangle (diagonal included). The strictly upper triangle is neither read nor written unless a function says so.
@@ -187,7 +188,7 @@ and its derivatives with respect to the log-space parameters $\theta$ (all kerne
 :dedent: 4
 ```
 
-`FitBuffers<P>::create(n, policy)` allocates everything for $n$ training points once (see the tables below). `factor_and_mll` builds $A$, factors it, solves $A\alpha = y$ and returns $\mathcal{L}$. It leaves $L$ in `buffers.core.k_matrix` (view: `core.k_ref()`), $\alpha$ in `buffers.core.rhs` and the adopted jitter in `core.factor_jitter`. The example recomputes $\mathcal{L}$ from those pieces with `linalg::dot` and `linalg::half_log_det_from_l`.
+`FitBuffers<P>::create(n, policy)` allocates everything for $n$ training points once (see the tables below). `factor_and_mll` builds $A$, factors it, solves $A\alpha = y$ and returns $\mathcal{L}$. It leaves $L$ in `buffers.core.k_matrix` (packed RFP view: `core.k_ref()`, which unpacks to dense via `unpack_lower`), $\alpha$ in `buffers.core.rhs` and the adopted jitter in `core.factor_jitter`. The example recomputes $\mathcal{L}$ from those pieces with `linalg::dot` and `linalg::half_log_det_from_l`.
 
 The third parameter of `factor_and_mll`, `keep_products`, is the number of top-level product terms whose factor Gram matrices are kept for the gradient pass (`CompiledKernel::kept_products()` gives the number the kernel supports). The default `0` keeps none; `mll_and_gradient_into` passes the right value itself.
 
@@ -228,7 +229,7 @@ gradient (analytic | finite difference):
   d/dtheta2:     -2.18095 |     -2.18095
 Hessian scratch allocated before/after the first call: 0 / 1
 Hessian vs finite differences of the gradient, worst relative error = 1.6177e-08
-prefer_speed : W buffer 900 doubles, distance cache 1, overwrites L 0
+prefer_speed : W buffer 465 doubles, distance cache 1, overwrites L 0
 prefer_memory: W buffer 0 doubles, distance cache 0, overwrites L 1
 same value and gradient under both policies: 1
 ```
@@ -253,10 +254,10 @@ same value and gradient under both policies: 1
 | `create(n, cache = Cached, buffer = Retain)` and `create(n, policy)` | Allocate for $n$ points; `EmptyInput` for `n == 0`, `SizeOverflow` if $n^2$ overflows |
 | `core` | The `WorkspaceCore<P>` described below |
 | `dist` | `std::optional<DistanceCache<Storage>>`, present when `cache_policy == Cached`, filled on first use |
-| `w_matrix` | The $n \times n$ buffer for $W = \alpha\alpha^\top - A^{-1}$ under `Retain`, empty under `Reuse` |
+| `w_matrix` | The packed $n(n+1)/2$ RFP buffer for $W = \alpha\alpha^\top - A^{-1}$ under `Retain`, empty under `Reuse` |
 | `cache_policy`, `buffer_policy` | The two policies that were requested |
 | `overwrites_cholesky()` | `true` under `Reuse`: gradient and Hessian calls clobber $L$ and refactor it |
-| `w_mut()`, `w_ref()` | Views of $W$: `w_matrix` under `Retain`, the `k_matrix` under `Reuse` |
+| `w_mut()`, `w_ref()` | `RfpMut<Storage>` / `RfpRef<Storage>` views of $W$: `w_matrix` under `Retain`, `k_matrix` under `Reuse` |
 
 `WorkspaceCore<P>` holds the shared training scratch:
 
@@ -264,9 +265,9 @@ same value and gradient under both policies: 1
 |---|---|
 | `create(n)` | Allocate the core buffers for $n$ points |
 | `order()` and `order_` | The training order $n$ |
-| `k_matrix`, `k_mut()`, `k_ref()` | $A = K + \sigma_n^2 I$, then $L$ after `factor_and_mll` |
-| `exp_buf`, `exp_mut()`, `exp_ref()` | Scratch for kernel evaluation, the jitter backup and derivative scratch |
-| `kernel_scratch`, `kernel_scratch_mut()` | Extra $n\times n$ scratch for joint gradient and Hessian walks; empty until `ensure_kernel_scratch()` |
+| `k_matrix`, `k_mut()`, `k_ref()` | $A = K + \sigma_n^2 I$ in normal lower RFP storage ($n(n+1)/2$ scalars), then $L$ after `factor_and_mll` |
+| `exp_buf`, `exp_mut()`, `exp_ref()` | Packed RFP scratch ($n(n+1)/2$ scalars) for kernel evaluation, jitter backup, and derivatives |
+| `kernel_scratch`, `kernel_scratch_mut()` | Dense $n\times n$ scratch reserved for custom kernel leaves or Hessians; empty until `ensure_kernel_scratch()` |
 | `ensure_kernel_scratch()` | Allocates `kernel_scratch` once |
 | `rhs` | $y$ before the solve, $\alpha$ after |
 | `theta` | Parameter backup for rollback after a failed factorization |
@@ -284,6 +285,7 @@ same value and gradient under both policies: 1
 | `is_allocated()` | `true` after a successful `ensure` |
 | `s_mut(i)`, `s_ref(i)` | The $n \times n$ matrix $S_i$ |
 | `v_col_mut(i)`, `v_col_ref(i)` | Column $i$ of the $n \times p$ matrix $V$ |
+| `d_a_mut()`, `d_a_ref()`, `d_a_buf` | Compact RFP derivative view (`RfpMut<S>` / `RfpRef<S>`) and its backing storage used while differentiating kernel leaves |
 | `scratch_c_mut()` | A third $n\times n$ scratch matrix |
 | `order_`, `num_params_`, `s_storage`, `v_storage`, `u`, `scratch_c` | The sizes and the raw storage |
 
@@ -309,7 +311,7 @@ The check is bit-exact: `prepare_step` compares every parameter outside `change_
 | Member | Purpose |
 |---|---|
 | `LeafCache()` | Empty cache; allocates nothing |
-| `resize(n_leaves, n, ard_dims_per_leaf = {})` | Sizes the Gram matrices, per-ARD-leaf $s^2$ slots, and dynamic $O(d)$ lengthscale snapshots; marks every leaf dirty |
+| `resize(n_leaves, n, ard_dims_per_leaf = {})`, `resize_rfp(n_leaves, n, ard_dims_per_leaf = {})` | Sizes the dense or RFP Gram matrices, per-ARD-leaf $s^2$ slots, and dynamic $O(d)$ lengthscale snapshots; marks every leaf dirty |
 | `prepare_step(params, change_indices, kernel, total_params)` | Validates the step and marks the dirty leaves |
 | `prime(kernel, x, dist_cache, params, out, uplo, scratch, nested)` | Evaluates all leaves and primes ARD $s^2$ baselines from `params` |
 | `evaluate_incremental(kernel, x, dist_cache, params, change_indices, total_params, out, uplo, scratch, nested, commit_immediately = true)` | Recomputes dirty leaves (or stages a non-destructive trial when `commit_immediately == false`) and combines all leaf Grams into `out`; invalidates the cache if anything fails |
@@ -317,7 +319,8 @@ The check is bit-exact: `prepare_step` compares every parameter outside `change_
 | `record(params)` | Stores `params` as the new baseline and marks the cache primed |
 | `mark_all_dirty()`, `invalidate()` | Force a full recomputation (the second also clears the primed state) |
 | `is_primed()`, `is_leaf_dirty(leaf)`, `num_leaves()`, `order()`, `last_params()` | State queries |
-| `leaf_gram(leaf)`, `leaf_gram_mut(leaf)` | The cached Gram matrix of one leaf |
+| `leaf_gram(leaf)`, `leaf_gram_mut(leaf)` | The cached dense Gram matrix of one leaf |
+| `leaf_gram_rfp(leaf)`, `leaf_gram_rfp_mut(leaf)` | The cached RFP Gram view (`RfpRef<T>` / `RfpMut<T>`) of one leaf |
 
 Related free symbols: `require_change_indices(indices, n_params)` rejects empty, out-of-range or duplicated index lists. `OptimizerTraits<O>::uses_change_indices` and the variable template `optimizer_uses_change_indices_v<O>` tell at compile time whether an optimizer type supplies changed indices; the concept `OptimizerHasChangeIndicesConcept` matches a type that has a static member `uses_change_indices` convertible to `bool`. Your own optimizer type can opt in by declaring `static constexpr bool uses_change_indices = true;`.
 
@@ -348,12 +351,12 @@ The standard deviation includes the observation noise (`VarianceKind::Observatio
 
 | Function | Result | Notes |
 |---|---|---|
-| `predict_into<P>(kernel, likelihood, x_train, l_factor, alpha, x_query, options, workspace, out)` | fills `Prediction<P::Refine>` | No allocation once `workspace` and `out` have capacity |
+| `predict_into<P>(kernel, likelihood, x_train, l_factor, alpha, x_query, options, workspace, out)` | fills `Prediction<P::Refine>` | `l_factor` is `RfpRef<P::Storage>`; no allocation once `workspace` and `out` have capacity |
 | `predict<P>(...same, without out)` | returns `Prediction<P::Refine>` | Allocates the result |
 | `predict_covariance_into<P>(..., out)` | fills `PredictiveCovariance<P::Refine>` | $\Sigma_* = K_{**} - V^\top V$ with $V = L^{-1}K_*$, an $m \times m$ column-major matrix |
 | `predict_covariance<P>(...)` | returns `PredictiveCovariance<P::Refine>` | Allocates the result |
 | `sample<P>(kernel, likelihood, x_train, l_factor, alpha, x_query, n_draws, seed, options, workspace, jitter = nullopt)` | `std::vector<P::Refine>` of length `n_draws * m` | Draw `d` occupies `[d * m, (d + 1) * m)`; the covariance factorization uses the optional `jitter` policy, by default an adaptive one starting at `1e-12` and capped at `1e-2` |
-| `loo_predict_into<P>(likelihood, l_factor, alpha, y_train, options, scratch_n_by_n, scratch_diag, out)` | fills `Prediction<P::Refine>` | Closed-form leave-one-out; needs an $n \times n$ scratch and a length-$n$ scratch |
+| `loo_predict_into<P>(likelihood, l_factor, alpha, y_train, options, scratch_rfp, scratch_diag, out)` | fills `Prediction<P::Refine>` | Closed-form leave-one-out; needs an order-$n$ `RfpMut<P::Storage>` scratch and a length-$n$ `std::span<double>` scratch |
 | `loo_predict<P>(likelihood, l_factor, alpha, y_train, options)` | returns `Prediction<P::Refine>` | Allocates the scratch buffers and result |
 
 `P` is deduced from the `QueryWorkspace<P>` argument, but `loo_predict` and `loo_predict_into` have no such argument and need the explicit form `loo_predict<DoublePrecision>(...)`. Draws are deterministic: the same seed gives the same numbers on every thread count.
@@ -452,18 +455,17 @@ refine(): ||r||_inf = 1.521e-14, ||A||_inf = 2.459e+01, tolerance met: 1, error 
 | `refinement_stagnation_ratio` | 0.9 | A step with $\lVert r_k\rVert_\infty / \lVert r_{k-1}\rVert_\infty$ above this counts as stagnating |
 | `refinement_stagnation_steps` | 2 | Consecutive stagnating steps that trigger the fallback |
 | `refinement_column_block` | 32 | Column block width the library uses when it re-evaluates a kernel in double precision |
-| `max_krylov_iterations` | 100 | Maximum matrix-vector products in restarted double-precision FGMRES-IR before fallback |
-| `krylov_restart_dim` | 25 | Restart subspace dimension $m$ of FGMRES-IR |
 | `refinement_tolerance(dim)` | $10\,\text{dim}\,\varepsilon_{64}$ | Stopping tolerance on the relative residual |
 
-The convergence test is $\lVert r\rVert_\infty / (\lVert B\rVert_\infty \lVert w\rVert_\infty + \lVert b\rVert_\infty) < \text{tol}$, evaluated by `meets_relative_residual(b_inf, w, b, residual, tol)`. It rejects non-finite operands, a non-positive tolerance and a zero denominator. `RefinementSummary` reports `status` (a `RefinementStatus`), `iterations` (corrections applied before stopping), `final_relative_residual`, `preconditioner_shift` (relative diagonal shift added only to the `float` preconditioner, `0.0` when unshifted), `used_krylov` (whether restarted FGMRES-IR ran), and `used_fallback()`, which is true for every status except `Converged`. `RefinementSummary` has a defaulted `operator==`.
+The convergence test is $\lVert r\rVert_\infty / (\lVert B\rVert_\infty \lVert w\rVert_\infty + \lVert b\rVert_\infty) < \text{tol}$, evaluated by `meets_relative_residual(b_inf, w, b, residual, tol)`. It rejects non-finite operands, a non-positive tolerance and a zero denominator. `RefinementSummary` reports `status` (a `RefinementStatus`), `iterations` (corrections applied before stopping), `final_relative_residual`, and `used_fallback()`, which is true for every status except `Converged`. `RefinementSummary` has a defaulted `operator==`.
 
 | `RefinementStatus` | Meaning |
 |---|---|
 | `Converged` | The residual test passed and `accept` returned `true` |
 | `RejectedByAccept` | The residual test passed but `accept` returned `false`; `fallback` ran |
-| `Stagnated` | Two consecutive steps failed to reduce the residual enough; `fallback` ran |
+| `Stagnated` | Contraction stalled or failed; `fallback` ran |
 | `MaxCorrectionsReached` | `max_refinement_corrections` steps without convergence; `fallback` ran |
+| `FloatFactorFailed` | Unshifted `float` RFP Cholesky factorization failed; direct `double` RFP `fallback` ran immediately (`iterations == 0`) |
 
 Errors: `refine_in_place` returns `EmptyInput` for an empty `w` or right-hand side, `LengthMismatch` if their sizes differ, and `WorkspaceTooSmall` if `residual_scratch` is shorter than `w`. It allocates nothing itself. `refine(system, w)` is the convenience wrapper: it takes `w` by value, allocates the scratch and returns the refined vector.
 
@@ -491,4 +493,4 @@ The tables above list every function with its role. As a checklist of the header
 | `workspace/mll.hpp` | `factor_and_mll`, `mll_and_gradient_into`, `hessian_into`, `value_gradient_hessian_into` |
 | `workspace/inference.hpp` | `predict_into`, `predict`, `predict_covariance_into`, `predict_covariance`, `sample`, `loo_predict_into`, `loo_predict` |
 | `workspace/leaf_cache.hpp` | `OptimizerHasChangeIndicesConcept`, `OptimizerTraits`, `optimizer_uses_change_indices_v`, `require_change_indices`, `LeafCache` |
-| `precision/refine.hpp` | `max_refinement_corrections`, `refinement_stagnation_ratio`, `refinement_stagnation_steps`, `refinement_column_block`, `max_krylov_iterations`, `krylov_restart_dim`, `refinement_tolerance`, `inf_norm`, `symmetrize_lower`, `meets_relative_residual`, `promoted_residual_into`, `promoted_residual`, `RefinementStatus`, `RefinementSummary`, `RefineSystem`, `refine_in_place`, `refine` |
+| `precision/refine.hpp` | `max_refinement_corrections`, `refinement_stagnation_ratio`, `refinement_stagnation_steps`, `refinement_column_block`, `refinement_tolerance`, `inf_norm`, `symmetrize_lower`, `meets_relative_residual`, `promoted_residual_into`, `promoted_residual`, `RefinementStatus`, `RefinementSummary`, `RefineSystem`, `refine_in_place`, `refine` |

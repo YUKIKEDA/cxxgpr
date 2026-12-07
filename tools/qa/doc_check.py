@@ -601,6 +601,25 @@ def _find_top_level_open_paren(tokens: list[Token]) -> int:
     i = 0
     while i < len(tokens):
         tok = tokens[i]
+        if (
+            tok.kind == "IDENT"
+            and tok.text == "alignas"
+            and i + 1 < len(tokens)
+            and tokens[i + 1].kind == "OP"
+            and tokens[i + 1].text == "("
+        ):
+            pdepth = 0
+            i += 1
+            while i < len(tokens):
+                if tokens[i].kind == "OP" and tokens[i].text == "(":
+                    pdepth += 1
+                elif tokens[i].kind == "OP" and tokens[i].text == ")":
+                    pdepth -= 1
+                    if pdepth == 0:
+                        i += 1
+                        break
+                i += 1
+            continue
         if tok.kind == "IDENT" and tok.text == "operator":
             i += 1
             if i < len(tokens) and tokens[i].kind == "OP" and tokens[i].text == "(":
