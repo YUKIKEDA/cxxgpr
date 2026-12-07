@@ -805,7 +805,7 @@ namespace
 
         // Non-finite inputs across A11, A21, T22
         constexpr std::size_t n = 9U;
-        for (const auto [r, c] : std::array<std::pair<std::size_t, std::size_t>, 3>{
+        for (const auto& [r, c] : std::array<std::pair<std::size_t, std::size_t>, 3>{
                  {{1U, 1U}, {6U, 1U}, {7U, 6U}}
         })
         {
