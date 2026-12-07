@@ -527,7 +527,9 @@ namespace cxxgpr::detail
         {
             tmp_f32[i] = static_cast<float>(r[i] / scale);
         }
-        if (auto sv = linalg::rfp::rfp_solve_llt_in_place(l_f32, tmp_f32); !sv.has_value())
+        if (auto sv =
+                linalg::rfp::rfp_solve_llt_in_place(l_f32, tmp_f32, linalg::detail::FactorValidation::AlreadyValidated);
+            !sv.has_value())
         {
             return sv;
         }

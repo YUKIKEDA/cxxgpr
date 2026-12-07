@@ -8,6 +8,7 @@
 #include "cxxgpr/core/checked.hpp"
 #include "cxxgpr/linalg/parallel.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -24,6 +25,27 @@ namespace cxxgpr
 
     namespace
     {
+
+        /// @brief Selects the tiered OpenMP thread count for distance-cache builders of order `n`.
+        /// @param[in] n Matrix order.
+        /// @return Thread count matching the RFP linalg/kernel team cap to avoid OpenMP pool resize thrashing.
+        [[nodiscard]] inline std::size_t distance_cache_openmp_threads(std::size_t n) noexcept
+        {
+            const std::size_t max_t = linalg::openmp_max_threads();
+            if (max_t <= 1U)
+            {
+                return 1U;
+            }
+            if (n < 384U)
+            {
+                return std::min<std::size_t>(max_t, 4U);
+            }
+            if (n < 768U)
+            {
+                return std::min<std::size_t>(max_t, 8U);
+            }
+            return max_t;
+        }
 
         /// @brief Validates that the point matrix x is non-empty and contains only finite values.
         /// @details Scans column-major columns sequentially so cache building fails early before allocating.
@@ -108,7 +130,7 @@ namespace cxxgpr
             };
             if (n >= 256U)
             {
-                linalg::parallel_for_lower_blocks(n, 0U, fill_lower_range);
+                linalg::parallel_for_lower_blocks(n, distance_cache_openmp_threads(n), fill_lower_range);
             }
             else
             {
@@ -140,8 +162,11 @@ namespace cxxgpr
             const std::size_t total_jobs = d * n;
             const auto jobs_s = static_cast<std::ptrdiff_t>(total_jobs);
             // Flatten (dim, col) work so large multi-dimensional caches use one OpenMP region instead of d barriers.
+            const std::size_t nt = ((d * per_dim) >= 32768U) ? distance_cache_openmp_threads(n) : 1U;
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(dynamic, 16) if ((d * per_dim) >= 32768U)
+#    pragma omp parallel for schedule(dynamic, 16) if (nt > 1U) num_threads(static_cast<int>(nt))
+#else
+            (void)nt;
 #endif
             for (std::ptrdiff_t job_s = 0; job_s < jobs_s; ++job_s)
             {

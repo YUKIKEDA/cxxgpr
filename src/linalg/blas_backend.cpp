@@ -3655,8 +3655,8 @@ namespace cxxgpr::detail
             std::size_t lda{0U};
         };
 
-        /// @brief Extracts mutable RFP block pointers (`A11`, `A21`, `T22`) from flat buffer `arf` of order `n`.
-        /// @tparam T Scalar floating-point element type (`double` or `float`).
+        /// @brief Extracts RFP block pointers (`A11`, `A21`, `T22`) from flat buffer `arf` of order `n`.
+        /// @tparam T Element type (`double`, `float`, `const double`, or `const float`).
         /// @param[in] n Matrix order (`n >= 1`).
         /// @param[in] arf Contiguous RFP buffer of length `n * (n + 1) / 2`.
         /// @return Block pointers and dimensions for `A11`, `A21`, and `T22`.
@@ -3771,6 +3771,28 @@ namespace cxxgpr::detail
             );
         }
 
+        /// @brief Caps OpenMP team width for small/medium RFP orders to prevent thread-spawn thrashing.
+        /// @param[in] n Matrix order.
+        /// @return Thread count to request (`1` below 96, at most `4` below 384, at most `8` below 768, full team at
+        /// `>= 768`).
+        [[nodiscard]] inline std::size_t rfp_select_num_threads(std::size_t n) noexcept
+        {
+            const std::size_t max_t = linalg::openmp_max_threads();
+            if (max_t <= 1U || n < 96U)
+            {
+                return 1U;
+            }
+            if (n < 384U)
+            {
+                return std::min<std::size_t>(max_t, 4U);
+            }
+            if (n < 768U)
+            {
+                return std::min<std::size_t>(max_t, 8U);
+            }
+            return max_t;
+        }
+
         /// @brief Computes `W = alpha * alpha^T - A^{-1}` in place on a normal lower RFP Cholesky factor in ONE OpenMP
         /// parallel region with zero heap scratch.
         /// @tparam T Scalar floating-point element type (`double` or `float`).
@@ -3783,8 +3805,11 @@ namespace cxxgpr::detail
         {
             const auto blk = split_rfp_blocks(n, w_rfp);
             bool ok = true;
+            const std::size_t nt = (n >= 384U) ? rfp_select_num_threads(n) : 1U;
 #        ifdef _OPENMP
-#            pragma omp parallel if (n >= 128U && linalg::openmp_max_threads() > 1U) shared(blk, ok, w_rfp, alpha, n)
+#            pragma omp parallel if (nt > 1U) num_threads(static_cast<int>(nt)) shared(blk, ok, w_rfp, alpha, n)
+#        else
+            (void)nt;
 #        endif
             {
                 alignas(64) std::array<T, 3U * k_blas3_mc * k_blas3_nc> c_tiles{};
@@ -4057,6 +4082,561 @@ namespace cxxgpr::detail
             return ok;
         }
 
+        /// @brief Shared maximum strip width for BuiltIn out-of-place RFP inversion.
+        inline constexpr std::size_t k_rfp_max_strip_w = 24U;
+
+        /// @brief Diagonal sub-block width for inline triangular solves inside RFP strip inversion.
+        inline constexpr std::size_t k_rfp_tri_block = 16U;
+
+        /// @brief Inverts columns `[cb, ce)` of `[L11; L21]` into normal lower RFP scratch `z_blk`.
+        /// @tparam T Scalar floating-point element type (`double` or `float`).
+        /// @param[in] n Total RFP matrix order.
+        /// @param[in] l_blk Read-only RFP blocks for Cholesky factor `L`.
+        /// @param[out] z_blk Writable RFP blocks receiving columns `[cb, ce)` of `Z = L^{-1}`.
+        /// @param[in] cb Inclusive starting column in `A11`/`A21`.
+        /// @param[in] ce Exclusive ending column in `A11`/`A21` (`ce - cb <= k_rfp_max_strip_w`).
+        /// @param[out] packed_a Per-thread packed-A buffer (`>= k_blas3_pack_a_cap<T>`).
+        /// @param[out] packed_b Per-thread packed-B buffer (`>= k_blas3_pack_b_cap`).
+        /// @return True on success, false if any diagonal entry is non-positive or non-finite.
+        template <typename T>
+        [[nodiscard]] bool builtin_rfp_invert_left_strip(
+            std::size_t n,
+            const BuiltinRfpBlocks<const T>& l_blk,
+            const BuiltinRfpBlocks<T>& z_blk,
+            std::size_t cb,
+            std::size_t ce,
+            T* packed_a,
+            T* packed_b
+        ) noexcept
+        {
+            const std::size_t cw = ce - cb;
+            const std::size_t lda = l_blk.lda;
+            alignas(64) std::array<T, k_rfp_max_strip_w * k_rfp_max_strip_w> z_diag{};
+            for (std::size_t c = 0U; c < cw; ++c)
+            {
+                const std::size_t jc = cb + c;
+                const T* const l_col = l_blk.a11 + (jc * lda);
+                const T diag = l_col[jc];
+                if (!std::isfinite(diag) || diag <= T{0})
+                {
+                    return false;
+                }
+                T* const z_col = z_diag.data() + (c * cw);
+                const T z_jj = T{1} / diag;
+                z_col[c] = z_jj;
+                for (std::size_t r = c + 1U; r < cw; ++r)
+                {
+                    z_col[r] = -(l_col[cb + r] * z_jj);
+                }
+                for (std::size_t p = c + 1U; p < cw; ++p)
+                {
+                    const T* const lp = l_blk.a11 + ((cb + p) * lda);
+                    const T p_diag = lp[cb + p];
+                    if (!std::isfinite(p_diag) || p_diag <= T{0})
+                    {
+                        return false;
+                    }
+                    const T z_pc = z_col[p] / p_diag;
+                    z_col[p] = z_pc;
+                    for (std::size_t r = p + 1U; r < cw; ++r)
+                    {
+                        z_col[r] = scalar_fnmadd(lp[cb + r], z_pc, z_col[r]);
+                    }
+                }
+            }
+
+            // Write only the lower triangle of Z11[cb:ce, cb:ce] so disjoint t22 storage is untouched.
+            for (std::size_t c = 0U; c < cw; ++c)
+            {
+                const T* const src_col = z_diag.data() + (c * cw);
+                T* const dst_col = z_blk.a11 + ((cb + c) * lda);
+                std::copy_n(src_col + c, cw - c, dst_col + cb + c);
+            }
+
+            // Compute trailing rows [ce, n) covering lower L11 rows and rectangular L21 in one contiguous pass.
+            if (ce < n)
+            {
+                for (std::size_t c = 0U; c < cw; ++c)
+                {
+                    std::fill_n(z_blk.a11 + ((cb + c) * lda) + ce, n - ce, T{0});
+                }
+                pack_panel_b_colmajor(z_diag.data(), cw, cw, cw, packed_b, 0U);
+                for (std::size_t ib = ce; ib < n; ib += k_blas3_mc)
+                {
+                    const std::size_t rm = std::min(k_blas3_mc, n - ib);
+                    pack_panel_a_colmajor(l_blk.a11 + (cb * lda) + ib, lda, rm, cw, packed_a);
+                    gemm_packed_sub(rm, cw, cw, packed_a, packed_b, z_blk.a11 + (cb * lda) + ib, lda);
+                }
+            }
+
+            // Solve remaining L11[ce:n1, ce:n1] and update L21 in one combined pass over contiguous [L11; L21].
+            for (std::size_t pb = ce; pb < l_blk.n1; pb += k_rfp_tri_block)
+            {
+                const std::size_t bm = std::min(k_rfp_tri_block, l_blk.n1 - pb);
+                for (std::size_t p = 0U; p < bm; ++p)
+                {
+                    const T diag = l_blk.a11[((pb + p) * lda) + pb + p];
+                    if (!std::isfinite(diag) || diag <= T{0})
+                    {
+                        return false;
+                    }
+                }
+                for (std::size_t c = 0U; c < cw; ++c)
+                {
+                    T* const x_col = z_blk.a11 + ((cb + c) * lda) + pb;
+                    for (std::size_t p = 0U; p < bm; ++p)
+                    {
+                        const T* const lp = l_blk.a11 + ((pb + p) * lda) + pb;
+                        const T xp = x_col[p] / lp[p];
+                        x_col[p] = xp;
+                        for (std::size_t r = p + 1U; r < bm; ++r)
+                        {
+                            x_col[r] = scalar_fnmadd(lp[r], xp, x_col[r]);
+                        }
+                    }
+                }
+                const std::size_t row_next = pb + bm;
+                if (row_next < n)
+                {
+                    pack_panel_b_colmajor(z_blk.a11 + (cb * lda) + pb, lda, bm, cw, packed_b, 0U);
+                    for (std::size_t ib = row_next; ib < n; ib += k_blas3_mc)
+                    {
+                        const std::size_t rm = std::min(k_blas3_mc, n - ib);
+                        pack_panel_a_colmajor(l_blk.a11 + (pb * lda) + ib, lda, rm, bm, packed_a);
+                        gemm_packed_sub(rm, cw, bm, packed_a, packed_b, z_blk.a11 + (cb * lda) + ib, lda);
+                    }
+                }
+            }
+
+            // Solve L22 * Z21[:, cb:ce] = T22^T * Z21[:, cb:ce] via forward substitution + packed transpose GEMM.
+            for (std::size_t pb = 0U; pb < l_blk.k; pb += k_rfp_tri_block)
+            {
+                const std::size_t bm = std::min(k_rfp_tri_block, l_blk.k - pb);
+                for (std::size_t r = 0U; r < bm; ++r)
+                {
+                    const T diag = l_blk.t22[((pb + r) * lda) + pb + r];
+                    if (!std::isfinite(diag) || diag <= T{0})
+                    {
+                        return false;
+                    }
+                }
+                for (std::size_t c = 0U; c < cw; ++c)
+                {
+                    T* const x_col = z_blk.a21 + ((cb + c) * lda) + pb;
+                    for (std::size_t r = 0U; r < bm; ++r)
+                    {
+                        const T* const t_col = l_blk.t22 + ((pb + r) * lda) + pb;
+                        T sum = x_col[r];
+                        for (std::size_t q = 0U; q < r; ++q)
+                        {
+                            sum = scalar_fnmadd(t_col[q], x_col[q], sum);
+                        }
+                        x_col[r] = sum / t_col[r];
+                    }
+                }
+                const std::size_t row_next = pb + bm;
+                if (row_next < l_blk.k)
+                {
+                    pack_panel_b_colmajor(z_blk.a21 + (cb * lda) + pb, lda, bm, cw, packed_b, 0U);
+                    for (std::size_t ib = row_next; ib < l_blk.k; ib += k_blas3_mc)
+                    {
+                        const std::size_t rm = std::min(k_blas3_mc, l_blk.k - ib);
+                        pack_panel_a_transpose(l_blk.t22 + (ib * lda) + pb, lda, rm, bm, packed_a, 0U);
+                        gemm_packed_sub(rm, cw, bm, packed_a, packed_b, z_blk.a21 + (cb * lda) + ib, lda);
+                    }
+                }
+            }
+            return true;
+        }
+
+        /// @brief Inverts upper-triangular columns `[cb, ce)` of `T22 = L22^T` into `z_blk.t22`.
+        /// @tparam T Scalar floating-point element type (`double` or `float`).
+        /// @param[in] l_blk Read-only RFP blocks for Cholesky factor `L`.
+        /// @param[out] z_blk Writable RFP blocks receiving columns `[cb, ce)` of `V22 = T22^{-1} = Z22^T`.
+        /// @param[in] cb Inclusive starting column in `T22`.
+        /// @param[in] ce Exclusive ending column in `T22` (`ce - cb <= k_rfp_max_strip_w`).
+        /// @param[out] packed_a Per-thread packed-A buffer (`>= k_blas3_pack_a_cap<T>`).
+        /// @param[out] packed_b Per-thread packed-B buffer (`>= k_blas3_pack_b_cap`).
+        /// @return True on success, false if any diagonal entry is non-positive or non-finite.
+        template <typename T>
+        [[nodiscard]] bool builtin_rfp_invert_t22_strip(
+            const BuiltinRfpBlocks<const T>& l_blk,
+            const BuiltinRfpBlocks<T>& z_blk,
+            std::size_t cb,
+            std::size_t ce,
+            T* packed_a,
+            T* packed_b
+        ) noexcept
+        {
+            const std::size_t cw = ce - cb;
+            const std::size_t lda = l_blk.lda;
+            alignas(64) std::array<T, k_rfp_max_strip_w * k_rfp_max_strip_w> v_diag{};
+            for (std::size_t c = 0U; c < cw; ++c)
+            {
+                const std::size_t jc = cb + c;
+                const T* const t_col = l_blk.t22 + (jc * lda);
+                const T diag = t_col[jc];
+                if (!std::isfinite(diag) || diag <= T{0})
+                {
+                    return false;
+                }
+                T* const v_col = v_diag.data() + (c * cw);
+                const T v_cc = T{1} / diag;
+                v_col[c] = v_cc;
+                for (std::size_t r = 0U; r < c; ++r)
+                {
+                    v_col[r] = -(t_col[cb + r] * v_cc);
+                }
+                for (std::size_t p_rev = c; p_rev > 0U; --p_rev)
+                {
+                    const std::size_t p = p_rev - 1U;
+                    const T* const tp = l_blk.t22 + ((cb + p) * lda);
+                    const T v_pc = v_col[p] / tp[cb + p];
+                    v_col[p] = v_pc;
+                    for (std::size_t r = 0U; r < p; ++r)
+                    {
+                        v_col[r] = scalar_fnmadd(tp[cb + r], v_pc, v_col[r]);
+                    }
+                }
+            }
+
+            for (std::size_t c = 0U; c < cw; ++c)
+            {
+                const T* const src_col = v_diag.data() + (c * cw);
+                T* const dst_col = z_blk.t22 + ((cb + c) * lda) + cb;
+                std::copy_n(src_col, c + 1U, dst_col);
+            }
+
+            if (cb > 0U)
+            {
+                for (std::size_t c = 0U; c < cw; ++c)
+                {
+                    std::fill_n(z_blk.t22 + ((cb + c) * lda), cb, T{0});
+                }
+                pack_panel_b_colmajor(v_diag.data(), cw, cw, cw, packed_b, 0U);
+                for (std::size_t ib = 0U; ib < cb; ib += k_blas3_mc)
+                {
+                    const std::size_t rm = std::min(k_blas3_mc, cb - ib);
+                    pack_panel_a_colmajor(l_blk.t22 + (cb * lda) + ib, lda, rm, cw, packed_a);
+                    gemm_packed_sub(rm, cw, cw, packed_a, packed_b, z_blk.t22 + (cb * lda) + ib, lda);
+                }
+
+                for (std::size_t pb_end = cb; pb_end > 0U;)
+                {
+                    const std::size_t bm = std::min(k_rfp_tri_block, pb_end);
+                    const std::size_t pb = pb_end - bm;
+                    for (std::size_t q = 0U; q < bm; ++q)
+                    {
+                        const T diag = l_blk.t22[((pb + q) * lda) + pb + q];
+                        if (!std::isfinite(diag) || diag <= T{0})
+                        {
+                            return false;
+                        }
+                    }
+                    for (std::size_t c = 0U; c < cw; ++c)
+                    {
+                        T* const x_col = z_blk.t22 + ((cb + c) * lda) + pb;
+                        for (std::size_t p_rev = bm; p_rev > 0U; --p_rev)
+                        {
+                            const std::size_t q = p_rev - 1U;
+                            const T* const t_col = l_blk.t22 + ((pb + q) * lda) + pb;
+                            const T xq = x_col[q] / t_col[q];
+                            x_col[q] = xq;
+                            for (std::size_t r = 0U; r < q; ++r)
+                            {
+                                x_col[r] = scalar_fnmadd(t_col[r], xq, x_col[r]);
+                            }
+                        }
+                    }
+                    if (pb > 0U)
+                    {
+                        pack_panel_b_colmajor(z_blk.t22 + (cb * lda) + pb, lda, bm, cw, packed_b, 0U);
+                        for (std::size_t ib = 0U; ib < pb; ib += k_blas3_mc)
+                        {
+                            const std::size_t rm = std::min(k_blas3_mc, pb - ib);
+                            pack_panel_a_colmajor(l_blk.t22 + (pb * lda) + ib, lda, rm, bm, packed_a);
+                            gemm_packed_sub(rm, cw, bm, packed_a, packed_b, z_blk.t22 + (cb * lda) + ib, lda);
+                        }
+                    }
+                    pb_end = pb;
+                }
+            }
+            return true;
+        }
+
+        /// @brief Copies an upper-triangular submatrix block `[0, rows) x [0, cols)` into contiguous column-major
+        /// scratch without reading strictly lower entries.
+        /// @tparam T Scalar floating-point element type (`double` or `float`).
+        /// @param[in] src Top-left pointer in column-major upper-triangular matrix `T22`.
+        /// @param[in] lda Leading dimension of `src`.
+        /// @param[in] rows Row count (`<= k_blas3_mc`).
+        /// @param[in] cols Column count (`<= k_blas3_kc`).
+        /// @param[out] dst Dense `rows x cols` destination with stride `rows`.
+        template <typename T>
+        inline void copy_upper_diag_masked(
+            const T* src, std::size_t lda, std::size_t rows, std::size_t cols, T* dst
+        ) noexcept
+        {
+            for (std::size_t p = 0U; p < cols; ++p)
+            {
+                const T* const s_col = src + (p * lda);
+                T* const d_col = dst + (p * rows);
+                const std::size_t upper_rows = std::min(p + 1U, rows);
+                std::copy_n(s_col, upper_rows, d_col);
+                if (upper_rows < rows)
+                {
+                    std::fill_n(d_col + upper_rows, rows - upper_rows, T{0});
+                }
+            }
+        }
+
+        /// @brief Computes one Stage-2 tile of `W = alpha * alpha^T - Z^T Z` into `w_blk`.
+        /// @tparam T Scalar floating-point element type (`double` or `float`).
+        /// @param[in] n Total RFP matrix order.
+        /// @param[in] z_blk Read-only inverted RFP blocks storing `Z11`, `Z21`, and `V22 = Z22^T`.
+        /// @param[out] w_blk Writable RFP blocks receiving symmetric `W`.
+        /// @param[in] alpha Solved weight vector `A^{-1} y` of length `n`.
+        /// @param[in] tile Block dimension (`<= k_blas3_mc`).
+        /// @param[in] t Linear tile index across `A11`, `A21`, and `T22`.
+        /// @param[in] tiles_a11 Tile count in `A11`.
+        /// @param[in] tiles_a21 Tile count in `A21`.
+        /// @param[in] n_b1 Block count along `n1`.
+        /// @param[in] n_bk Block count along `k`.
+        /// @param[out] c_tile Per-thread accumulator tile (`>= k_blas3_mc * k_blas3_nc`).
+        /// @param[out] packed_a Per-thread packed-A buffer (`>= k_blas3_pack_a_cap<T>`).
+        /// @param[out] packed_b Per-thread packed-B buffer (`>= k_blas3_pack_b_cap`).
+        /// @param[out] tri_buf Per-thread upper-masked staging buffer (`>= k_blas3_mc * k_blas3_kc`).
+        template <typename T>
+        void builtin_rfp_contract_w_tile(
+            std::size_t n,
+            const BuiltinRfpBlocks<const T>& z_blk,
+            const BuiltinRfpBlocks<T>& w_blk,
+            const T* alpha,
+            std::size_t tile,
+            std::size_t t,
+            std::size_t tiles_a11,
+            std::size_t tiles_a21,
+            std::size_t n_b1,
+            std::size_t n_bk,
+            T* c_tile,
+            T* packed_a,
+            T* packed_b,
+            T* tri_buf
+        ) noexcept
+        {
+            const std::size_t lda = z_blk.lda;
+            if (t < tiles_a11)
+            {
+                const auto coords = lower_tile_coords(t, n_b1);
+                const std::size_t bi = coords.row_block;
+                const std::size_t bj = coords.col_block;
+                const std::size_t ib = bi * tile;
+                const std::size_t jb = bj * tile;
+                const std::size_t rm = std::min(tile, z_blk.n1 - ib);
+                const std::size_t cn = std::min(tile, z_blk.n1 - jb);
+                std::fill_n(c_tile, rm * cn, T{0});
+                for (std::size_t kb = ib; kb < n; kb += k_blas3_kc)
+                {
+                    const std::size_t bs = std::min(k_blas3_kc, n - kb);
+                    pack_panel_a_transpose(z_blk.a11 + (ib * lda) + kb, lda, rm, bs, packed_a, (kb == ib) ? rm : 0U);
+                    pack_panel_b_colmajor(z_blk.a11 + (jb * lda) + kb, lda, bs, cn, packed_b, (kb == jb) ? cn : 0U);
+                    gemm_packed_add(rm, cn, bs, packed_a, packed_b, c_tile, rm);
+                }
+                for (std::size_t c = 0U; c < cn; ++c)
+                {
+                    const std::size_t col = jb + c;
+                    const T alpha_j = alpha[col];
+                    const std::size_t r_start = (bi == bj) ? c : 0U;
+                    const T* const tile_col = c_tile + (c * rm);
+                    T* const w_col = w_blk.a11 + (col * lda);
+                    for (std::size_t r = r_start; r < rm; ++r)
+                    {
+                        const std::size_t row = ib + r;
+                        w_col[row] = scalar_fmadd(alpha[row], alpha_j, -tile_col[r]);
+                    }
+                }
+                return;
+            }
+
+            if (t < tiles_a11 + tiles_a21)
+            {
+                const std::size_t idx = t - tiles_a11;
+                const std::size_t bi = idx % n_bk;
+                const std::size_t bj = idx / n_bk;
+                const std::size_t ib = bi * tile;
+                const std::size_t jb = bj * tile;
+                const std::size_t rm = std::min(tile, z_blk.k - ib);
+                const std::size_t cn = std::min(tile, z_blk.n1 - jb);
+                std::fill_n(c_tile, rm * cn, T{0});
+                for (std::size_t kb = ib; kb < z_blk.k; kb += k_blas3_kc)
+                {
+                    const std::size_t bs = std::min(k_blas3_kc, z_blk.k - kb);
+                    if (kb == ib)
+                    {
+                        copy_upper_diag_masked(z_blk.t22 + (ib * lda) + ib, lda, rm, bs, tri_buf);
+                        pack_panel_a_colmajor(tri_buf, rm, rm, bs, packed_a);
+                    }
+                    else
+                    {
+                        pack_panel_a_colmajor(z_blk.t22 + (kb * lda) + ib, lda, rm, bs, packed_a);
+                    }
+                    pack_panel_b_colmajor(z_blk.a21 + (jb * lda) + kb, lda, bs, cn, packed_b, 0U);
+                    gemm_packed_add(rm, cn, bs, packed_a, packed_b, c_tile, rm);
+                }
+                for (std::size_t c = 0U; c < cn; ++c)
+                {
+                    const std::size_t col = jb + c;
+                    const T alpha_j = alpha[col];
+                    const T* const tile_col = c_tile + (c * rm);
+                    T* const w_col = w_blk.a21 + (col * lda) + ib;
+                    for (std::size_t r = 0U; r < rm; ++r)
+                    {
+                        w_col[r] = scalar_fmadd(alpha[z_blk.n1 + ib + r], alpha_j, -tile_col[r]);
+                    }
+                }
+                return;
+            }
+
+            const std::size_t idx = t - tiles_a11 - tiles_a21;
+            const auto coords = lower_tile_coords(idx, n_bk);
+            const std::size_t bi = coords.col_block;
+            const std::size_t bj = coords.row_block;
+            const std::size_t ib = bi * tile;
+            const std::size_t jb = bj * tile;
+            const std::size_t rm = std::min(tile, z_blk.k - ib);
+            const std::size_t cn = std::min(tile, z_blk.k - jb);
+            std::fill_n(c_tile, rm * cn, T{0});
+            for (std::size_t kb = jb; kb < z_blk.k; kb += k_blas3_kc)
+            {
+                const std::size_t bs = std::min(k_blas3_kc, z_blk.k - kb);
+                if (bi == bj && kb == jb)
+                {
+                    copy_upper_diag_masked(z_blk.t22 + (jb * lda) + ib, lda, rm, bs, tri_buf);
+                    pack_panel_a_colmajor(tri_buf, rm, rm, bs, packed_a);
+                    pack_panel_b_colmajor_t(tri_buf, cn, bs, cn, packed_b);
+                }
+                else
+                {
+                    pack_panel_a_colmajor(z_blk.t22 + (kb * lda) + ib, lda, rm, bs, packed_a);
+                    if (kb == jb)
+                    {
+                        copy_upper_diag_masked(z_blk.t22 + (jb * lda) + jb, lda, cn, bs, tri_buf);
+                        pack_panel_b_colmajor_t(tri_buf, cn, bs, cn, packed_b);
+                    }
+                    else
+                    {
+                        pack_panel_b_colmajor_t(z_blk.t22 + (kb * lda) + jb, lda, bs, cn, packed_b);
+                    }
+                }
+                gemm_packed_add(rm, cn, bs, packed_a, packed_b, c_tile, rm);
+            }
+            for (std::size_t c = 0U; c < cn; ++c)
+            {
+                const std::size_t col = jb + c;
+                const T alpha_c = alpha[z_blk.n1 + col];
+                const std::size_t r_end = (bi == bj) ? (c + 1U) : rm;
+                const T* const tile_col = c_tile + (c * rm);
+                T* const w_col = w_blk.t22 + (col * lda) + ib;
+                for (std::size_t r = 0U; r < r_end; ++r)
+                {
+                    w_col[r] = scalar_fmadd(alpha[z_blk.n1 + ib + r], alpha_c, -tile_col[r]);
+                }
+            }
+        }
+
+        /// @brief BuiltIn 2-barrier out-of-place RFP `W = alpha * alpha^T - (L L^T)^{-1}` via RFP scratch `z_rfp`.
+        /// @tparam T Scalar floating-point element type (`double` or `float`).
+        /// @param[in] n Matrix order (`>= 1`).
+        /// @param[in] l_rfp Read-only normal lower RFP factor `L`.
+        /// @param[in] alpha Solved weight vector `A^{-1} y` of length `n`.
+        /// @param[out] z_rfp Non-aliasing normal lower RFP scratch overwritten with `L^{-1}`.
+        /// @param[out] w_rfp Normal lower RFP output receiving `W` (may alias `l_rfp`).
+        /// @return True on success, false if any diagonal entry is non-positive or non-finite.
+        template <typename T>
+        [[nodiscard]] bool builtin_rfp_compute_w_with_scratch_impl(
+            std::size_t n, const T* l_rfp, const T* alpha, T* z_rfp, T* w_rfp
+        ) noexcept
+        {
+            const auto l_blk = split_rfp_blocks(n, l_rfp);
+            const auto z_blk = split_rfp_blocks(n, z_rfp);
+            const auto z_cref = split_rfp_blocks(n, static_cast<const T*>(z_rfp));
+            const auto w_blk = split_rfp_blocks(n, w_rfp);
+
+            const std::size_t col_block = (n >= 768U) ? 24U : 16U;
+            const std::size_t n_strips_1 = (l_blk.n1 + col_block - 1U) / col_block;
+            const std::size_t n_strips_2 = (l_blk.k + col_block - 1U) / col_block;
+            const auto total_strips_s = static_cast<std::ptrdiff_t>(n_strips_1 + n_strips_2);
+
+            const std::size_t tile = (n >= 768U) ? k_blas3_mc : 24U;
+            const std::size_t n_b1 = (l_blk.n1 + tile - 1U) / tile;
+            const std::size_t n_bk = (l_blk.k + tile - 1U) / tile;
+            const std::size_t tiles_a11 = (n_b1 * (n_b1 + 1U)) / 2U;
+            const std::size_t tiles_a21 = n_bk * n_b1;
+            const std::size_t tiles_t22 = (n_bk * (n_bk + 1U)) / 2U;
+            const auto total_tiles_s = static_cast<std::ptrdiff_t>(tiles_a11 + tiles_a21 + tiles_t22);
+
+            const std::size_t nt = rfp_select_num_threads(n);
+            std::atomic<bool> ok{true};
+#        ifdef _OPENMP
+#            pragma omp parallel if (nt > 1U) num_threads(static_cast<int>(nt))                                        \
+                shared(n, l_blk, z_blk, z_cref, w_blk, alpha, col_block, n_strips_1, total_strips_s, tile, n_b1, n_bk, \
+                        tiles_a11, tiles_a21, total_tiles_s, ok)
+#        else
+            (void)nt;
+#        endif
+            {
+                alignas(64) std::array<T, k_blas3_pack_a_cap<T>> packed_a{};
+                alignas(64) std::array<T, k_blas3_pack_b_cap> packed_b{};
+
+#        ifdef _OPENMP
+#            pragma omp for schedule(dynamic, 1)
+#        endif
+                for (std::ptrdiff_t s_s = 0; s_s < total_strips_s; ++s_s)
+                {
+                    if (!ok.load(std::memory_order_relaxed))
+                    {
+                        continue;
+                    }
+                    const auto s_idx = static_cast<std::size_t>(s_s);
+                    bool strip_ok = true;
+                    if (s_idx < n_strips_1)
+                    {
+                        const std::size_t cb = s_idx * col_block;
+                        const std::size_t ce = std::min(cb + col_block, l_blk.n1);
+                        strip_ok =
+                            builtin_rfp_invert_left_strip(n, l_blk, z_blk, cb, ce, packed_a.data(), packed_b.data());
+                    }
+                    else
+                    {
+                        const std::size_t cb = (s_idx - n_strips_1) * col_block;
+                        const std::size_t ce = std::min(cb + col_block, l_blk.k);
+                        strip_ok = builtin_rfp_invert_t22_strip(l_blk, z_blk, cb, ce, packed_a.data(), packed_b.data());
+                    }
+                    if (!strip_ok)
+                    {
+                        ok.store(false, std::memory_order_relaxed);
+                    }
+                }
+
+                if (ok.load(std::memory_order_relaxed))
+                {
+                    alignas(64) std::array<T, k_blas3_mc * k_blas3_nc> c_tile{};
+                    alignas(64) std::array<T, k_blas3_mc * k_blas3_kc> tri_buf{};
+#        ifdef _OPENMP
+#            pragma omp for schedule(dynamic, 1)
+#        endif
+                    for (std::ptrdiff_t t_s = 0; t_s < total_tiles_s; ++t_s)
+                    {
+                        builtin_rfp_contract_w_tile(
+                            n, z_cref, w_blk, alpha, tile, static_cast<std::size_t>(t_s), tiles_a11, tiles_a21, n_b1,
+                            n_bk, c_tile.data(), packed_a.data(), packed_b.data(), tri_buf.data()
+                        );
+                    }
+                }
+            }
+            return ok.load(std::memory_order_relaxed);
+        }
+
         /// @brief BuiltIn single-region parallel RFP Cholesky factorization `A = L L^T`.
         /// @tparam T Scalar floating-point element type (`double` or `float`).
         /// @param[in] n Matrix order.
@@ -4065,7 +4645,7 @@ namespace cxxgpr::detail
         template <typename T> [[nodiscard]] std::size_t builtin_rfp_cholesky_in_place(std::size_t n, T* arf) noexcept
         {
             const auto blk = split_rfp_blocks(n, arf);
-            if (n < 256U)
+            if (n < 128U)
             {
                 const std::size_t f1 = builtin_cholesky_lower_impl(blk.n1, blk.a11, blk.lda);
                 if (f1 != 0U || blk.k == 0U)
@@ -4081,8 +4661,11 @@ namespace cxxgpr::detail
             std::size_t f2 = 0U;
             MatrixMut<T> a11_mut(blk.a11, blk.n1, blk.n1, blk.lda);
             MatrixMut<T> t22_mut(blk.t22, blk.k, blk.k, blk.lda);
+            const std::size_t nt = rfp_select_num_threads(n);
 #        ifdef _OPENMP
-#            pragma omp parallel if (linalg::openmp_max_threads() > 1U) shared(blk, a11_mut, t22_mut, f1, f2)
+#            pragma omp parallel if (nt > 1U) num_threads(static_cast<int>(nt)) shared(blk, a11_mut, t22_mut, f1, f2)
+#        else
+            (void)nt;
 #        endif
             {
                 alignas(64) std::array<T, 3U * k_blas3_pack_a_cap<T>> packed_a{};
@@ -6484,8 +7067,11 @@ namespace cxxgpr::detail
 #ifdef CXXGPR_HAS_BLAS_BUILTIN
             const auto blk = split_rfp_blocks(n, arf);
             bool ok = true;
+            const std::size_t nt = (n >= 384U) ? rfp_select_num_threads(n) : 1U;
 #    ifdef _OPENMP
-#        pragma omp parallel if (n >= 128U && linalg::openmp_max_threads() > 1U) shared(blk, ok, n)
+#        pragma omp parallel if (nt > 1U) num_threads(static_cast<int>(nt)) shared(blk, ok, n)
+#    else
+            (void)nt;
 #    endif
             {
                 alignas(64) std::array<T, 3U * k_blas3_mc * k_blas3_nc> c_tiles{};
@@ -6609,6 +7195,35 @@ namespace cxxgpr::detail
 #endif
         }
 
+        /// @brief Backend-neutral out-of-place RFP `W = alpha * alpha^T - (L L^T)^{-1}` computation using RFP scratch.
+        /// @tparam T Scalar floating-point element type (`double` or `float`).
+        /// @param[in] n Matrix order.
+        /// @param[in] l_rfp Read-only normal lower RFP factor `L`.
+        /// @param[in] alpha Solved weight vector `A^{-1} y` of length `n`.
+        /// @param[out] z_rfp Non-aliasing normal lower RFP scratch overwritten with `L^{-1}`.
+        /// @param[out] w_rfp Normal lower RFP output receiving `W` (may alias `l_rfp`).
+        /// @return True on success, false if triangular inversion fails.
+        template <typename T>
+        [[nodiscard]] bool blas_rfp_compute_w_with_scratch_impl(
+            const std::size_t n, const T* const l_rfp, const T* const alpha, T* const z_rfp, T* const w_rfp
+        ) noexcept
+        {
+            if (n == 0U)
+            {
+                return true;
+            }
+#ifdef CXXGPR_HAS_BLAS_BUILTIN
+            return builtin_rfp_compute_w_with_scratch_impl(n, l_rfp, alpha, z_rfp, w_rfp);
+#else
+            (void)z_rfp;
+            if (w_rfp != l_rfp)
+            {
+                std::copy_n(l_rfp, (n * (n + 1U)) / 2U, w_rfp);
+            }
+            return blas_rfp_compute_w_impl(n, w_rfp, alpha);
+#endif
+        }
+
         /// @brief Backend-neutral in-place normal lower RFP Cholesky factorization `A = L L^T`.
         /// @tparam T Scalar floating-point element type (`double` or `float`).
         /// @param[in] n Matrix order.
@@ -6698,6 +7313,38 @@ namespace cxxgpr::detail
     bool blas_rfp_compute_w(const std::size_t n, float* const w_rfp, const float* const alpha) noexcept
     {
         return blas_rfp_compute_w_impl(n, w_rfp, alpha);
+    }
+
+    /// @brief Computes `W = alpha * alpha^T - (L L^T)^{-1}` using RFP scratch on a double normal lower RFP factor.
+    /// @param[in] n Matrix order.
+    /// @param[in] l_rfp Read-only normal lower RFP factor `L`.
+    /// @param[in] alpha Solved weight vector `A^{-1} y` of length `n`.
+    /// @param[out] z_rfp Non-aliasing RFP scratch overwritten with `L^{-1}`.
+    /// @param[out] w_rfp RFP output buffer receiving symmetric `W` (may alias `l_rfp`).
+    /// @return True on success, false if triangular inversion fails.
+    bool blas_rfp_compute_w_with_scratch(
+        const std::size_t n,
+        const double* const l_rfp,
+        const double* const alpha,
+        double* const z_rfp,
+        double* const w_rfp
+    ) noexcept
+    {
+        return blas_rfp_compute_w_with_scratch_impl(n, l_rfp, alpha, z_rfp, w_rfp);
+    }
+
+    /// @brief Single-precision overload of `blas_rfp_compute_w_with_scratch`.
+    /// @param[in] n Matrix order.
+    /// @param[in] l_rfp Read-only normal lower RFP factor `L`.
+    /// @param[in] alpha Solved weight vector `A^{-1} y` of length `n`.
+    /// @param[out] z_rfp Non-aliasing RFP scratch overwritten with `L^{-1}`.
+    /// @param[out] w_rfp RFP output buffer receiving symmetric `W` (may alias `l_rfp`).
+    /// @return True on success, false if triangular inversion fails.
+    bool blas_rfp_compute_w_with_scratch(
+        const std::size_t n, const float* const l_rfp, const float* const alpha, float* const z_rfp, float* const w_rfp
+    ) noexcept
+    {
+        return blas_rfp_compute_w_with_scratch_impl(n, l_rfp, alpha, z_rfp, w_rfp);
     }
 
 }  // namespace cxxgpr::detail

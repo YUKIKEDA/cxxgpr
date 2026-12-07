@@ -127,8 +127,8 @@ namespace cxxgpr
             if (!weights_ready)
             {
                 if (auto w_ok = linalg::rfp::rfp_compute_w(
-                        buffers.core.k_ref(), std::span<const Storage>(buffers.core.rhs), buffers.w_mut(),
-                        linalg::detail::FactorValidation::AlreadyValidated
+                        buffers.core.k_ref(), std::span<const Storage>(buffers.core.rhs), buffers.core.exp_mut(),
+                        buffers.w_mut(), linalg::detail::FactorValidation::AlreadyValidated
                     );
                     !w_ok.has_value())
                 {
@@ -426,8 +426,10 @@ namespace cxxgpr
 
         // Solve (L * L^T) * alpha = y in buffers.core.rhs and compute 0.5 * (y^T * alpha + log|A| + n * log(2*pi)).
         std::ranges::copy(y, buffers.core.rhs.begin());
-        if (auto sol_ok =
-                linalg::rfp::rfp_solve_llt_in_place(buffers.core.k_ref(), std::span<Storage>(buffers.core.rhs));
+        if (auto sol_ok = linalg::rfp::rfp_solve_llt_in_place(
+                buffers.core.k_ref(), std::span<Storage>(buffers.core.rhs),
+                linalg::detail::FactorValidation::AlreadyValidated
+            );
             !sol_ok.has_value())
         {
             return std::unexpected(std::move(sol_ok).error());
@@ -550,8 +552,8 @@ namespace cxxgpr
             // Form W = alpha * alpha^T - A^-1 in RFP directly from L (aliasing k_matrix safely under Reuse).
             const std::size_t n = buffers.core.order();
             if (auto w_ok = linalg::rfp::rfp_compute_w(
-                    buffers.core.k_ref(), std::span<const Storage>(buffers.core.rhs), buffers.w_mut(),
-                    linalg::detail::FactorValidation::AlreadyValidated
+                    buffers.core.k_ref(), std::span<const Storage>(buffers.core.rhs), buffers.core.exp_mut(),
+                    buffers.w_mut(), linalg::detail::FactorValidation::AlreadyValidated
                 );
                 !w_ok.has_value())
             {

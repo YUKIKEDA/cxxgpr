@@ -419,6 +419,25 @@ namespace cxxgpr::linalg::rfp
         linalg::detail::FactorValidation validation = linalg::detail::FactorValidation::Check
     );
 
+    /// @brief Computes `W = alpha * alpha^T - (L * L^T)^-1` into `w_out` using a non-aliasing RFP scratch buffer.
+    /// @details Executes a 2-barrier out-of-place algorithm (`Z = L^-1` in `z_rfp_scratch`, then `W = alpha*alpha^T -
+    /// Z^T Z` in `w_out`), avoiding serial bottlenecks while allowing `w_out` to alias `l`.
+    /// @tparam T Scalar type (`double` or `float`).
+    /// @param[in] l Input RFP Cholesky factor view.
+    /// @param[in] alpha Weight vector `A^-1 * y` of length `n`.
+    /// @param[out] z_rfp_scratch Non-aliasing RFP scratch view of order `n` overwritten with `L^-1`.
+    /// @param[out] w_out Mutable RFP destination view receiving `W` (may alias `l`, must not alias `z_rfp_scratch`).
+    /// @param[in] validation Controls whether factor validation runs prior to inversion.
+    /// @return Empty expected on success, or `GprError`.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> rfp_compute_w(
+        RfpView<T> l,
+        std::span<const T> alpha,
+        RfpMut<T> z_rfp_scratch,
+        RfpMut<T> w_out,
+        linalg::detail::FactorValidation validation = linalg::detail::FactorValidation::Check
+    );
+
     /// @brief Computes the inverse diagonal `(A^-1)_ii = ||L^-1 e_i||_2^2` in double precision using an RFP scratch.
     /// @tparam T Scalar type (`double` or `float`).
     /// @param[in] l Input RFP Cholesky factor view of order `n`.
@@ -531,6 +550,12 @@ namespace cxxgpr::linalg::rfp
     );
     extern template std::expected<void, GprError> rfp_compute_w<float>(
         RfpView<float>, std::span<const float>, RfpMut<float>, linalg::detail::FactorValidation
+    );
+    extern template std::expected<void, GprError> rfp_compute_w<double>(
+        RfpView<double>, std::span<const double>, RfpMut<double>, RfpMut<double>, linalg::detail::FactorValidation
+    );
+    extern template std::expected<void, GprError> rfp_compute_w<float>(
+        RfpView<float>, std::span<const float>, RfpMut<float>, RfpMut<float>, linalg::detail::FactorValidation
     );
 
     extern template std::expected<void, GprError> rfp_inv_diag_from_l<double>(

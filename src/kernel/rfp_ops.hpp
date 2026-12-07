@@ -213,7 +213,8 @@ namespace cxxgpr::detail
             return;
         }
 #ifdef _OPENMP
-        const auto nt_req = static_cast<int>(std::min(max_threads, n));
+        const std::size_t cap = (n < 384U) ? std::size_t{4U} : ((n < 768U) ? std::size_t{8U} : max_threads);
+        const auto nt_req = static_cast<int>(std::min({max_threads, cap, n}));
 #    pragma omp parallel num_threads(nt_req)
         {
             const auto tid = static_cast<std::size_t>(omp_get_thread_num());
@@ -260,7 +261,7 @@ namespace cxxgpr::detail
         const T* const s = src.data();
         const auto m_s = static_cast<std::ptrdiff_t>(m);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if (m >= 65536U)
+#    pragma omp parallel for schedule(static) if (m >= 262144U)
 #endif
         for (std::ptrdiff_t i = 0; i < m_s; ++i)
         {
@@ -279,7 +280,7 @@ namespace cxxgpr::detail
         const T* const s = src.data();
         const auto m_s = static_cast<std::ptrdiff_t>(m);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if (m >= 65536U)
+#    pragma omp parallel for schedule(static) if (m >= 262144U)
 #endif
         for (std::ptrdiff_t i = 0; i < m_s; ++i)
         {
@@ -298,7 +299,7 @@ namespace cxxgpr::detail
         const T* const s = src.data();
         const auto m_s = static_cast<std::ptrdiff_t>(m);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if (m >= 65536U)
+#    pragma omp parallel for schedule(static) if (m >= 262144U)
 #endif
         for (std::ptrdiff_t i = 0; i < m_s; ++i)
         {
@@ -320,7 +321,7 @@ namespace cxxgpr::detail
         T* const d = dst.data();
         const auto m_s = static_cast<std::ptrdiff_t>(m);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if (m >= 65536U)
+#    pragma omp parallel for schedule(static) if (m >= 262144U)
 #endif
         for (std::ptrdiff_t i = 0; i < m_s; ++i)
         {
@@ -338,7 +339,7 @@ namespace cxxgpr::detail
         T* const d = dst.data();
         const auto m_s = static_cast<std::ptrdiff_t>(m);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if (m >= 65536U)
+#    pragma omp parallel for schedule(static) if (m >= 262144U)
 #endif
         for (std::ptrdiff_t i = 0; i < m_s; ++i)
         {

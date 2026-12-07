@@ -7353,22 +7353,44 @@ namespace cxxgpr::detail
                     double partial = (need_value && rq == nullptr) ? static_cast<double>(w_sl.ptr[w_sl.diag_pos]) : 0.0;
                     scr_sl.ptr[scr_sl.diag_pos] = T{0};
 
-                    auto process_off_elem = [&](std::size_t k) noexcept
+                    if (rbf != nullptr)
                     {
-                        const T s2 = scr_sl.ptr[k];
-                        const T w_sym = T{2} * w_sl.ptr[k];
-                        if (rbf != nullptr)
+                        for (std::size_t k = 0U; k < scr_sl.len; ++k)
                         {
-                            const ExpJet<T> jet = eval_kernel_exp_jet(-T{0.5} * s2, exp_mode);
+                            if (scr_sl.ptr[k] < T{0})
+                            {
+                                scr_sl.ptr[k] = T{0};
+                            }
+                        }
+                        detail::exp_scaled_nonpos_in_place(scr_sl.ptr, scr_sl.len, T{-0.5}, exp_mode);
+                        scr_sl.ptr[scr_sl.diag_pos] = T{0};
+                        for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
+                        {
+                            const T w_sym = T{2} * w_sl.ptr[k];
+                            const T e = scr_sl.ptr[k];
                             if (need_value)
                             {
-                                partial += static_cast<double>(w_sym) * static_cast<double>(jet.v);
+                                partial += static_cast<double>(w_sym) * static_cast<double>(e);
                             }
-                            scr_sl.ptr[k] = w_sym * jet.d1;
+                            scr_sl.ptr[k] = w_sym * e;
                         }
-                        else if (mat != nullptr)
+                        for (std::size_t k = scr_sl.diag_pos + 1U; k < scr_sl.len; ++k)
                         {
-                            const T u2 = m_c * s2;
+                            const T w_sym = T{2} * w_sl.ptr[k];
+                            const T e = scr_sl.ptr[k];
+                            if (need_value)
+                            {
+                                partial += static_cast<double>(w_sym) * static_cast<double>(e);
+                            }
+                            scr_sl.ptr[k] = w_sym * e;
+                        }
+                    }
+                    else if (mat != nullptr)
+                    {
+                        auto eval_mat = [&](std::size_t k) noexcept
+                        {
+                            const T u2 = m_c * scr_sl.ptr[k];
+                            const T w_sym = T{2} * w_sl.ptr[k];
                             if (u2 <= T{0})
                             {
                                 if (need_value)
@@ -7387,9 +7409,22 @@ namespace cxxgpr::detail
                                 }
                                 scr_sl.ptr[k] = w_sym * ((m_c * mj.g1) / u2);
                             }
-                        }
-                        else
+                        };
+                        for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
                         {
+                            eval_mat(k);
+                        }
+                        for (std::size_t k = scr_sl.diag_pos + 1U; k < scr_sl.len; ++k)
+                        {
+                            eval_mat(k);
+                        }
+                    }
+                    else
+                    {
+                        auto eval_rq = [&](std::size_t k) noexcept
+                        {
+                            const T s2 = scr_sl.ptr[k];
+                            const T w_sym = T{2} * w_sl.ptr[k];
                             const T clamped = s2 < T{0} ? T{0} : s2;
                             const T w = clamped / (T{2} * rq_alpha);
                             const T b = T{1} + w;
@@ -7398,15 +7433,15 @@ namespace cxxgpr::detail
                             partial +=
                                 static_cast<double>(w_sym) * static_cast<double>(rq_alpha * ((w / b) - l1p) * jet.d1);
                             scr_sl.ptr[k] = w_sym * (jet.d1 / b);
+                        };
+                        for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
+                        {
+                            eval_rq(k);
                         }
-                    };
-                    for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
-                    {
-                        process_off_elem(k);
-                    }
-                    for (std::size_t k = scr_sl.diag_pos + 1U; k < scr_sl.len; ++k)
-                    {
-                        process_off_elem(k);
+                        for (std::size_t k = scr_sl.diag_pos + 1U; k < scr_sl.len; ++k)
+                        {
+                            eval_rq(k);
+                        }
                     }
                     if (track_partials)
                     {
@@ -7435,7 +7470,73 @@ namespace cxxgpr::detail
                 leaf_val = v_sum;
             }
 
-            for (std::size_t dim = 0U; dim < weights.size(); ++dim)
+            auto contract_dim_slice = [&](std::size_t dim, T inv_l2, std::size_t s) noexcept -> double
+            {
+                const auto rad_sl = rfp_slice(rfp_scratch.as_ref(), s);
+                double acc = 0.0;
+                if (use_supplied)
+                {
+                    if (rad_sl.is_col_slice)
+                    {
+                        const T* const dim_col = ard.lower_col_ptr(dim, rad_sl.anchor, rad_sl.anchor);
+                        for (std::size_t k = 1U; k < rad_sl.len; ++k)
+                        {
+                            acc += static_cast<double>(rad_sl.ptr[k]) * static_cast<double>(dim_col[k] * inv_l2);
+                        }
+                    }
+                    else
+                    {
+                        for (std::size_t k = 0U; k < rad_sl.diag_pos; ++k)
+                        {
+                            acc += static_cast<double>(rad_sl.ptr[k])
+                                * static_cast<double>(ard.at(dim, rad_sl.anchor, rad_sl.partner_begin + k) * inv_l2);
+                        }
+                    }
+                    return acc;
+                }
+                const T* const x_dim = x.col(dim).data();
+                const T x_anchor = x_dim[rad_sl.anchor];
+                for (std::size_t k = 0U; k < rad_sl.diag_pos; ++k)
+                {
+                    const T diff = x_dim[rad_sl.partner_begin + k] - x_anchor;
+                    acc += static_cast<double>(rad_sl.ptr[k]) * static_cast<double>((diff * diff) * inv_l2);
+                }
+                for (std::size_t k = rad_sl.diag_pos + 1U; k < rad_sl.len; ++k)
+                {
+                    const T diff = x_dim[rad_sl.partner_begin + k] - x_anchor;
+                    acc += static_cast<double>(rad_sl.ptr[k]) * static_cast<double>((diff * diff) * inv_l2);
+                }
+                return acc;
+            };
+
+            const std::size_t d_count = weights.size();
+            if (n < 384U)
+            {
+                const std::size_t max_t = linalg::openmp_max_threads();
+                const std::size_t dim_nt = (d_count >= 4U && (d_count * n * n) >= 65536U && max_t > 1U)
+                    ? std::min<std::size_t>({max_t, std::size_t{4U}, d_count})
+                    : std::size_t{1U};
+                const auto d_count_s = static_cast<std::ptrdiff_t>(d_count);
+#ifdef _OPENMP
+#    pragma omp parallel for schedule(static) if (dim_nt > 1U) num_threads(static_cast<int>(dim_nt))
+#else
+                (void)dim_nt;
+#endif
+                for (std::ptrdiff_t dim_s = 0; dim_s < d_count_s; ++dim_s)
+                {
+                    const auto dim = static_cast<std::size_t>(dim_s);
+                    const T inv_l2 = weights[dim];
+                    double dim_total = 0.0;
+                    for (std::size_t s = 0U; s < n; ++s)
+                    {
+                        dim_total += contract_dim_slice(dim, inv_l2, s);
+                    }
+                    out_grads[dim] = dim_total;
+                }
+                return {};
+            }
+
+            for (std::size_t dim = 0U; dim < d_count; ++dim)
             {
                 const T inv_l2 = weights[dim];
                 parallel_for_rfp_slices(
@@ -7443,46 +7544,7 @@ namespace cxxgpr::detail
                 {
                     for (std::size_t s = s_begin; s < s_end; ++s)
                     {
-                        const auto rad_sl = rfp_slice(rfp_scratch.as_ref(), s);
-                        double acc = 0.0;
-                        if (use_supplied)
-                        {
-                            if (rad_sl.is_col_slice)
-                            {
-                                const T* const dim_col = ard.lower_col_ptr(dim, rad_sl.anchor, rad_sl.anchor);
-                                for (std::size_t k = 1U; k < rad_sl.len; ++k)
-                                {
-                                    acc +=
-                                        static_cast<double>(rad_sl.ptr[k]) * static_cast<double>(dim_col[k] * inv_l2);
-                                }
-                            }
-                            else
-                            {
-                                for (std::size_t k = 0U; k < rad_sl.diag_pos; ++k)
-                                {
-                                    acc += static_cast<double>(rad_sl.ptr[k])
-                                        * static_cast<double>(
-                                            ard.at(dim, rad_sl.anchor, rad_sl.partner_begin + k) * inv_l2
-                                        );
-                                }
-                            }
-                        }
-                        else
-                        {
-                            const T* const x_dim = x.col(dim).data();
-                            const T x_anchor = x_dim[rad_sl.anchor];
-                            for (std::size_t k = 0U; k < rad_sl.diag_pos; ++k)
-                            {
-                                const T diff = x_dim[rad_sl.partner_begin + k] - x_anchor;
-                                acc += static_cast<double>(rad_sl.ptr[k]) * static_cast<double>((diff * diff) * inv_l2);
-                            }
-                            for (std::size_t k = rad_sl.diag_pos + 1U; k < rad_sl.len; ++k)
-                            {
-                                const T diff = x_dim[rad_sl.partner_begin + k] - x_anchor;
-                                acc += static_cast<double>(rad_sl.ptr[k]) * static_cast<double>((diff * diff) * inv_l2);
-                            }
-                        }
-                        col_partials[s] = acc;
+                        col_partials[s] = contract_dim_slice(dim, inv_l2, s);
                     }
                 }
                 );
@@ -7641,6 +7703,7 @@ namespace cxxgpr::detail
         }
 
         const T rbf_l2 = (rbf != nullptr) ? static_cast<T>(rbf->lengthscale() * rbf->lengthscale()) : T{1};
+        const T rbf_inv_2l2 = (rbf != nullptr) ? (T{1} / (T{2} * rbf_l2)) : T{1};
         const T mat_scale = (mat != nullptr)
             ? static_cast<T>(std::sqrt(static_cast<double>(matern_scale_sq<T>(mat->nu()))))
                 / static_cast<T>(mat->lengthscale())
@@ -7653,6 +7716,36 @@ namespace cxxgpr::detail
             (rq != nullptr) ? (T{2} * rq_alpha * static_cast<T>(rq->lengthscale() * rq->lengthscale())) : T{1};
         const bool has_param1 = (per != nullptr) || (rq != nullptr);
         const SquareDistRfpSource<T> src{.dense = dist, .packed = dist_packed, .n = n};
+
+        auto eval_rbf_range = [rbf_inv_2l2, exp_mode, need_value](
+                                  const T* d2_seg, const T* w_seg, std::size_t count, double& g0_off, double& val_off
+                              ) noexcept
+        {
+            alignas(64) std::array<T, 64U> exp_chunk{};
+            for (std::size_t off = 0U; off < count; off += 64U)
+            {
+                const std::size_t chunk = std::min<std::size_t>(64U, count - off);
+                for (std::size_t i = 0U; i < chunk; ++i)
+                {
+                    const T d2 = d2_seg[off + i];
+                    exp_chunk[i] = (d2 < T{0}) ? T{0} : d2;
+                }
+                detail::exp_scaled_nonpos_in_place(exp_chunk.data(), chunk, -rbf_inv_2l2, exp_mode);
+                for (std::size_t i = 0U; i < chunk; ++i)
+                {
+                    const T d2 = d2_seg[off + i];
+                    const T clamped = (d2 < T{0}) ? T{0} : d2;
+                    const T z = clamped * rbf_inv_2l2;
+                    const T e = exp_chunk[i];
+                    const auto w_rc = static_cast<double>(w_seg[off + i]);
+                    g0_off += w_rc * static_cast<double>((T{2} * z) * e);
+                    if (need_value)
+                    {
+                        val_off += w_rc * static_cast<double>(e);
+                    }
+                }
+            }
+        };
 
         auto process_slice = [&](std::size_t s, double& out_g0, double& out_g1, double& out_val) noexcept
         {
@@ -7699,131 +7792,139 @@ namespace cxxgpr::detail
             double g1_off = 0.0;
             double val_off = 0.0;
 
-            auto eval_elem = [&](T d2, double w_rc, bool is_diag) noexcept
+            const bool eval_diag = use_dist && (d2_ptr[scr_sl.diag_pos] > T{0});
+            if (use_dist && !eval_diag && need_value)
             {
-                if (rbf != nullptr)
+                val_acc = w_diag;
+            }
+
+            const std::size_t off1_len = scr_sl.diag_pos;
+            const std::size_t off2_begin = scr_sl.diag_pos + 1U;
+            const std::size_t off2_len = scr_sl.len - off2_begin;
+
+            if (rbf != nullptr)
+            {
+                if (eval_diag)
                 {
-                    const T inv_2l2 = T{1} / (T{2} * rbf_l2);
-                    const T clamped = d2 < T{0} ? T{0} : d2;
-                    const T z = clamped * inv_2l2;
+                    const T z = d2_ptr[scr_sl.diag_pos] * rbf_inv_2l2;
                     const ExpJet<T> jet = eval_kernel_exp_jet(-z, exp_mode);
-                    const double dg0 = w_rc * static_cast<double>((T{2} * z) * jet.d1);
-                    if (is_diag)
+                    g0_diag = w_diag * static_cast<double>((T{2} * z) * jet.d1);
+                    if (need_value)
                     {
-                        g0_diag = dg0;
-                        if (need_value)
-                        {
-                            val_acc = w_rc * static_cast<double>(jet.v);
-                        }
-                    }
-                    else
-                    {
-                        g0_off += dg0;
-                        if (need_value)
-                        {
-                            val_off += w_rc * static_cast<double>(jet.v);
-                        }
+                        val_acc = w_diag * static_cast<double>(jet.v);
                     }
                 }
-                else if (mat != nullptr)
+                if (off1_len > 0U)
+                {
+                    eval_rbf_range(d2_ptr, w_sl.ptr, off1_len, g0_off, val_off);
+                }
+                if (off2_len > 0U)
+                {
+                    eval_rbf_range(d2_ptr + off2_begin, w_sl.ptr + off2_begin, off2_len, g0_off, val_off);
+                }
+            }
+            else if (mat != nullptr)
+            {
+                auto eval_mat = [mat_scale, mat_nu, exp_mode,
+                                    need_value](T d2, double w_rc, double& dg0_out, double& dval_out) noexcept
                 {
                     const T dist_r = d2 > T{0} ? std::sqrt(d2) : T{0};
                     const MaternJetVals<T> mj = eval_matern_jet_vals(mat_scale * dist_r, mat_nu, exp_mode);
-                    const double dg0 = w_rc * static_cast<double>(mj.g1);
-                    if (is_diag)
+                    dg0_out += w_rc * static_cast<double>(mj.g1);
+                    if (need_value)
                     {
-                        g0_diag = dg0;
-                        if (need_value)
-                        {
-                            val_acc = w_rc * static_cast<double>(mj.val);
-                        }
+                        dval_out += w_rc * static_cast<double>(mj.val);
                     }
-                    else
+                };
+                if (eval_diag)
+                {
+                    double dv = 0.0;
+                    eval_mat(d2_ptr[scr_sl.diag_pos], w_diag, g0_diag, dv);
+                    if (need_value)
                     {
-                        g0_off += dg0;
-                        if (need_value)
-                        {
-                            val_off += w_rc * static_cast<double>(mj.val);
-                        }
+                        val_acc = dv;
                     }
                 }
-                else if (per != nullptr)
+                for (std::size_t k = 0U; k < off1_len; ++k)
+                {
+                    eval_mat(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, val_off);
+                }
+                for (std::size_t k = off2_begin; k < scr_sl.len; ++k)
+                {
+                    eval_mat(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, val_off);
+                }
+            }
+            else if (per != nullptr)
+            {
+                auto eval_per = [per_pi_p, per_l2, exp_mode, need_value](
+                                    T d2, double w_rc, double& dg0_out, double& dg1_out, double& dval_out
+                                ) noexcept
                 {
                     const T dist_r = d2 > T{0} ? std::sqrt(d2) : T{0};
                     const T phi = per_pi_p * dist_r;
                     const T sv = std::sin(phi);
                     const T cv = std::cos(phi);
                     const ExpJet<T> jet = eval_kernel_exp_jet(-(T{2} * sv * sv) / per_l2, exp_mode);
-                    const double dg0 = w_rc * static_cast<double>(((T{4} * sv * sv) / per_l2) * jet.d1);
-                    const double dg1 = w_rc * static_cast<double>(((T{4} * phi * sv * cv) / per_l2) * jet.d1);
-                    if (is_diag)
+                    dg0_out += w_rc * static_cast<double>(((T{4} * sv * sv) / per_l2) * jet.d1);
+                    dg1_out += w_rc * static_cast<double>(((T{4} * phi * sv * cv) / per_l2) * jet.d1);
+                    if (need_value)
                     {
-                        g0_diag = dg0;
-                        g1_diag = dg1;
-                        if (need_value)
-                        {
-                            val_acc = w_rc * static_cast<double>(jet.v);
-                        }
+                        dval_out += w_rc * static_cast<double>(jet.v);
                     }
-                    else
+                };
+                if (eval_diag)
+                {
+                    double dv = 0.0;
+                    eval_per(d2_ptr[scr_sl.diag_pos], w_diag, g0_diag, g1_diag, dv);
+                    if (need_value)
                     {
-                        g0_off += dg0;
-                        g1_off += dg1;
-                        if (need_value)
-                        {
-                            val_off += w_rc * static_cast<double>(jet.v);
-                        }
+                        val_acc = dv;
                     }
                 }
-                else
+                for (std::size_t k = 0U; k < off1_len; ++k)
+                {
+                    eval_per(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, g1_off, val_off);
+                }
+                for (std::size_t k = off2_begin; k < scr_sl.len; ++k)
+                {
+                    eval_per(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, g1_off, val_off);
+                }
+            }
+            else
+            {
+                auto eval_rq = [rq_denom, rq_alpha, exp_mode, need_value](
+                                   T d2, double w_rc, double& dg0_out, double& dg1_out, double& dval_out
+                               ) noexcept
                 {
                     const T clamped = d2 < T{0} ? T{0} : d2;
                     const T w = clamped / rq_denom;
                     const T b = T{1} + w;
                     const T l1p = std::log1p(w);
                     const ExpJet<T> jet = eval_kernel_exp_jet(-rq_alpha * l1p, exp_mode);
-                    const double dg0 = w_rc * static_cast<double>(((T{2} * rq_alpha * w) / b) * jet.d1);
-                    const double dg1 = w_rc * static_cast<double>((rq_alpha * ((w / b) - l1p)) * jet.d1);
-                    if (is_diag)
+                    dg0_out += w_rc * static_cast<double>(((T{2} * rq_alpha * w) / b) * jet.d1);
+                    dg1_out += w_rc * static_cast<double>((rq_alpha * ((w / b) - l1p)) * jet.d1);
+                    if (need_value)
                     {
-                        g0_diag = dg0;
-                        g1_diag = dg1;
-                        if (need_value)
-                        {
-                            val_acc = w_rc * static_cast<double>(jet.v);
-                        }
+                        dval_out += w_rc * static_cast<double>(jet.v);
                     }
-                    else
+                };
+                if (eval_diag)
+                {
+                    double dv = 0.0;
+                    eval_rq(d2_ptr[scr_sl.diag_pos], w_diag, g0_diag, g1_diag, dv);
+                    if (need_value)
                     {
-                        g0_off += dg0;
-                        g1_off += dg1;
-                        if (need_value)
-                        {
-                            val_off += w_rc * static_cast<double>(jet.v);
-                        }
+                        val_acc = dv;
                     }
                 }
-            };
-
-            if (use_dist)
-            {
-                const T d2_0 = d2_ptr[scr_sl.diag_pos];
-                if (d2_0 > T{0})
+                for (std::size_t k = 0U; k < off1_len; ++k)
                 {
-                    eval_elem(d2_0, w_diag, true);
+                    eval_rq(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, g1_off, val_off);
                 }
-                else if (need_value)
+                for (std::size_t k = off2_begin; k < scr_sl.len; ++k)
                 {
-                    val_acc = w_diag;
+                    eval_rq(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, g1_off, val_off);
                 }
-            }
-            for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
-            {
-                eval_elem(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), false);
-            }
-            for (std::size_t k = scr_sl.diag_pos + 1U; k < scr_sl.len; ++k)
-            {
-                eval_elem(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), false);
             }
 
             out_g0 = g0_diag + (2.0 * g0_off);

@@ -11,11 +11,16 @@
 #include "cxxgpr/linalg/parallel.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <limits>
 #include <span>
+
+#if defined(_M_X64) || defined(__x86_64__)
+#    include <immintrin.h>
+#endif
 
 #ifdef _OPENMP
 #    include <omp.h>
@@ -29,6 +34,30 @@ namespace cxxgpr::linalg::rfp
 
     namespace
     {
+
+        /// @brief Selects the tiered OpenMP thread count for RFP routines of order `n`.
+        /// @param[in] n Matrix order.
+        /// @param[in] min_n Minimum order required to use more than one thread.
+        /// @return Thread count to request (`1` below `min_n`, at most `4` below 384, at most `8` below 768, full team
+        /// at
+        /// `>= 768`).
+        [[nodiscard]] inline std::size_t rfp_openmp_threads(std::size_t n, std::size_t min_n) noexcept
+        {
+            const std::size_t max_t = cxxgpr::linalg::openmp_max_threads();
+            if (max_t <= 1U || n < min_n)
+            {
+                return 1U;
+            }
+            if (n < 384U)
+            {
+                return std::min<std::size_t>(max_t, 4U);
+            }
+            if (n < 768U)
+            {
+                return std::min<std::size_t>(max_t, 8U);
+            }
+            return max_t;
+        }
 
         /// @brief Validates non-emptiness and RFP scalar count overflow on an RFP view.
         /// @tparam ViewT `RfpView<T>` or `RfpMut<T>`.
@@ -240,6 +269,285 @@ namespace cxxgpr::linalg::rfp
             return max_abs;
         }
 
+        /// @brief Computes `a * b + c` in binary64 matching active AVX2/AVX-512 FMA contraction.
+        /// @param[in] a First factor.
+        /// @param[in] b Second factor.
+        /// @param[in] c Addend.
+        /// @return `a * b + c`.
+        [[nodiscard]] inline double rfp_fmadd_f64(double a, double b, double c) noexcept
+        {
+#if ((defined(__AVX512F__) && defined(__AVX512DQ__)) || defined(__AVX2__)) && (defined(__FMA__) || defined(_MSC_VER))
+            return std::fma(a, b, c);
+#else
+            return c + (a * b);
+#endif
+        }
+
+        /// @brief Accumulates `4` contiguous float rows across columns `[col_begin, col_end)` in promoted binary64.
+        /// @param[in] base Base pointer to start of column 0 (row offset `row0` added internally).
+        /// @param[in] lda Column stride in floats.
+        /// @param[in] col_begin Inclusive starting column index.
+        /// @param[in] col_end Exclusive ending column index.
+        /// @param[in] row0 Starting row offset within each column (`4` contiguous rows).
+        /// @param[in] alpha_cols Weight vector aligned to column indexing (`alpha_cols[col]`).
+        /// @param[in,out] row_abs_4 Per-row absolute sum accumulators (length 4).
+        /// @param[in,out] row_sum_4 Per-row dot-product accumulators (length 4).
+        inline void accumulate_contiguous_4rows_by_cols(
+            const float* base,
+            std::size_t lda,
+            std::size_t col_begin,
+            std::size_t col_end,
+            std::size_t row0,
+            const double* alpha_cols,
+            double* row_abs_4,
+            double* row_sum_4
+        ) noexcept
+        {
+            if (col_begin >= col_end)
+            {
+                return;
+            }
+#ifdef __AVX2__
+            const __m256d abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFLL));
+            __m256d rabs = _mm256_setzero_pd();
+            __m256d rsum = _mm256_setzero_pd();
+            for (std::size_t col = col_begin; col < col_end; ++col)
+            {
+                const __m256d x = _mm256_cvtps_pd(_mm_loadu_ps(base + (col * lda) + row0));
+                const __m256d va = _mm256_set1_pd(alpha_cols[col]);
+                rabs = _mm256_add_pd(rabs, _mm256_and_pd(x, abs_mask));
+#    if defined(__FMA__) || defined(_MSC_VER)
+                rsum = _mm256_fmadd_pd(x, va, rsum);
+#    else
+                rsum = _mm256_add_pd(rsum, _mm256_mul_pd(x, va));
+#    endif
+            }
+            alignas(32) std::array<double, 4U> abs_arr{};
+            alignas(32) std::array<double, 4U> sum_arr{};
+            _mm256_storeu_pd(abs_arr.data(), rabs);
+            _mm256_storeu_pd(sum_arr.data(), rsum);
+            for (std::size_t a = 0U; a < 4U; ++a)
+            {
+                row_abs_4[a] += abs_arr[a];
+                row_sum_4[a] += sum_arr[a];
+            }
+#else
+            for (std::size_t a = 0U; a < 4U; ++a)
+            {
+                double abs_acc = 0.0;
+                double sum_acc = 0.0;
+                for (std::size_t col = col_begin; col < col_end; ++col)
+                {
+                    const auto v = static_cast<double>(base[(col * lda) + row0 + a]);
+                    abs_acc += std::abs(v);
+                    sum_acc = rfp_fmadd_f64(v, alpha_cols[col], sum_acc);
+                }
+                row_abs_4[a] += abs_acc;
+                row_sum_4[a] += sum_acc;
+            }
+#endif
+        }
+
+        /// @brief Accumulates promoted binary64 dot product and l1 sum over one contiguous float segment.
+        /// @param[in] seg Float vector segment of length `len`.
+        /// @param[in] alpha Binary64 multiplier segment of length `len`.
+        /// @param[in] len Number of elements in the segment.
+        /// @param[in,out] abs_acc Accumulated sum of `|seg[c]|`.
+        /// @param[in,out] sum_acc Accumulated sum of `seg[c] * alpha[c]`.
+        inline void accumulate_contiguous_row_dot_promoted(
+            const float* seg, const double* alpha, std::size_t len, double& abs_acc, double& sum_acc
+        ) noexcept
+        {
+            std::size_t c = 0U;
+#ifdef __AVX2__
+            if (len >= 4U)
+            {
+                const __m256d abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFLL));
+                __m256d rabs = _mm256_setzero_pd();
+                __m256d rsum = _mm256_setzero_pd();
+                for (; c + 4U <= len; c += 4U)
+                {
+                    const __m256d x = _mm256_cvtps_pd(_mm_loadu_ps(seg + c));
+                    const __m256d va = _mm256_loadu_pd(alpha + c);
+                    rabs = _mm256_add_pd(rabs, _mm256_and_pd(x, abs_mask));
+#    if defined(__FMA__) || defined(_MSC_VER)
+                    rsum = _mm256_fmadd_pd(x, va, rsum);
+#    else
+                    rsum = _mm256_add_pd(rsum, _mm256_mul_pd(x, va));
+#    endif
+                }
+                alignas(32) std::array<double, 4U> abs_arr{};
+                alignas(32) std::array<double, 4U> sum_arr{};
+                _mm256_storeu_pd(abs_arr.data(), rabs);
+                _mm256_storeu_pd(sum_arr.data(), rsum);
+                abs_acc += (abs_arr[0] + abs_arr[1]) + (abs_arr[2] + abs_arr[3]);
+                sum_acc += (sum_arr[0] + sum_arr[1]) + (sum_arr[2] + sum_arr[3]);
+            }
+#endif
+            for (; c < len; ++c)
+            {
+                const auto v = static_cast<double>(seg[c]);
+                abs_acc += std::abs(v);
+                sum_acc = rfp_fmadd_f64(v, alpha[c], sum_acc);
+            }
+        }
+
+        /// @brief Computes promoted `residual` and `row_abs_scratch` for row block `[r0, min(r0 + 4, n1))` in A11/A21.
+        /// @tparam BlocksT Split RFP block pointer struct type.
+        /// @param[in] blk Split RFP block pointers over `a_f32`.
+        /// @param[in] n Matrix order (`n1 + k`).
+        /// @param[in] r0 Starting row index in `[0, n1)`.
+        /// @param[in] alpha Double iterate vector of length `n`.
+        /// @param[in] y Double RHS target vector of length `n`.
+        /// @param[out] residual Output binary64 residual vector of length `n`.
+        /// @param[out] row_abs_scratch Output binary64 row l1 norm scratch of length `n`.
+        template <typename BlocksT>
+        inline void eval_promoted_lower_row_block(
+            const BlocksT& blk,
+            std::size_t n,
+            std::size_t r0,
+            const double* alpha,
+            const double* y,
+            double* residual,
+            double* row_abs_scratch
+        ) noexcept
+        {
+            const std::size_t rm = std::min<std::size_t>(4U, blk.n1 - r0);
+            std::array<double, 4U> row_abs{};
+            std::array<double, 4U> row_sum{};
+
+            if (rm == 4U)
+            {
+                accumulate_contiguous_4rows_by_cols(
+                    blk.a11, blk.lda, 0U, r0, r0, alpha, row_abs.data(), row_sum.data()
+                );
+            }
+            else
+            {
+                for (std::size_t a = 0U; a < rm; ++a)
+                {
+                    const std::size_t row = r0 + a;
+                    for (std::size_t col = 0U; col < r0; ++col)
+                    {
+                        const auto v = static_cast<double>(blk.a11[(col * blk.lda) + row]);
+                        row_abs[a] += std::abs(v);
+                        row_sum[a] = rfp_fmadd_f64(v, alpha[col], row_sum[a]);
+                    }
+                }
+            }
+
+            const std::size_t diag_end = r0 + rm;
+            for (std::size_t a = 0U; a < rm; ++a)
+            {
+                const std::size_t row = r0 + a;
+                for (std::size_t b = 0U; b < rm; ++b)
+                {
+                    const std::size_t col = r0 + b;
+                    const std::size_t lo = std::min(row, col);
+                    const std::size_t hi = std::max(row, col);
+                    const auto v = static_cast<double>(blk.a11[(lo * blk.lda) + hi]);
+                    row_abs[a] += std::abs(v);
+                    row_sum[a] = rfp_fmadd_f64(v, alpha[col], row_sum[a]);
+                }
+                if (diag_end < n)
+                {
+                    accumulate_contiguous_row_dot_promoted(
+                        blk.a11 + (row * blk.lda) + diag_end, alpha + diag_end, n - diag_end, row_abs[a], row_sum[a]
+                    );
+                }
+                row_abs_scratch[row] = row_abs[a];
+                residual[row] = y[row] - row_sum[a];
+            }
+        }
+
+        /// @brief Computes promoted `residual` and `row_abs_scratch` for row block `[r2_0, min(r2_0 + 4, k))` in T22.
+        /// @tparam BlocksT Split RFP block pointer struct type.
+        /// @param[in] blk Split RFP block pointers over `a_f32`.
+        /// @param[in] r2_0 Starting row offset inside `T22` (`[0, k)`).
+        /// @param[in] alpha Double iterate vector of length `n`.
+        /// @param[in] y Double RHS target vector of length `n`.
+        /// @param[out] residual Output binary64 residual vector of length `n`.
+        /// @param[out] row_abs_scratch Output binary64 row l1 norm scratch of length `n`.
+        template <typename BlocksT>
+        inline void eval_promoted_upper_row_block(
+            const BlocksT& blk,
+            std::size_t r2_0,
+            const double* alpha,
+            const double* y,
+            double* residual,
+            double* row_abs_scratch
+        ) noexcept
+        {
+            const std::size_t rm = std::min<std::size_t>(4U, blk.k - r2_0);
+            std::array<double, 4U> row_abs{};
+            std::array<double, 4U> row_sum{};
+
+            if (rm == 4U)
+            {
+                accumulate_contiguous_4rows_by_cols(
+                    blk.a21, blk.lda, 0U, blk.n1, r2_0, alpha, row_abs.data(), row_sum.data()
+                );
+            }
+            else
+            {
+                for (std::size_t a = 0U; a < rm; ++a)
+                {
+                    const std::size_t r2 = r2_0 + a;
+                    for (std::size_t col = 0U; col < blk.n1; ++col)
+                    {
+                        const auto v = static_cast<double>(blk.a21[(col * blk.lda) + r2]);
+                        row_abs[a] += std::abs(v);
+                        row_sum[a] = rfp_fmadd_f64(v, alpha[col], row_sum[a]);
+                    }
+                }
+            }
+
+            for (std::size_t a = 0U; a < rm; ++a)
+            {
+                const std::size_t r2 = r2_0 + a;
+                accumulate_contiguous_row_dot_promoted(
+                    blk.t22 + (r2 * blk.lda), alpha + blk.n1, r2_0, row_abs[a], row_sum[a]
+                );
+                for (std::size_t b = 0U; b < rm; ++b)
+                {
+                    const std::size_t c2 = r2_0 + b;
+                    const std::size_t lo = std::min(r2, c2);
+                    const std::size_t hi = std::max(r2, c2);
+                    const auto v = static_cast<double>(blk.t22[(hi * blk.lda) + lo]);
+                    row_abs[a] += std::abs(v);
+                    row_sum[a] = rfp_fmadd_f64(v, alpha[blk.n1 + c2], row_sum[a]);
+                }
+            }
+
+            const std::size_t tail_begin = r2_0 + rm;
+            if (rm == 4U)
+            {
+                accumulate_contiguous_4rows_by_cols(
+                    blk.t22, blk.lda, tail_begin, blk.k, r2_0, alpha + blk.n1, row_abs.data(), row_sum.data()
+                );
+            }
+            else
+            {
+                for (std::size_t a = 0U; a < rm; ++a)
+                {
+                    const std::size_t r2 = r2_0 + a;
+                    for (std::size_t c2 = tail_begin; c2 < blk.k; ++c2)
+                    {
+                        const auto v = static_cast<double>(blk.t22[(c2 * blk.lda) + r2]);
+                        row_abs[a] += std::abs(v);
+                        row_sum[a] = rfp_fmadd_f64(v, alpha[blk.n1 + c2], row_sum[a]);
+                    }
+                }
+            }
+
+            for (std::size_t a = 0U; a < rm; ++a)
+            {
+                const std::size_t row = blk.n1 + r2_0 + a;
+                row_abs_scratch[row] = row_abs[a];
+                residual[row] = y[row] - row_sum[a];
+            }
+        }
+
     }  // namespace
 
     /// @brief Packs the lower triangle of a dense column-major matrix into normal lower RFP storage.
@@ -267,7 +575,8 @@ namespace cxxgpr::linalg::rfp
         const auto k_s = static_cast<std::ptrdiff_t>(blk.k);
         // Copy A11+A21 directly down columns and transpose A22's lower triangle into upper T22 rows.
 #ifdef _OPENMP
-#    pragma omp parallel if (n >= 512U && cxxgpr::linalg::openmp_max_threads() > 1U)
+        const std::size_t nt = rfp_openmp_threads(n, 512U);
+#    pragma omp parallel if (nt > 1U) num_threads(static_cast<int>(nt))
         {
 #    pragma omp for schedule(static)
             for (std::ptrdiff_t c = 0; c < n1_s; ++c)
@@ -333,7 +642,8 @@ namespace cxxgpr::linalg::rfp
         const auto n1_s = static_cast<std::ptrdiff_t>(blk.n1);
         const auto k_s = static_cast<std::ptrdiff_t>(blk.k);
 #ifdef _OPENMP
-#    pragma omp parallel if (n >= 512U && cxxgpr::linalg::openmp_max_threads() > 1U)
+        const std::size_t nt = rfp_openmp_threads(n, 512U);
+#    pragma omp parallel if (nt > 1U) num_threads(static_cast<int>(nt))
         {
 #    pragma omp for schedule(static)
             for (std::ptrdiff_t c = 0; c < n1_s; ++c)
@@ -392,7 +702,7 @@ namespace cxxgpr::linalg::rfp
         }
         const std::size_t total = *sz;
 #ifdef _OPENMP
-        if (total >= 131072U && cxxgpr::linalg::openmp_max_threads() > 1U)
+        if (total >= 262144U && cxxgpr::linalg::openmp_max_threads() > 1U)
         {
             std::atomic<bool> all_ok{true};
 #    pragma omp parallel shared(a, total, all_ok)
@@ -450,7 +760,7 @@ namespace cxxgpr::linalg::rfp
         }
         const std::size_t total = *s_ok;
 #ifdef _OPENMP
-        if (total >= 131072U && cxxgpr::linalg::openmp_max_threads() > 1U)
+        if (total >= 262144U && cxxgpr::linalg::openmp_max_threads() > 1U)
         {
 #    pragma omp parallel shared(src, dst, total)
             {
@@ -591,11 +901,12 @@ namespace cxxgpr::linalg::rfp
             return diag + (2.0 * off);
         };
 
-        if (col_partials.size() >= n && n >= 256U && cxxgpr::linalg::openmp_max_threads() > 1U)
+        const std::size_t nt = rfp_openmp_threads(n, 384U);
+        if (col_partials.size() >= n && nt > 1U)
         {
             const auto n_s = static_cast<std::ptrdiff_t>(n);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static)
+#    pragma omp parallel for schedule(static) num_threads(static_cast<int>(nt))
 #endif
             for (std::ptrdiff_t c = 0; c < n_s; ++c)
             {
@@ -753,54 +1064,34 @@ namespace cxxgpr::linalg::rfp
             return std::unexpected(GprError::workspace_too_small());
         }
 
-        std::fill_n(row_abs_scratch.data(), n, 0.0);
-        std::fill_n(sum_scratch.data(), n, 0.0);
-
+        (void)sum_scratch;
         const auto blk = rfp_blocks(a_f32);
-        for (std::size_t col = 0U; col < blk.n1; ++col)
-        {
-            const float* const a_col = blk.a11 + (col * blk.lda);
-            const auto d_val = static_cast<double>(a_col[col]);
-            const double alpha_c = alpha[col];
-            double col_abs = std::abs(d_val);
-            double col_sum = d_val * alpha_c;
-            for (std::size_t row = col + 1U; row < n; ++row)
-            {
-                const auto v = static_cast<double>(a_col[row]);
-                const double av = std::abs(v);
-                row_abs_scratch[row] += av;
-                sum_scratch[row] = std::fma(v, alpha_c, sum_scratch[row]);
-                col_abs += av;
-                col_sum = std::fma(v, alpha[row], col_sum);
-            }
-            row_abs_scratch[col] += col_abs;
-            sum_scratch[col] += col_sum;
-        }
-        for (std::size_t r2 = 0U; r2 < blk.k; ++r2)
-        {
-            const std::size_t row = blk.n1 + r2;
-            const float* const t_col = blk.t22 + (r2 * blk.lda);
-            const double alpha_r = alpha[row];
-            double r_abs = 0.0;
-            double r_sum = 0.0;
-            for (std::size_t c2 = 0U; c2 < r2; ++c2)
-            {
-                const auto v = static_cast<double>(t_col[c2]);
-                const double av = std::abs(v);
-                const std::size_t col = blk.n1 + c2;
-                row_abs_scratch[col] += av;
-                sum_scratch[col] = std::fma(v, alpha_r, sum_scratch[col]);
-                r_abs += av;
-                r_sum = std::fma(v, alpha[col], r_sum);
-            }
-            const auto diag_v = static_cast<double>(t_col[r2]);
-            row_abs_scratch[row] += r_abs + std::abs(diag_v);
-            sum_scratch[row] += std::fma(diag_v, alpha_r, r_sum);
-        }
+        const std::size_t nb1 = (blk.n1 + 3U) / 4U;
+        const std::size_t nb2 = (blk.k + 3U) / 4U;
+        const auto total_blocks = static_cast<std::ptrdiff_t>(nb1 + nb2);
+        const std::size_t nt = rfp_openmp_threads(n, 256U);
 
-        for (std::size_t i = 0U; i < n; ++i)
+        const double* const alpha_ptr = alpha.data();
+        const double* const y_ptr = y.data();
+        double* const res_ptr = residual.data();
+        double* const abs_ptr = row_abs_scratch.data();
+
+#ifdef _OPENMP
+#    pragma omp parallel for schedule(dynamic, 1) if (nt > 1U) num_threads(static_cast<int>(nt))
+#else
+        (void)nt;
+#endif
+        for (std::ptrdiff_t bi = 0; bi < total_blocks; ++bi)
         {
-            residual[i] = y[i] - sum_scratch[i];
+            const auto idx = static_cast<std::size_t>(bi);
+            if (idx < nb1)
+            {
+                eval_promoted_lower_row_block(blk, n, idx * 4U, alpha_ptr, y_ptr, res_ptr, abs_ptr);
+            }
+            else
+            {
+                eval_promoted_upper_row_block(blk, (idx - nb1) * 4U, alpha_ptr, y_ptr, res_ptr, abs_ptr);
+            }
         }
         return span_inf_norm(row_abs_scratch.first(n));
     }
@@ -1173,21 +1464,21 @@ namespace cxxgpr::linalg::rfp
         return {};
     }
 
-    /// @brief Computes `W = alpha * alpha^T - (L L^T)^{-1}` into `w_out` (may alias `l`) without `n x n` scratch.
+    /// @brief Validates inputs shared by `rfp_compute_w` overloads and returns matrix order `n`.
     /// @tparam T Scalar type (`double` or `float`).
     /// @param[in] l Read-only RFP Cholesky factor view.
     /// @param[in] alpha Solved weight vector `A^{-1} y`.
-    /// @param[out] w_out Output RFP matrix view receiving symmetric `W` (may alias `l`).
+    /// @param[out] w_out Output RFP matrix view receiving symmetric `W`.
     /// @param[in] validation Factor validation mode.
-    /// @return Empty expected on success, or `GprError`.
+    /// @return Order `n` on success, or `GprError`.
     template <KernelScalarConcept T>
-    std::expected<void, GprError> rfp_compute_w(
+    [[nodiscard]] std::expected<std::size_t, GprError> validate_rfp_w_inputs(
         RfpView<T> l, std::span<const T> alpha, RfpMut<T> w_out, linalg::detail::FactorValidation validation
     )
     {
         if (const auto ok = validate_rfp_factor(l, validation); !ok.has_value())
         {
-            return ok;
+            return std::unexpected(ok.error());
         }
         if (const auto w_ok = validate_rfp_view(w_out); !w_ok.has_value())
         {
@@ -1208,14 +1499,77 @@ namespace cxxgpr::linalg::rfp
         }
         if (const auto fin_a = linalg::detail::require_span_finite(alpha); !fin_a.has_value())
         {
-            return fin_a;
+            return std::unexpected(fin_a.error());
         }
+        return n;
+    }
 
+    /// @brief Computes `W = alpha * alpha^T - (L L^T)^{-1}` into `w_out` (may alias `l`) without `n x n` scratch.
+    /// @tparam T Scalar type (`double` or `float`).
+    /// @param[in] l Read-only RFP Cholesky factor view.
+    /// @param[in] alpha Solved weight vector `A^{-1} y`.
+    /// @param[out] w_out Output RFP matrix view receiving symmetric `W` (may alias `l`).
+    /// @param[in] validation Factor validation mode.
+    /// @return Empty expected on success, or `GprError`.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> rfp_compute_w(
+        RfpView<T> l, std::span<const T> alpha, RfpMut<T> w_out, linalg::detail::FactorValidation validation
+    )
+    {
+        const auto n_res = validate_rfp_w_inputs(l, alpha, w_out, validation);
+        if (!n_res.has_value())
+        {
+            return std::unexpected(n_res.error());
+        }
         if (auto cp = rfp_copy(l, w_out); !cp.has_value())
         {
             return cp;
         }
-        if (!cxxgpr::detail::blas_rfp_compute_w(n, w_out.data(), alpha.data()))
+        if (!cxxgpr::detail::blas_rfp_compute_w(*n_res, w_out.data(), alpha.data()))
+        {
+            return std::unexpected(GprError::non_positive_definite_matrix());
+        }
+        return {};
+    }
+
+    /// @brief Computes `W = alpha * alpha^T - (L L^T)^{-1}` into `w_out` using a non-aliasing RFP scratch buffer.
+    /// @tparam T Scalar type (`double` or `float`).
+    /// @param[in] l Read-only RFP Cholesky factor view.
+    /// @param[in] alpha Solved weight vector `A^{-1} y`.
+    /// @param[out] z_rfp_scratch Non-aliasing RFP scratch buffer overwritten with `L^{-1}`.
+    /// @param[out] w_out Output RFP matrix view receiving symmetric `W` (may alias `l`).
+    /// @param[in] validation Factor validation mode.
+    /// @return Empty expected on success, or `GprError`.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> rfp_compute_w(
+        RfpView<T> l,
+        std::span<const T> alpha,
+        RfpMut<T> z_rfp_scratch,
+        RfpMut<T> w_out,
+        linalg::detail::FactorValidation validation
+    )
+    {
+        const auto n_res = validate_rfp_w_inputs(l, alpha, w_out, validation);
+        if (!n_res.has_value())
+        {
+            return std::unexpected(n_res.error());
+        }
+        if (const auto z_ok = validate_rfp_view(z_rfp_scratch); !z_ok.has_value())
+        {
+            return std::unexpected(z_ok.error());
+        }
+        const std::size_t n = *n_res;
+        if (z_rfp_scratch.order() != n)
+        {
+            return std::unexpected(GprError::length_mismatch("RFP scratch Z order must match L order"));
+        }
+        if (z_rfp_scratch.data() == l.data() || z_rfp_scratch.data() == w_out.data())
+        {
+            return std::unexpected(GprError::invalid_config("RFP scratch Z must not alias L or W"));
+        }
+        if (!cxxgpr::detail::blas_rfp_compute_w_with_scratch(
+                n, l.data(), alpha.data(), z_rfp_scratch.data(), w_out.data()
+            ))
         {
             return std::unexpected(GprError::non_positive_definite_matrix());
         }
@@ -1269,7 +1623,8 @@ namespace cxxgpr::linalg::rfp
         const auto n1_s = static_cast<std::ptrdiff_t>(blk.n1);
         const auto k_s = static_cast<std::ptrdiff_t>(blk.k);
 #ifdef _OPENMP
-#    pragma omp parallel if (n >= 256U && cxxgpr::linalg::openmp_max_threads() > 1U)
+        const std::size_t nt = rfp_openmp_threads(n, 384U);
+#    pragma omp parallel if (nt > 1U) num_threads(static_cast<int>(nt))
         {
 #    pragma omp for schedule(static)
             for (std::ptrdiff_t c = 0; c < n1_s; ++c)
@@ -1409,6 +1764,12 @@ namespace cxxgpr::linalg::rfp
     );
     template std::expected<void, GprError> rfp_compute_w<float>(
         RfpView<float>, std::span<const float>, RfpMut<float>, linalg::detail::FactorValidation
+    );
+    template std::expected<void, GprError> rfp_compute_w<double>(
+        RfpView<double>, std::span<const double>, RfpMut<double>, RfpMut<double>, linalg::detail::FactorValidation
+    );
+    template std::expected<void, GprError> rfp_compute_w<float>(
+        RfpView<float>, std::span<const float>, RfpMut<float>, RfpMut<float>, linalg::detail::FactorValidation
     );
 
     template std::expected<void, GprError> rfp_inv_diag_from_l<double>(

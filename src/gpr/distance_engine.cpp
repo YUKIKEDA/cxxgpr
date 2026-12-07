@@ -829,7 +829,9 @@ namespace cxxgpr
                     return std::unexpected(std::move(jit).error());
                 }
                 std::ranges::copy(y_, core.rhs.begin());
-                if (auto solve = linalg::rfp::rfp_solve_llt_in_place(core.k_ref(), std::span<Storage>(core.rhs));
+                if (auto solve = linalg::rfp::rfp_solve_llt_in_place(
+                        core.k_ref(), std::span<Storage>(core.rhs), linalg::detail::FactorValidation::AlreadyValidated
+                    );
                     !solve.has_value())
                 {
                     return std::unexpected(std::move(solve).error());
@@ -897,7 +899,7 @@ namespace cxxgpr
             {
                 auto& core = buffers_.core;
                 return linalg::rfp::rfp_compute_w(
-                    core.k_ref(), std::span<const Storage>(core.rhs), buffers_.w_mut(),
+                    core.k_ref(), std::span<const Storage>(core.rhs), core.exp_mut(), buffers_.w_mut(),
                     linalg::detail::FactorValidation::AlreadyValidated
                 );
             }
@@ -1311,7 +1313,9 @@ namespace cxxgpr
                 {
                     r_f32_[i] = static_cast<float>(r[i]);
                 }
-                if (auto solve = linalg::rfp::rfp_solve_llt_in_place(l_f32_.as_ref(), std::span<float>(r_f32_));
+                if (auto solve = linalg::rfp::rfp_solve_llt_in_place(
+                        l_f32_.as_ref(), std::span<float>(r_f32_), linalg::detail::FactorValidation::AlreadyValidated
+                    );
                     !solve.has_value())
                 {
                     return solve;
@@ -1393,7 +1397,10 @@ namespace cxxgpr
                     return ch;
                 }
                 std::ranges::copy(y64_, w.begin());
-                if (auto sv = linalg::rfp::rfp_solve_llt_in_place(gram_mut.as_ref(), w); !sv.has_value())
+                if (auto sv = linalg::rfp::rfp_solve_llt_in_place(
+                        gram_mut.as_ref(), w, linalg::detail::FactorValidation::AlreadyValidated
+                    );
+                    !sv.has_value())
                 {
                     return sv;
                 }
@@ -2025,11 +2032,14 @@ namespace cxxgpr
                                 init_tmp_f32[i] = y_f32[i];
                             }
                             if (auto sv = linalg::rfp::rfp_solve_llt_in_place(
-                                    buffers->core.k_ref(), std::span<float>(init_tmp_f32)
+                                    buffers->core.k_ref(), std::span<float>(init_tmp_f32),
+                                    linalg::detail::FactorValidation::AlreadyValidated
                                 );
                                 sv.has_value())
                             {
-                                auto logdet_f32 = linalg::rfp::rfp_log_det_from_l(buffers->core.k_ref());
+                                auto logdet_f32 = linalg::rfp::rfp_log_det_from_l(
+                                    buffers->core.k_ref(), linalg::detail::FactorValidation::AlreadyValidated
+                                );
                                 auto y_alpha_f32 =
                                     linalg::dot(std::span<const float>(y_f32), std::span<const float>(init_tmp_f32));
                                 if (logdet_f32.has_value() && y_alpha_f32.has_value())

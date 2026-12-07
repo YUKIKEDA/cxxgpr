@@ -867,6 +867,257 @@ namespace
                 .code(),
             GprErrorCode::InvalidConfig
         );
+
+        // Scratch aliasing rejected in out-of-place rfp_compute_w
+        auto l_ok = make_rbf_gram_rfp<double>(n, 0.1);
+        ASSERT_TRUE(rfp_cholesky_in_place(RfpMut<double>(l_ok.data(), n)).has_value());
+        std::vector<double> w_alias(rfp_size(n), 0.0);
+        EXPECT_EQ(
+            rfp_compute_w(
+                RfpView<double>(l_ok.data(), n), std::span<const double>(rhs), RfpMut<double>(l_ok.data(), n),
+                RfpMut<double>(w_alias.data(), n)
+            )
+                .error()
+                .code(),
+            GprErrorCode::InvalidConfig
+        );
+        EXPECT_EQ(
+            rfp_compute_w(
+                RfpView<double>(l_ok.data(), n), std::span<const double>(rhs), RfpMut<double>(w_alias.data(), n),
+                RfpMut<double>(w_alias.data(), n)
+            )
+                .error()
+                .code(),
+            GprErrorCode::InvalidConfig
+        );
+    }
+
+    /// @brief Verifies scratch-accelerated RFP `W` against dense reference for Retain, Reuse, float/double, and
+    /// odd/even orders.
+    TEST(RfpLinalgTest, ComputeWWithScratchMatchesDenseAndSupportsReuse)
+    {
+        auto verify_precision = []<typename Scalar>(double tol)
+        {
+            for (const std::size_t n : std::array<std::size_t, 8U>{1U, 2U, 3U, 17U, 64U, 256U, 384U, 512U})
+            {
+                const auto a_rfp = make_rbf_gram_rfp<Scalar>(n, Scalar{0.05});
+                const auto rhs = make_test_vec<Scalar>(n);
+                std::vector<Scalar> l_rfp = a_rfp;
+                ASSERT_TRUE(rfp_cholesky_in_place(RfpMut<Scalar>(l_rfp.data(), n)).has_value());
+                std::vector<Scalar> alpha = rhs;
+                ASSERT_TRUE(rfp_solve_llt_in_place(
+                    RfpView<Scalar>(l_rfp.data(), n), std::span<Scalar>(alpha), FactorValidation::AlreadyValidated
+                )
+                        .has_value());
+
+                // Dense reference W = alpha * alpha^T - A^-1 via dense linalg
+                std::vector<Scalar> l_dense(n * n, Scalar{0});
+                ASSERT_TRUE(
+                    rfp_to_dense_lower(RfpView<Scalar>(l_rfp.data(), n), MatrixMut<Scalar>(l_dense.data(), n, n))
+                        .has_value()
+                );
+                std::vector<Scalar> z_dense(n * n, Scalar{0});
+                std::vector<Scalar> w_dense(n * n, Scalar{0});
+                ASSERT_TRUE(
+                    cxxgpr::detail::blas_compute_w_lower(
+                        n, l_dense.data(), n, alpha.data(), z_dense.data(), n, w_dense.data(), n
+                    )
+                );
+
+                // Out-of-place Retain path (l_rfp must remain bitwise identical)
+                const std::vector<Scalar> l_saved = l_rfp;
+                std::vector<Scalar> z_scratch(rfp_size(n), Scalar{0});
+                std::vector<Scalar> w_retain(rfp_size(n), Scalar{0});
+                {
+                    const NoAllocationScope audit(AuditMode::CppAndEigen);
+                    ASSERT_TRUE(rfp_compute_w(
+                        RfpView<Scalar>(l_rfp.data(), n), std::span<const Scalar>(alpha),
+                        RfpMut<Scalar>(z_scratch.data(), n), RfpMut<Scalar>(w_retain.data(), n),
+                        FactorValidation::AlreadyValidated
+                    )
+                            .has_value());
+                    EXPECT_EQ(audit.delta_allocations(), 0U);
+                }
+                EXPECT_EQ(l_rfp, l_saved);
+
+                std::vector<Scalar> w_unpacked(n * n, Scalar{0});
+                ASSERT_TRUE(
+                    rfp_to_dense_lower(RfpView<Scalar>(w_retain.data(), n), MatrixMut<Scalar>(w_unpacked.data(), n, n))
+                        .has_value()
+                );
+                for (std::size_t c = 0U; c < n; ++c)
+                {
+                    for (std::size_t r = c; r < n; ++r)
+                    {
+                        EXPECT_NEAR(
+                            static_cast<double>(w_unpacked[(c * n) + r]), static_cast<double>(w_dense[(c * n) + r]), tol
+                        ) << "n="
+                          << n << " r=" << r << " c=" << c;
+                    }
+                }
+
+                // In-place Reuse path (w_out aliases l_rfp) must match Retain closely
+                std::vector<Scalar> l_reuse = l_rfp;
+                {
+                    const NoAllocationScope audit(AuditMode::CppAndEigen);
+                    ASSERT_TRUE(rfp_compute_w(
+                        RfpView<Scalar>(l_reuse.data(), n), std::span<const Scalar>(alpha),
+                        RfpMut<Scalar>(z_scratch.data(), n), RfpMut<Scalar>(l_reuse.data(), n),
+                        FactorValidation::AlreadyValidated
+                    )
+                            .has_value());
+                    EXPECT_EQ(audit.delta_allocations(), 0U);
+                }
+                for (std::size_t i = 0U; i < w_retain.size(); ++i)
+                {
+                    EXPECT_EQ(bit_pattern(l_reuse[i]), bit_pattern(w_retain[i]));
+                }
+            }
+        };
+
+        verify_precision.template operator()<double>(1e-10);
+        verify_precision.template operator()<float>(2e-4);
+    }
+
+    /// @brief Verifies thread-count invariance across `1`, `4`, and max OpenMP threads for scratch-backed
+    /// `rfp_compute_w`.
+    TEST(RfpLinalgTest, ComputeWWithScratchParallelBitwiseThreadCountInvariance)
+    {
+        for (const std::size_t n : std::array<std::size_t, 2U>{512U, 513U})
+        {
+            const auto base_rfp = make_rbf_gram_rfp<double>(n, 0.05);
+            std::vector<double> l_rfp = base_rfp;
+            ASSERT_TRUE(rfp_cholesky_in_place(RfpMut<double>(l_rfp.data(), n)).has_value());
+            std::vector<double> alpha = make_test_vec<double>(n);
+            ASSERT_TRUE(rfp_solve_llt_in_place(
+                RfpView<double>(l_rfp.data(), n), std::span<double>(alpha), FactorValidation::AlreadyValidated
+            )
+                    .has_value());
+
+            auto run_w = [&](int threads) -> std::vector<double>
+            {
+#ifdef _OPENMP
+                omp_set_num_threads(threads);
+#else
+                (void)threads;
+#endif
+                std::vector<double> z_scratch(rfp_size(n), 0.0);
+                std::vector<double> w_out(rfp_size(n), 0.0);
+                EXPECT_TRUE(rfp_compute_w(
+                    RfpView<double>(l_rfp.data(), n), std::span<const double>(alpha),
+                    RfpMut<double>(z_scratch.data(), n), RfpMut<double>(w_out.data(), n),
+                    FactorValidation::AlreadyValidated
+                )
+                        .has_value());
+                return w_out;
+            };
+
+#ifdef _OPENMP
+            const int saved = omp_get_max_threads();
+            const int max_t = std::max(saved, 4);
+#else
+            const int max_t = 4;
+#endif
+            const auto w1 = run_w(1);
+            const auto w4 = run_w(4);
+            const auto wmax = run_w(max_t);
+#ifdef _OPENMP
+            omp_set_num_threads(saved);
+#endif
+            const bool ext_blas = has_external_blas_backend();
+            for (std::size_t i = 0U; i < w1.size(); ++i)
+            {
+                if (!ext_blas)
+                {
+                    EXPECT_EQ(bit_pattern(w1[i]), bit_pattern(w4[i]));
+                    EXPECT_EQ(bit_pattern(w1[i]), bit_pattern(wmax[i]));
+                }
+                else
+                {
+                    EXPECT_NEAR(w1[i], w4[i], 1e-10);
+                    EXPECT_NEAR(w1[i], wmax[i], 1e-10);
+                }
+            }
+        }
+    }
+
+    /// @brief Verifies promoted float-to-double RFP residuals match exact dense binary64 references and are
+    /// thread-count invariant.
+    TEST(RfpLinalgTest, PromotedResidualMatchesDenseReferenceAndIsThreadInvariant)
+    {
+        for (const std::size_t n : std::array<std::size_t, 6U>{1U, 2U, 3U, 17U, 257U, 512U})
+        {
+            const std::vector<float> a_rfp = make_rbf_gram_rfp<float>(n, 0.05F);
+            const std::vector<double> alpha = make_test_vec<double>(n);
+            const std::vector<double> y = make_test_vec<double>(n);
+            std::vector<float> a_dense(n * n, 0.0F);
+            ASSERT_TRUE(
+                rfp_to_dense_lower(RfpView<float>(a_rfp.data(), n), MatrixMut<float>(a_dense.data(), n, n)).has_value()
+            );
+
+            std::vector<double> expected_res(n, 0.0);
+            double expected_inf = 0.0;
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                double row_abs = 0.0;
+                double row_sum = 0.0;
+                for (std::size_t j = 0U; j < n; ++j)
+                {
+                    const std::size_t lo = std::min(i, j);
+                    const std::size_t hi = std::max(i, j);
+                    const auto v = static_cast<double>(a_dense[(lo * n) + hi]);
+                    row_abs += std::abs(v);
+                    row_sum += v * alpha[j];
+                }
+                expected_inf = std::max(expected_inf, row_abs);
+                expected_res[i] = y[i] - row_sum;
+            }
+
+            auto run_res = [&](int threads, double& out_inf) -> std::vector<double>
+            {
+#ifdef _OPENMP
+                omp_set_num_threads(threads);
+#else
+                (void)threads;
+#endif
+                std::vector<double> res(n, 0.0);
+                std::vector<double> abs_buf(n, 0.0);
+                std::vector<double> sum_buf(n, 0.0);
+                const NoAllocationScope audit(AuditMode::CppAndEigen);
+                auto inf_res =
+                    rfp_promoted_residual_into(RfpView<float>(a_rfp.data(), n), alpha, y, res, abs_buf, sum_buf);
+                EXPECT_TRUE(inf_res.has_value());
+                EXPECT_EQ(audit.delta_allocations(), 0U);
+                out_inf = *inf_res;
+                return res;
+            };
+
+#ifdef _OPENMP
+            const int saved = omp_get_max_threads();
+            const int max_t = std::max(saved, 4);
+#else
+            const int max_t = 4;
+#endif
+            double inf1 = 0.0;
+            double inf4 = 0.0;
+            double infmax = 0.0;
+            const auto r1 = run_res(1, inf1);
+            const auto r4 = run_res(4, inf4);
+            const auto rmax = run_res(max_t, infmax);
+#ifdef _OPENMP
+            omp_set_num_threads(saved);
+#endif
+
+            EXPECT_NEAR(inf1, expected_inf, 1e-12 * std::max(1.0, expected_inf));
+            EXPECT_EQ(bit_pattern(inf1), bit_pattern(inf4));
+            EXPECT_EQ(bit_pattern(inf1), bit_pattern(infmax));
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                EXPECT_NEAR(r1[i], expected_res[i], 1e-12 * std::max(1.0, expected_inf)) << "n=" << n << " i=" << i;
+                EXPECT_EQ(bit_pattern(r1[i]), bit_pattern(r4[i]));
+                EXPECT_EQ(bit_pattern(r1[i]), bit_pattern(rmax[i]));
+            }
+        }
     }
 
 }  // namespace

@@ -753,6 +753,28 @@ namespace cxxgpr::detail
     /// @return True on success, false if triangular inversion fails or extents overflow backend integer limits.
     [[nodiscard]] bool blas_rfp_compute_w(std::size_t n, float* w_rfp, const float* alpha) noexcept;
 
+    /// @brief Computes `W = alpha * alpha^T - (L L^T)^{-1}` into `w_rfp` using an RFP scratch buffer for `L^{-1}`.
+    /// @param[in] n Matrix order.
+    /// @param[in] l_rfp Contiguous buffer of length `n * (n + 1) / 2` holding normal lower RFP Cholesky factor `L`.
+    /// @param[in] alpha Solved weight vector `A^{-1} y` of length `n`.
+    /// @param[out] z_rfp Non-aliasing RFP scratch buffer of length `n * (n + 1) / 2` overwritten with `L^{-1}`.
+    /// @param[out] w_rfp RFP output buffer of length `n * (n + 1) / 2` receiving symmetric `W` (may alias `l_rfp`).
+    /// @return True on success, false if triangular inversion fails or extents overflow backend integer limits.
+    [[nodiscard]] bool blas_rfp_compute_w_with_scratch(
+        std::size_t n, const double* l_rfp, const double* alpha, double* z_rfp, double* w_rfp
+    ) noexcept;
+
+    /// @brief Single-precision overload of `blas_rfp_compute_w_with_scratch`.
+    /// @param[in] n Matrix order.
+    /// @param[in] l_rfp Contiguous buffer of length `n * (n + 1) / 2` holding normal lower RFP Cholesky factor `L`.
+    /// @param[in] alpha Solved weight vector `A^{-1} y` of length `n`.
+    /// @param[out] z_rfp Non-aliasing RFP scratch buffer of length `n * (n + 1) / 2` overwritten with `L^{-1}`.
+    /// @param[out] w_rfp RFP output buffer of length `n * (n + 1) / 2` receiving symmetric `W` (may alias `l_rfp`).
+    /// @return True on success, false if triangular inversion fails or extents overflow backend integer limits.
+    [[nodiscard]] bool blas_rfp_compute_w_with_scratch(
+        std::size_t n, const float* l_rfp, const float* alpha, float* z_rfp, float* w_rfp
+    ) noexcept;
+
     /// @brief Accumulates the inner product sum_k static_cast<Accum>(a[k]) * static_cast<Accum>(b[k]).
     /// @details Safe inside OpenMP regions and bitwise deterministic across thread counts via fixed index order.
     /// @tparam Accum Accumulator scalar type.
