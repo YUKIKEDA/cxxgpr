@@ -724,6 +724,42 @@ namespace
         }
     }
 
+#ifdef __linux__
+    /// @brief Overwrites, in place and without truncating, one double of a named tensor of model.safetensors.
+    /// @details Unlike patch_tensor(), the file keeps its inode and size, so a live read-only mapping observes the
+    /// change (Linux shows file writes through unmodified MAP_PRIVATE pages).
+    /// @param[in] dir Checkpoint directory.
+    /// @param[in] tensor Tensor name.
+    /// @param[in] index Element index inside the tensor.
+    /// @param[in] value New value.
+    /// @return True when the tensor was found and written.
+    bool write_tensor_in_place(
+        const std::filesystem::path& dir, const std::string& tensor, std::size_t index, double value
+    )
+    {
+        const std::string bytes = slurp(dir / "model.safetensors");
+        std::uint64_t header_len = 0;
+        std::memcpy(&header_len, bytes.data(), sizeof(header_len));
+        const std::string header = bytes.substr(8, header_len);
+        const auto key = header.find("\"" + tensor + "\"");
+        if (key == std::string::npos)
+        {
+            return false;
+        }
+        const auto offsets = header.find("\"data_offsets\":[", key);
+        if (offsets == std::string::npos)
+        {
+            return false;
+        }
+        const std::size_t begin = std::stoull(header.substr(offsets + 16));
+        const auto at = static_cast<std::streamoff>(8 + header_len + begin + (index * sizeof(double)));
+        std::fstream io(dir / "model.safetensors", std::ios::binary | std::ios::in | std::ios::out);
+        io.seekp(at);
+        io.write(reinterpret_cast<const char*>(&value), sizeof(value));
+        return static_cast<bool>(io);
+    }
+#endif
+
     /// @brief The double factor of a save_with_factor checkpoint is memory-mapped; into_fitted copies it.
     /// @details has_mmap_factor() is true only for a stored double factor. Writing a NaN onto the stored diagonal
     /// after load (a breach of the mapping contract) must reach the loaded model, proving it reads the mapping, and
