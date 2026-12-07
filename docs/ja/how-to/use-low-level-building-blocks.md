@@ -370,6 +370,7 @@ covariance is 5 x 5, 20 sample values, same seed gives identical draws: 1
 | `query_k_star`、`query_scratch` | 交差共分散 $K_*$（のちに $L^{-1}K_*$）とそのスクラッチ（n × m） |
 | `query_nested` | 交差共分散の木のための `NestedBuffers` |
 | `query_kss`、`query_diag_scratch` | 事前分散 $k(x_*,x_*)$ と、対角評価のスクラッチ |
+| `query_kss_f64`、`query_diag_scratch_f64` | `MixedPrecision` が倍精度のフォールバック因子を直接保持しているときの、倍精度の事前分散 $k(x_*,x_*)$ と対角評価スクラッチ |
 | `train_n`、`query_m`、`dims` | 直近に要求された容量 |
 | `query_x_block_f64`、`query_k_block_f64`、`query_scratch_block_f64`、`query_nested_f64` | `MixedPrecision<ReevaluateKernel>` が予測平均を倍精度で計算するための列ブロック用バッファ（最大 `refinement_column_block` 列） |
 

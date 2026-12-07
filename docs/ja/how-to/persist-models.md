@@ -137,7 +137,7 @@ into_fitted<SinglePrecision> on a double model: persist failed (wrong_model): re
 
 ## 因子がメモリマップされる条件を知る
 
-`has_factor == true` かつ `factor_layout: "rfp"` の `DoublePrecision` モデルを読み込むと、因子 $L$ はコピーされない。`has_mmap_factor()` は `true` になり、オペレーティングシステムが必要に応じてデータをページインする。そのため大きなモデルの読み込みはほぼ瞬時に終わり、複数のプロセスが 1 つのコピーを共有できる。従来のチェックポイント（`factor_layout: "dense"`、または `factor_layout` が省略され 2 次元 `[n, n]` テンソルを持つ形式）も、下三角を所有 RFP メモリへ詰め替えてそのまま読み込める（この場合 `has_mmap_factor()` は `false` になる）。単精度と混合精度の因子は 32 ビット浮動小数点で保存され、メモリへコピーされるので、`has_mmap_factor()` は `false` になる。`save` で保存したモデルでも `false` である。
+`has_factor == true` かつ `factor_layout: "rfp"` のモデルを読み込むと、因子 `l` が `F64`（`DoublePrecision` モデル、または `uses_f64_factor() == true` の `MixedPrecision` フォールバックモデル）であれば因子 $L$ はコピーされない。`has_mmap_factor()` は `true` になり、オペレーティングシステムが必要に応じてデータをページインする。そのため大きなモデルの読み込みはほぼ瞬時に終わり、複数のプロセスが 1 つのコピーを共有できる。従来のチェックポイント（`factor_layout: "dense"`、または `factor_layout` が省略され 2 次元 `[n, n]` テンソルを持つ形式）も、下三角を所有 RFP メモリへ詰め替えてそのまま読み込める（この場合 `has_mmap_factor()` は `false` になる）。`SinglePrecision` およびフォールバックなしの `MixedPrecision` の `F32` 因子はメモリへコピーされるので、`has_mmap_factor()` は `false` になる。`save` で保存したモデルでも `false` である。
 
 マップは、`LoadedGpr` のコピーが 1 つでも生きている間は保たれる。コピーは内部のデータを共有し、最後の 1 つが破棄されるまでファイルはマップされたままである。
 
@@ -275,7 +275,7 @@ if (!loaded && loaded.error().code() == cxxgpr::GprErrorCode::UnsupportedPersist
 
 `LoadedDistanceGpr` が持つのは、`load`、`n`、`d`、`precision_kind`、`has_factor`、`has_mmap_factor`、`factor_jitter`、`kernel`、`likelihood`、`jitter`、`kernel_exp`、`predict`、`predict_covariance`、`sample`、`loo_predict`、`into_fitted` である。予測系のメソッドは `FittedDistanceGpr` と同じ表（`WithPoints` では予測点の座標も）を受け取り、`double` の結果を返す。`into_fitted` は、保存した精度ポリシーの型付き `FittedDistanceGpr` を返す。
 
-- `save_with_factor` で保存すると、因子と重みは保存した値のまま復元され、予測は保存前のモデルとビット単位で一致する。倍精度の因子は `LoadedGpr` と同じく読み取り専用のメモリマップで読む（`has_mmap_factor()` が `true`）。そのため同じ決まりに従い、モデルやそのコピーが生きている間はファイルをその場で書き換えないこと。`into_fitted` は因子をコピーするので、返すモデルはファイルに依存しない。`save` で保存した場合は、読み込み時に因子を計算し直し、予測は丸めの範囲で一致する。
+- `save_with_factor` で保存すると、因子と重みは保存した値のまま復元され、予測は保存前のモデルとビット単位で一致する。`F64` RFP 形式の因子（`DoublePrecision` または `MixedPrecision` フォールバック）は `LoadedGpr` と同じく読み取り専用のメモリマップで読む（`has_mmap_factor()` が `true`）。そのため同じ決まりに従い、モデルやそのコピーが生きている間はファイルをその場で書き換えないこと。`into_fitted` は因子をコピーするので、返すモデルはファイルに依存しない。`save` で保存した場合は、読み込み時に因子を計算し直し、予測は丸めの範囲で一致する。
 - 読み込んだ `MixedPrecision` のモデルは `refinement_summary` を持たない。`neg_log_marginal_likelihood` は保存した因子と改良後の重みから計算し直すので、学習時に報告した値（単精度の解から得た値）とわずかに違うことがある。
 - 表は、読み込み時にもう一度検査される。負の要素や 0 でない対角は `InvalidDistance`、非有限の値は壊れたテンソル（`PersistErrorKind::Tensor`）として拒否する。
 - 別のモードのチェックポイントや座標モデルのチェックポイントは、`PersistErrorKind::WrongModel` で拒否する。

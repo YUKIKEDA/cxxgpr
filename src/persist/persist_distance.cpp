@@ -359,6 +359,7 @@ namespace cxxgpr::persist
         /// @param[in] y_raw Raw training targets.
         /// @param[in] st Mapped checkpoint tensors.
         /// @param[in] keepalive Owner of the mapping, kept by a double factor that views it.
+        /// @param[out] out_is_mmap Optional flag set true when `l` stays memory-mapped directly from @p st.
         /// @return The fitted model, or GprError when the stored factor or tables are unusable.
         template <PrecisionPolicyConcept P, DistanceModeConcept C>
         [[nodiscard]] std::expected<FittedDistanceGpr<optimizer::Lbfgs, P, C>, GprError> build_fitted(
@@ -368,11 +369,13 @@ namespace cxxgpr::persist
             std::span<const double> x_raw,
             std::span<const double> y_raw,
             const detail::MappedSafetensors& st,
-            const std::shared_ptr<const void>& keepalive
+            const std::shared_ptr<const void>& keepalive,
+            bool& out_is_mmap
         )
         {
             using Storage = P::Storage;
             using Refine = P::Refine;
+            out_is_mmap = false;
             constexpr bool with_points = std::same_as<C, WithPoints>;
             const std::size_t n = cfg.n;
             const std::size_t d = cfg.d;
@@ -396,20 +399,38 @@ namespace cxxgpr::persist
                 const std::array<std::size_t, 1> rfp_shape{*rfp_len};
                 const std::array<std::size_t, 2> dense_shape{n, n};
                 const std::array<std::size_t, 1> a_shape{n};
-                std::vector<Storage> packed_l_owned;
-                std::span<const Storage> l_span;
+                std::vector<double> packed_l_f64;
+                std::vector<float> packed_l_f32;
+                std::variant<std::span<const float>, std::span<const double>> l_var;
                 std::span<const Refine> a_span;
                 const bool is_rfp_layout = (cfg.factor_layout == detail::FactorLayout::Rfp);
+                bool load_f64_for_mixed = false;
+                if constexpr (std::same_as<Storage, float> && std::same_as<Refine, double>)
+                {
+                    const auto dtype = st.dtype_of("l");
+                    if (!dtype.has_value())
+                    {
+                        return std::unexpected(
+                            GprError::persist_failed(PersistErrorKind::Tensor, "missing tensor in model.safetensors")
+                        );
+                    }
+                    if (*dtype == detail::TensorDtype::F64)
+                    {
+                        load_f64_for_mixed = true;
+                    }
+                }
+                const bool load_as_f64 = std::same_as<Storage, double> || load_f64_for_mixed;
                 if (is_rfp_layout)
                 {
-                    if constexpr (std::same_as<Storage, double>)
+                    if (load_as_f64)
                     {
                         auto l = st.read_f64("l", rfp_shape);
                         if (!l.has_value())
                         {
                             return std::unexpected(std::move(l).error());
                         }
-                        l_span = *l;
+                        l_var = *l;
+                        out_is_mmap = true;
                     }
                     else
                     {
@@ -418,20 +439,28 @@ namespace cxxgpr::persist
                         {
                             return std::unexpected(std::move(l).error());
                         }
-                        l_span = *l;
+                        l_var = *l;
+                        out_is_mmap = false;
                     }
                 }
                 else
                 {
-                    std::span<const Storage> l_dense;
-                    if constexpr (std::same_as<Storage, double>)
+                    if (load_as_f64)
                     {
                         auto l = st.read_f64("l", dense_shape);
                         if (!l.has_value())
                         {
                             return std::unexpected(std::move(l).error());
                         }
-                        l_dense = *l;
+                        packed_l_f64.resize(*rfp_len);
+                        if (auto pk = linalg::rfp::dense_lower_to_rfp(
+                                MatrixRef<double>(l->data(), n, n, n), RfpMut<double>(packed_l_f64.data(), n)
+                            );
+                            !pk.has_value())
+                        {
+                            return std::unexpected(std::move(pk).error());
+                        }
+                        l_var = std::span<const double>(packed_l_f64);
                     }
                     else
                     {
@@ -440,17 +469,17 @@ namespace cxxgpr::persist
                         {
                             return std::unexpected(std::move(l).error());
                         }
-                        l_dense = *l;
+                        packed_l_f32.resize(*rfp_len);
+                        if (auto pk = linalg::rfp::dense_lower_to_rfp(
+                                MatrixRef<float>(l->data(), n, n, n), RfpMut<float>(packed_l_f32.data(), n)
+                            );
+                            !pk.has_value())
+                        {
+                            return std::unexpected(std::move(pk).error());
+                        }
+                        l_var = std::span<const float>(packed_l_f32);
                     }
-                    packed_l_owned.resize(*rfp_len);
-                    if (auto pk = linalg::rfp::dense_lower_to_rfp(
-                            MatrixRef<Storage>(l_dense.data(), n, n, n), RfpMut<Storage>(packed_l_owned.data(), n)
-                        );
-                        !pk.has_value())
-                    {
-                        return std::unexpected(std::move(pk).error());
-                    }
-                    l_span = packed_l_owned;
+                    out_is_mmap = false;
                 }
                 if constexpr (std::same_as<Refine, double>)
                 {
@@ -475,11 +504,10 @@ namespace cxxgpr::persist
                 {
                     x_fit = std::shared_ptr<const transform::FittedInputTransform>(std::move(cfg.x_transform));
                 }
-                const bool use_mmap_factor = std::same_as<Storage, double> && is_rfp_layout;
                 payload = cxxgpr::detail::assemble_distance_payload<P, C>(
                     kernel, likelihood, cfg.kernel_exp, source, x_raw, d, y_raw, x_fit,
-                    std::shared_ptr<const transform::FittedTargetTransform>(std::move(cfg.y_transform)), l_span, a_span,
-                    cfg.factor_jitter, use_mmap_factor ? keepalive : nullptr
+                    std::shared_ptr<const transform::FittedTargetTransform>(std::move(cfg.y_transform)), l_var, a_span,
+                    cfg.factor_jitter, out_is_mmap ? keepalive : nullptr
                 );
             }
             else
@@ -646,14 +674,15 @@ namespace cxxgpr::persist
 
         // A double factor stored in the checkpoint is viewed through the mapping, which the payload keeps alive.
         const std::shared_ptr<const void> keepalive = *st;
-        const bool has_mmap_factor = cfg->has_factor && cfg->precision_kind == PersistPrecisionKind::Double
-            && cfg->factor_layout == detail::FactorLayout::Rfp;
+        bool has_mmap_factor = false;
         std::optional<typename Impl::Model> model;
         switch (cfg->precision_kind)
         {
             case PersistPrecisionKind::Double:
             {
-                auto m = build_fitted<DoublePrecision, C>(*cfg, *kernel, source, x_sp, *y_sp, **st, keepalive);
+                auto m = build_fitted<DoublePrecision, C>(
+                    *cfg, *kernel, source, x_sp, *y_sp, **st, keepalive, has_mmap_factor
+                );
                 if (!m.has_value())
                 {
                     return std::unexpected(std::move(m).error());
@@ -663,7 +692,9 @@ namespace cxxgpr::persist
             }
             case PersistPrecisionKind::Single:
             {
-                auto m = build_fitted<SinglePrecision, C>(*cfg, *kernel, source, x_sp, *y_sp, **st, keepalive);
+                auto m = build_fitted<SinglePrecision, C>(
+                    *cfg, *kernel, source, x_sp, *y_sp, **st, keepalive, has_mmap_factor
+                );
                 if (!m.has_value())
                 {
                     return std::unexpected(std::move(m).error());
@@ -674,7 +705,7 @@ namespace cxxgpr::persist
             case PersistPrecisionKind::MixedPromote:
             {
                 auto m = build_fitted<MixedPrecision<PromoteStorage>, C>(
-                    *cfg, *kernel, source, x_sp, *y_sp, **st, keepalive
+                    *cfg, *kernel, source, x_sp, *y_sp, **st, keepalive, has_mmap_factor
                 );
                 if (!m.has_value())
                 {
@@ -686,7 +717,7 @@ namespace cxxgpr::persist
             case PersistPrecisionKind::MixedReevaluate:
             {
                 auto m = build_fitted<MixedPrecision<ReevaluateKernel>, C>(
-                    *cfg, *kernel, source, x_sp, *y_sp, **st, keepalive
+                    *cfg, *kernel, source, x_sp, *y_sp, **st, keepalive, has_mmap_factor
                 );
                 if (!m.has_value())
                 {
@@ -1028,16 +1059,26 @@ namespace cxxgpr::persist
     {
         const auto& shared =
             detail::DistanceModelAccess::payload(std::get<FittedDistanceGpr<optimizer::Lbfgs, P, C>>(impl_->model));
-        if (!shared->l_factor.is_mapped())
+        if (!shared->l_factor.is_mapped() && !shared->l_factor_f64.is_mapped())
         {
             return shared;
         }
         // The extracted model must not depend on the mapped file: copy the factor into owned storage.
         auto owned = std::make_shared<cxxgpr::detail::DistanceFittedPayload<P, C>>(*shared);
-        const auto view = shared->l_factor.view();
-        owned->l_factor.owned.assign(view.begin(), view.end());
-        owned->l_factor.mapped = {};
-        owned->l_factor.keepalive.reset();
+        if (shared->l_factor.is_mapped())
+        {
+            const auto view = shared->l_factor.view();
+            owned->l_factor.owned.assign(view.begin(), view.end());
+            owned->l_factor.mapped = {};
+            owned->l_factor.keepalive.reset();
+        }
+        if (shared->l_factor_f64.is_mapped())
+        {
+            const auto view = shared->l_factor_f64.view();
+            owned->l_factor_f64.owned.assign(view.begin(), view.end());
+            owned->l_factor_f64.mapped = {};
+            owned->l_factor_f64.keepalive.reset();
+        }
         return owned;
     }
 

@@ -46,7 +46,7 @@
 
 `with_noise_variance` は引数を検査し、`Gpr` と同じく `std::expected` を返す。`with_likelihood(GaussianLikelihood)` は、独自の上下限区間を持つノイズ尤度をそのまま設定する。ほかの設定メソッドは `with_jitter`、`with_kernel_exp`、`with_retain_distances`、`with_target_transform`、`with_optimizer` で、`WithPoints` のカーネルに限り `with_input_transform` もある。getter は `kernel`、`likelihood`、`jitter`、`optimizer`、`retains_distances` である。
 
-学習済みモデルを保存する予定がない場合は、`with_retain_distances(false)` を指定すると、条件を満たす呼び出し側の表をコピーせず一時的に借用し、学習済みモデル内に距離表を保持しない（`retains_distances() == false`）。なお、距離表を保持しないモデルを `save` / `save_with_factor` で保存しようとすると `PersistFailed(PersistErrorKind::NotPersistable)` で失敗する。
+学習済みモデルを保存する予定がない場合は、`with_retain_distances(false)` を指定すると、条件を満たす呼び出し側の表をコピーせず一時的に借用し、学習済みモデル内に距離表を保持しない（`SinglePrecision` や `MixedPrecision` の組込みスカラ・ARD スロットでは `MatrixRef<double>` の表も `float` へコピーせずオンザフライ狭小化とオーバーフロー検査付きで借用する、`retains_distances() == false`）。なお、距離表を保持しないモデルを `save` / `save_with_factor` で保存しようとすると `PersistFailed(PersistErrorKind::NotPersistable)` で失敗する。
 
 `fit` は周辺尤度を最大化して、カーネルのハイパーパラメータとノイズ分散を最適化する。最適化せずに現在のハイパーパラメータのまま分解したいときは `factor` を呼ぶ。`WithPoints` のカーネルでは、どちらも座標を追加の引数に取る（`fit(train, x, y)`、`factor(train, x, y)`）。`DistanceSource` だけでなく事前検証済みの `CheckedDistanceStore<Storage>`（`DistanceInputConcept` を満たす入力）も、`fit`・`factor`・`refit`・`predict`・`predict_into`・`predict_covariance`・`sample` へそのまま渡せる。
 
@@ -82,7 +82,7 @@
 
 ## 手順 5: 調べる・更新する・再学習する
 
-`FittedDistanceGpr` の参照用メソッドは `kernel`、`likelihood`（どちらも学習後の値）、`n_train`、`n_features`、`factor_jitter`、`neg_log_marginal_likelihood`、`alpha`、`l_factor`（normal lower RFP ビューの `RfpRef<Storage>` を返す）、`refinement_summary`、`optimizer_result` である。
+`FittedDistanceGpr` の参照用メソッドは `kernel`、`likelihood`（どちらも学習後の値）、`n_train`、`n_features`、`factor_jitter`、`neg_log_marginal_likelihood`、`alpha`、`l_factor`（normal lower RFP ビューの `RfpRef<Storage>` を返す）、`l_factor_f64`、`uses_f64_factor`、`refinement_summary`、`optimizer_result` である。
 
 `into_trainer` は、学習後のハイパーパラメータから始まる `DistanceGpr` を返す。`refit(train, y)` は、同じ設定のまま新しい表と目的変数で学習し直す。学習後の値から再開し、元のモデルは変わらない。`FittedDistanceGpr` のコピーは軽い。コピー同士は学習結果を共有し、作業領域は別々に持つので、スレッドごとに自分のコピーを使うこと。
 

@@ -100,6 +100,8 @@ namespace cxxgpr
             std::vector<Refine> y_transformed;
             /// @brief Lower-triangular Cholesky factor L of K + (sigma_n^2 + j) I in normal lower RFP storage.
             std::vector<Storage> l_factor;
+            /// @brief Double-precision normal lower RFP factor L retained after MixedPrecision fallback solves.
+            std::vector<double> l_factor_f64;
             /// @brief Linear solve weight vector alpha = A^-1 y_transformed in Refine precision (n_train).
             std::vector<Refine> alpha;
             /// @brief Number of training samples n.
@@ -279,13 +281,86 @@ namespace cxxgpr
             std::span<double> out_mean
         );
 
+        /// @brief Computes double-precision posterior mean and diagonal variance using a retained L_f64 RFP factor.
+        /// @details Evaluates K_* and solves V = L_f64^{-1} K_* in width-32 blocks without heap allocations after
+        /// warmup.
+        /// @tparam P Mixed-precision policy matching ws.
+        /// @param[in] kernel_f64 Double-precision compiled kernel evaluator.
+        /// @param[in] likelihood Observation noise likelihood providing noise_variance().
+        /// @param[in] x_train_f64 Double-precision transformed training features (n x d, column-major).
+        /// @param[in] l_f64 Validated double-precision normal lower RFP factor L of order n.
+        /// @param[in] alpha Double-precision weights vector of length n.
+        /// @param[in] x_query_f64 Double-precision transformed query features (m x d, column-major).
+        /// @param[in] options Prediction configuration selecting latent or observation variance.
+        /// @param[in,out] ws Mutable query workspace reused across calls.
+        /// @param[out] out Destination Prediction<double> populated on transformed scale.
+        /// @return Empty expected on success, or GprError if kernel evaluation, solve, or variance fails.
+        template <PrecisionPolicyConcept P>
+        [[nodiscard]] std::expected<void, GprError> predict_f64_fallback_into(
+            const CompiledKernel<double>& kernel_f64,
+            const GaussianLikelihood& likelihood,
+            MatrixRef<double> x_train_f64,
+            RfpRef<double> l_f64,
+            std::span<const double> alpha,
+            MatrixRef<double> x_query_f64,
+            const PredictOptions& options,
+            QueryWorkspace<P>& ws,
+            Prediction<double>& out
+        );
+
+        /// @brief Computes double-precision posterior mean and full covariance using a retained L_f64 RFP factor.
+        /// @param[in] kernel_f64 Double-precision compiled kernel evaluator.
+        /// @param[in] likelihood Observation noise likelihood providing noise_variance().
+        /// @param[in] x_train_f64 Double-precision transformed training features (n x d, column-major).
+        /// @param[in] l_f64 Double-precision normal lower RFP factor L of order n.
+        /// @param[in] alpha Double-precision weights vector of length n.
+        /// @param[in] x_query_f64 Double-precision transformed query features (m x d, column-major).
+        /// @param[in] options Prediction configuration selecting latent or observation covariance.
+        /// @return PredictiveCovariance<double> on transformed scale, or GprError on failure.
+        [[nodiscard]] std::expected<PredictiveCovariance<double>, GprError> predict_covariance_f64_fallback(
+            const CompiledKernel<double>& kernel_f64,
+            const GaussianLikelihood& likelihood,
+            MatrixRef<double> x_train_f64,
+            RfpRef<double> l_f64,
+            std::span<const double> alpha,
+            MatrixRef<double> x_query_f64,
+            const PredictOptions& options
+        );
+
+        /// @brief Draws double-precision posterior samples using a retained L_f64 RFP factor.
+        /// @param[in] kernel_f64 Double-precision compiled kernel evaluator.
+        /// @param[in] likelihood Observation noise likelihood providing noise_variance().
+        /// @param[in] x_train_f64 Double-precision transformed training features (n x d, column-major).
+        /// @param[in] l_f64 Double-precision normal lower RFP factor L of order n.
+        /// @param[in] alpha Double-precision weights vector of length n.
+        /// @param[in] x_query_f64 Double-precision transformed query features (m x d, column-major).
+        /// @param[in] n_draws Number of posterior draws to generate.
+        /// @param[in] seed Deterministic PRNG seed.
+        /// @param[in] options Prediction configuration selecting latent or observation covariance.
+        /// @param[in] jitter Optional override jitter policy for predictive covariance factorization.
+        /// @return Column-major sample buffer (m x n_draws) on transformed scale, or GprError on failure.
+        [[nodiscard]] std::expected<std::vector<double>, GprError> sample_f64_fallback(
+            const CompiledKernel<double>& kernel_f64,
+            const GaussianLikelihood& likelihood,
+            MatrixRef<double> x_train_f64,
+            RfpRef<double> l_f64,
+            std::span<const double> alpha,
+            MatrixRef<double> x_query_f64,
+            std::size_t n_draws,
+            std::uint64_t seed,
+            const PredictOptions& options,
+            std::optional<JitterPolicy> jitter
+        );
+
         /// @brief Reconstructed factor and refinement state produced from pre-transformed training data.
         struct MixedReevaluateFactorResult
         {
             /// @brief Double-precision compiled kernel used during re-evaluating refinement and prediction.
             std::shared_ptr<const CompiledKernel<double>> compiled_kernel_f64;
-            /// @brief Normal lower RFP float Cholesky factor L of order n.
+            /// @brief Normal lower RFP float Cholesky factor L of order n (empty when l_factor_f64 is retained).
             std::vector<float> l_factor;
+            /// @brief Double-precision normal lower RFP factor L retained after direct double fallback solves.
+            std::vector<double> l_factor_f64;
             /// @brief Double-precision solution weights of length n.
             std::vector<double> alpha;
             /// @brief Negative marginal log-likelihood matching the reconstructed factor and weights.
@@ -1102,6 +1177,7 @@ namespace cxxgpr
                 .x_train_f64 = other.payload_.x_train_f64,
                 .y_transformed = other.payload_.y_transformed,
                 .l_factor = other.payload_.l_factor,
+                .l_factor_f64 = other.payload_.l_factor_f64,
                 .alpha = other.payload_.alpha,
                 .n_train = other.payload_.n_train,
                 .n_features = other.payload_.n_features,
@@ -1811,8 +1887,36 @@ namespace cxxgpr
         [[nodiscard]] std::span<const Refine> alpha() const noexcept { return payload_.alpha; }
 
         /// @brief Returns the normal lower RFP Cholesky factor L of A = K + (sigma_n^2 + j) I.
-        /// @return RfpRef<Storage> view of order n_train().
-        [[nodiscard]] RfpRef<Storage> l_factor() const noexcept { return {payload_.l_factor.data(), payload_.n_train}; }
+        /// @details Empty when MixedPrecision fell back to direct double Cholesky; inspect l_factor_f64() instead.
+        /// @return RfpRef<Storage> view of order n_train(), or an empty view when a double fallback factor is active.
+        [[nodiscard]] RfpRef<Storage> l_factor() const noexcept
+        {
+            return {payload_.l_factor.data(), payload_.l_factor.empty() ? std::size_t{0} : payload_.n_train};
+        }
+
+        /// @brief Returns the double-precision normal lower RFP Cholesky factor when DoublePrecision or a
+        /// MixedPrecision fallback factor is active.
+        /// @return RfpRef<double> view of order n_train(), or an empty view otherwise.
+        [[nodiscard]] RfpRef<double> l_factor_f64() const noexcept
+        {
+            if constexpr (std::same_as<Storage, double>)
+            {
+                return {payload_.l_factor.data(), payload_.l_factor.empty() ? std::size_t{0} : payload_.n_train};
+            }
+            else
+            {
+                return {
+                    payload_.l_factor_f64.data(), payload_.l_factor_f64.empty() ? std::size_t{0} : payload_.n_train
+                };
+            }
+        }
+
+        /// @brief Reports whether inference and factor serialization use a double-precision RFP Cholesky factor.
+        /// @return True for DoublePrecision and for MixedPrecision fits that retained a double fallback factor.
+        [[nodiscard]] bool uses_f64_factor() const noexcept
+        {
+            return std::same_as<Storage, double> || !payload_.l_factor_f64.empty();
+        }
 
         /// @brief Returns the fitted input transform.
         /// @return Constant reference to the fitted input feature transform.

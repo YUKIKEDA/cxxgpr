@@ -990,6 +990,135 @@ namespace cxxgpr::detail
         }
     }
 
+    /// @brief Narrowing variant of `scale_set_slice` assigning `dst[k] = static_cast<T>(src[k]) * weight`.
+    /// @tparam T Destination floating-point scalar type (`double` or `float`).
+    /// @param[out] dst Output buffer of length at least `len`.
+    /// @param[in] src Input binary64 slice of length at least `len`.
+    /// @param[in] weight Scalar multiplier applied to each narrowed element.
+    /// @param[in] len Number of contiguous elements to process.
+    template <KernelScalarConcept T>
+    inline void scale_set_slice_from_f64(T* dst, const double* src, T weight, std::size_t len) noexcept
+    {
+        if constexpr (std::same_as<T, double>)
+        {
+            scale_set_slice(dst, src, weight, len);
+            return;
+        }
+        else
+        {
+            std::size_t k = 0U;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+            if (k + 16U <= len)
+            {
+                const __m512 vw = _mm512_set1_ps(weight);
+                for (; k + 16U <= len; k += 16U)
+                {
+                    const __m256 lo = _mm512_cvtpd_ps(_mm512_loadu_pd(src + k));
+                    const __m256 hi = _mm512_cvtpd_ps(_mm512_loadu_pd(src + k + 8U));
+                    const __m512 vs = _mm512_insertf32x8(_mm512_castps256_ps512(lo), hi, 1);
+                    _mm512_storeu_ps(dst + k, _mm512_mul_ps(vs, vw));
+                }
+            }
+#endif
+#ifdef __AVX2__
+            if (k + 8U <= len)
+            {
+                const __m256 vw = _mm256_set1_ps(weight);
+                for (; k + 8U <= len; k += 8U)
+                {
+                    const __m128 lo = _mm256_cvtpd_ps(_mm256_loadu_pd(src + k));
+                    const __m128 hi = _mm256_cvtpd_ps(_mm256_loadu_pd(src + k + 4U));
+                    const __m256 vs = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+                    _mm256_storeu_ps(dst + k, _mm256_mul_ps(vs, vw));
+                }
+            }
+#endif
+#if defined(_M_X64) || defined(__x86_64__)
+            if (k + 4U <= len)
+            {
+                const __m128 vw = _mm_set1_ps(weight);
+                for (; k + 4U <= len; k += 4U)
+                {
+                    const __m128 f0 = _mm_cvtpd_ps(_mm_loadu_pd(src + k));
+                    const __m128 f1 = _mm_cvtpd_ps(_mm_loadu_pd(src + k + 2U));
+                    const __m128 vs = _mm_movelh_ps(f0, f1);
+                    _mm_storeu_ps(dst + k, _mm_mul_ps(vs, vw));
+                }
+            }
+#endif
+            for (; k < len; ++k)
+            {
+                dst[k] = static_cast<T>(src[k]) * weight;
+            }
+        }
+    }
+
+    /// @brief Narrowing variant of `axpy_slice` accumulating `dst[k] += static_cast<T>(src[k]) * weight`.
+    /// @tparam T Destination floating-point scalar type (`double` or `float`).
+    /// @param[in,out] dst Accumulator buffer of length at least `len`.
+    /// @param[in] src Input binary64 slice of length at least `len`.
+    /// @param[in] weight Scalar multiplier applied to each narrowed element.
+    /// @param[in] len Number of contiguous elements to accumulate.
+    template <KernelScalarConcept T>
+    inline void axpy_slice_from_f64(T* dst, const double* src, T weight, std::size_t len) noexcept
+    {
+        if constexpr (std::same_as<T, double>)
+        {
+            axpy_slice(dst, src, weight, len);
+            return;
+        }
+        else
+        {
+            std::size_t k = 0U;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+            if (k + 16U <= len)
+            {
+                const __m512 vw = _mm512_set1_ps(weight);
+                for (; k + 16U <= len; k += 16U)
+                {
+                    const __m512 vd = _mm512_loadu_ps(dst + k);
+                    const __m256 lo = _mm512_cvtpd_ps(_mm512_loadu_pd(src + k));
+                    const __m256 hi = _mm512_cvtpd_ps(_mm512_loadu_pd(src + k + 8U));
+                    const __m512 vs = _mm512_insertf32x8(_mm512_castps256_ps512(lo), hi, 1);
+                    _mm512_storeu_ps(dst + k, simd_fmadd_ps(vs, vw, vd));
+                }
+            }
+#endif
+#ifdef __AVX2__
+            if (k + 8U <= len)
+            {
+                const __m256 vw = _mm256_set1_ps(weight);
+                for (; k + 8U <= len; k += 8U)
+                {
+                    const __m256 vd = _mm256_loadu_ps(dst + k);
+                    const __m128 lo = _mm256_cvtpd_ps(_mm256_loadu_pd(src + k));
+                    const __m128 hi = _mm256_cvtpd_ps(_mm256_loadu_pd(src + k + 4U));
+                    const __m256 vs = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+                    _mm256_storeu_ps(dst + k, simd_fmadd_ps(vs, vw, vd));
+                }
+            }
+#endif
+#if defined(_M_X64) || defined(__x86_64__)
+            if (k + 4U <= len)
+            {
+                const __m128 vw = _mm_set1_ps(weight);
+                for (; k + 4U <= len; k += 4U)
+                {
+                    const __m128 vd = _mm_loadu_ps(dst + k);
+                    const __m128 f0 = _mm_cvtpd_ps(_mm_loadu_pd(src + k));
+                    const __m128 f1 = _mm_cvtpd_ps(_mm_loadu_pd(src + k + 2U));
+                    const __m128 vs = _mm_movelh_ps(f0, f1);
+                    _mm_storeu_ps(dst + k, _mm_add_ps(vd, _mm_mul_ps(vs, vw)));
+                }
+            }
+#endif
+            for (; k < len; ++k)
+            {
+                dst[k] += static_cast<T>(src[k]) * weight;
+            }
+        }
+    }
+
     /// @brief Assigns `dst[k] = (x[k] - x_ref)^2 * inv_ell2` along one contiguous feature column slice.
     /// @tparam T Storage floating-point scalar type (`double` or `float`).
     /// @param[out] dst Output buffer of length at least `len`.

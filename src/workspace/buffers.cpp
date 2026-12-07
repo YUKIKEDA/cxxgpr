@@ -549,6 +549,14 @@ namespace cxxgpr
                     std::max(query_nested_f64.cols(), block_cols)
                 );
             }
+            if (query_kss_f64.size() < m)
+            {
+                query_kss_f64.resize(m);
+            }
+            if (query_diag_scratch_f64.size() < *diag_scratch_len)
+            {
+                query_diag_scratch_f64.resize(*diag_scratch_len);
+            }
         }
         train_n = n;
         query_m = m;

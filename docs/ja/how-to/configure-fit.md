@@ -260,7 +260,7 @@ bad targets: input contains a non-finite value (NaN/Inf)
 trainer still usable: 1, noise still 0.0500
 ```
 
-成功すると、返される `FittedGpr` は独立したオブジェクトになる。学習データのコピー（`x_raw()`、`y_raw()`）、normal lower RFP 形式のコレスキー因子（`RfpRef<Storage>` を返す `l_factor()`）、重み（`alpha()`）、自身の設定を所有する。そのほかの参照メソッドは次のとおり。`n_train()`、`n_features()`、`kernel_spec()` と `likelihood()`（どちらも**学習後**のハイパーパラメータ）、`optimizer_result()`、`jitter()`、`kernel_exp()`、`fit_policy()`。`FittedGpr` をコピーすると、コピー側は独立した作業領域を持つ。ムーブは `noexcept` である。
+成功すると、返される `FittedGpr` は独立したオブジェクトになる。学習データのコピー（`x_raw()`、`y_raw()`）、normal lower RFP 形式のコレスキー因子（`RfpRef<Storage>` を返す `l_factor()`、`MixedPrecision` のフォールバックで倍精度因子を直接保持したときは `uses_f64_factor()` が `true` で `l_factor_f64()` が返す）、重み（`alpha()`）、自身の設定を所有する。そのほかの参照メソッドは次のとおり。`n_train()`、`n_features()`、`kernel_spec()` と `likelihood()`（どちらも**学習後**のハイパーパラメータ）、`optimizer_result()`、`jitter()`、`kernel_exp()`、`fit_policy()`。`FittedGpr` をコピーすると、コピー側は独立した作業領域を持つ。ムーブは `noexcept` である。
 
 エラーとその意味は {doc}`handle-errors` にある。
 
@@ -282,7 +282,7 @@ trainer still usable: 1, noise still 0.0500
 | `kernel_spec`、`optimizer`、`likelihood`、`jitter`、`kernel_exp`、`fit_policy` | トレーナーのゲッター（`FittedGpr` にもある）。 |
 | `fit`、`factor` | 最適化あり・なしの学習。`const` で、失敗しても状態は変わらない。 |
 | `FittedGpr`、`Storage`、`Refine` | 学習済みモデルとそのスカラー型。 |
-| `n_train`、`n_features`、`factor_jitter`、`log_marginal_likelihood`、`alpha`、`l_factor`、`x_raw`、`y_raw` | 学習済みモデルの参照メソッド。 |
+| `n_train`、`n_features`、`factor_jitter`、`log_marginal_likelihood`、`alpha`、`l_factor`、`l_factor_f64`、`uses_f64_factor`、`x_raw`、`y_raw` | 学習済みモデルの参照メソッド。 |
 | `input_transform`、`target_transform`、`unfitted_input_transform`、`unfitted_target_transform` | 学習済みの変換と未学習の原型。 |
 | `refinement_summary`、`optimizer_result` | 反復改良と最適化の診断。 |
 | `GaussianLikelihood`、`create`、`from_log_noise_variance`、`with_bounds`、`noise_variance`、`bounds` | 観測ノイズ（詳細は {doc}`tune-hyperparameters`）。 |

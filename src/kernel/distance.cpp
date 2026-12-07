@@ -1999,14 +1999,19 @@ namespace cxxgpr
         std::vector<std::uint8_t> scalar_is_packed;
         /// @brief Per-scalar-slot zero-copy borrowed caller view (`data() != nullptr` when active).
         std::vector<MatrixRef<T>> scalar_borrowed;
+        /// @brief Per-scalar-slot zero-copy borrowed double caller view (`data() != nullptr` when active on float
+        /// store).
+        std::vector<MatrixRef<double>> scalar_borrowed_f64;
         // Per ARD slot (when square): packed lower triangles m * per_dim + p.
         // Per ARD slot (when cross): dims * n_rows * n_cols dense blocks or borrowed views.
         /// @brief Feature dimensionality stored per ARD slot indexed by ARD slot `at`.
         std::vector<std::size_t> ard_dims;
         /// @brief Packed lower-triangular (square) or dense block (cross) ARD squared-distance arrays.
         std::vector<std::vector<T>> ard_data;
-        /// @brief Per-ARD-slot zero-copy borrowed caller views for rectangular cross evaluations.
+        /// @brief Per-ARD-slot zero-copy borrowed caller views for square and rectangular cross evaluations.
         std::vector<std::vector<MatrixRef<T>>> ard_borrowed;
+        /// @brief Per-ARD-slot zero-copy borrowed double caller views (`!empty()` when active on float store).
+        std::vector<std::vector<MatrixRef<double>>> ard_borrowed_f64;
     };
 
     /// @brief Constructs a `CheckedDistanceStore<T>` from its validated internal state.
@@ -2762,40 +2767,73 @@ namespace cxxgpr
             return {};
         }
 
-        /// @brief Resolves one scalar slot of a square store as either a dense `MatrixRef` or a packed lower span.
+        /// @brief Non-owning view descriptor for one scalar slot of a square distance store.
+        struct ScalarSquareView
+        {
+            /// @brief Contiguous dense matrix view matching storage scalar `T`.
+            MatrixRef<T> dense;
+            /// @brief Packed lower-triangular scalar distance buffer matching storage scalar `T`.
+            std::span<const T> packed;
+            /// @brief Borrowed double matrix view narrowed on the fly when `T` is float.
+            MatrixRef<double> f64;
+        };
+
+        /// @brief Non-owning view descriptor for one scalar slot of a rectangular cross distance store.
+        struct ScalarCrossView
+        {
+            /// @brief Contiguous dense matrix view matching storage scalar `T`.
+            MatrixRef<T> view;
+            /// @brief Borrowed double matrix view narrowed on the fly when `T` is float.
+            MatrixRef<double> f64;
+        };
+
+        /// @brief Resolves one scalar slot of a square store as dense, packed lower span, or borrowed double view.
         /// @param[in] slot_at Zero-based scalar slot index.
         /// @param[in] store Validated square `CheckedDistanceStore`.
-        /// @return Pair of `{dense_view, packed_span}` where exactly one member is populated.
-        [[nodiscard]] static std::pair<MatrixRef<T>, std::span<const T>> scalar_square_view(
+        /// @return `ScalarSquareView` with the active storage backing populated.
+        [[nodiscard]] static ScalarSquareView scalar_square_view(
             std::size_t slot_at, const CheckedDistanceStore<T>& store
         ) noexcept
         {
             const auto& impl = *store.impl_;
             if (slot_at < impl.scalar_borrowed.size() && impl.scalar_borrowed[slot_at].data() != nullptr)
             {
-                return {impl.scalar_borrowed[slot_at], {}};
+                return ScalarSquareView{.dense = impl.scalar_borrowed[slot_at]};
+            }
+            if (slot_at < impl.scalar_borrowed_f64.size() && impl.scalar_borrowed_f64[slot_at].data() != nullptr)
+            {
+                return ScalarSquareView{.f64 = impl.scalar_borrowed_f64[slot_at]};
             }
             if (slot_at < impl.scalar_is_packed.size() && impl.scalar_is_packed[slot_at] != 0U)
             {
-                return {MatrixRef<T>{}, std::span<const T>(impl.scalar_tables[slot_at])};
+                return ScalarSquareView{.packed = std::span<const T>(impl.scalar_tables[slot_at])};
             }
-            return {MatrixRef<T>(impl.scalar_tables[slot_at].data(), store.rows(), store.cols()), {}};
+            return ScalarSquareView{
+                .dense = MatrixRef<T>(impl.scalar_tables[slot_at].data(), store.rows(), store.cols())
+            };
         }
 
-        /// @brief Resolves one scalar slot of a rectangular cross store (borrowed caller view or owned buffer).
+        /// @brief Resolves one scalar slot of a rectangular cross store (borrowed caller view, borrowed double, or
+        /// owned buffer).
         /// @param[in] slot_at Zero-based scalar slot index.
         /// @param[in] store Validated cross `CheckedDistanceStore`.
-        /// @return Non-owning rectangular `MatrixRef<T>` over the cross distance block.
-        [[nodiscard]] static MatrixRef<T> scalar_cross_view(
+        /// @return `ScalarCrossView` over the cross distance block.
+        [[nodiscard]] static ScalarCrossView scalar_cross_view(
             std::size_t slot_at, const CheckedDistanceStore<T>& store
         ) noexcept
         {
             const auto& impl = *store.impl_;
             if (slot_at < impl.scalar_borrowed.size() && impl.scalar_borrowed[slot_at].data() != nullptr)
             {
-                return impl.scalar_borrowed[slot_at];
+                return ScalarCrossView{.view = impl.scalar_borrowed[slot_at]};
             }
-            return MatrixRef<T>(impl.scalar_tables[slot_at].data(), store.rows(), store.cols());
+            if (slot_at < impl.scalar_borrowed_f64.size() && impl.scalar_borrowed_f64[slot_at].data() != nullptr)
+            {
+                return ScalarCrossView{.f64 = impl.scalar_borrowed_f64[slot_at]};
+            }
+            return ScalarCrossView{
+                .view = MatrixRef<T>(impl.scalar_tables[slot_at].data(), store.rows(), store.cols())
+            };
         }
 
         /// @brief Evaluates one scalar leaf in square mode, dispatching seamlessly across borrowed, packed, and dense
@@ -2814,12 +2852,12 @@ namespace cxxgpr
             Triangle uplo
         ) const
         {
-            const auto [dense, packed] = scalar_square_view(slot_at, store);
-            if (!packed.empty())
+            const ScalarSquareView sv = scalar_square_view(slot_at, store);
+            if (!sv.packed.empty())
             {
-                return detail::leaf_apply_dist_packed(kl, packed, store.rows(), out, uplo, exp_mode, false);
+                return detail::leaf_apply_dist_packed(kl, sv.packed, store.rows(), out, uplo, exp_mode, false);
             }
-            return detail::leaf_apply_dist(kl, dense, out, uplo, exp_mode, false);
+            return detail::leaf_apply_dist(kl, sv.dense, out, uplo, exp_mode, false, sv.f64);
         }
 
         /// @brief Checks that coordinate ARD leaves match the feature dimension @p x_dim.
@@ -2961,6 +2999,8 @@ namespace cxxgpr
             std::span<const T> packed{};
             /// @brief Borrowed per-dimension column-major `(n, n)` views when non-empty.
             std::span<const MatrixRef<T>> borrowed{};
+            /// @brief Borrowed double per-dimension column-major `(n, n)` views when non-empty.
+            std::span<const MatrixRef<double>> borrowed_f64;
             /// @brief Square matrix order `n`.
             std::size_t n{0U};
             /// @brief Packed entry count per dimension `n * (n + 1) / 2`.
@@ -2970,6 +3010,10 @@ namespace cxxgpr
             /// @return True when @c borrowed is non-empty.
             [[nodiscard]] bool is_borrowed() const noexcept { return !borrowed.empty(); }
 
+            /// @brief Returns true when backed by borrowed double per-dimension matrices.
+            /// @return True when @c borrowed_f64 is non-empty.
+            [[nodiscard]] bool is_borrowed_f64() const noexcept { return !borrowed_f64.empty(); }
+
             /// @brief Reads symmetric squared difference for dimension @p dim and pair `(row, col)`.
             /// @param[in] dim Zero-based feature dimension index.
             /// @param[in] row Zero-based row index.
@@ -2977,6 +3021,14 @@ namespace cxxgpr
             /// @return Stored `(x_{row, dim} - x_{col, dim})^2` entry.
             [[nodiscard]] T at(std::size_t dim, std::size_t row, std::size_t col) const noexcept
             {
+                if (is_borrowed_f64())
+                {
+                    if (row < col)
+                    {
+                        std::swap(row, col);
+                    }
+                    return static_cast<T>(borrowed_f64[dim](row, col));
+                }
                 if (is_borrowed())
                 {
                     if (row < col)
@@ -3020,6 +3072,17 @@ namespace cxxgpr
                 return ArdSquareView{
                     .packed = {},
                     .borrowed = std::span<const MatrixRef<T>>(impl.ard_borrowed[slot_at]),
+                    .borrowed_f64 = {},
+                    .n = n,
+                    .per_dim = per_dim,
+                };
+            }
+            if (slot_at < impl.ard_borrowed_f64.size() && !impl.ard_borrowed_f64[slot_at].empty())
+            {
+                return ArdSquareView{
+                    .packed = {},
+                    .borrowed = {},
+                    .borrowed_f64 = std::span<const MatrixRef<double>>(impl.ard_borrowed_f64[slot_at]),
                     .n = n,
                     .per_dim = per_dim,
                 };
@@ -3027,6 +3090,7 @@ namespace cxxgpr
             return ArdSquareView{
                 .packed = std::span<const T>(impl.ard_data[slot_at]),
                 .borrowed = {},
+                .borrowed_f64 = {},
                 .n = n,
                 .per_dim = per_dim,
             };
@@ -3082,10 +3146,21 @@ namespace cxxgpr
                     return;
                 }
                 T* col_ptr = &out(row_begin, col);
-                detail::scale_set_slice(col_ptr, ard.lower_col_ptr(0U, col, row_begin), weights[0U], len);
-                for (std::size_t m = 1U; m < weights.size(); ++m)
+                if (ard.is_borrowed_f64())
                 {
-                    detail::axpy_slice(col_ptr, ard.lower_col_ptr(m, col, row_begin), weights[m], len);
+                    detail::scale_set_slice_from_f64(col_ptr, &ard.borrowed_f64[0U](row_begin, col), weights[0U], len);
+                    for (std::size_t m = 1U; m < weights.size(); ++m)
+                    {
+                        detail::axpy_slice_from_f64(col_ptr, &ard.borrowed_f64[m](row_begin, col), weights[m], len);
+                    }
+                }
+                else
+                {
+                    detail::scale_set_slice(col_ptr, ard.lower_col_ptr(0U, col, row_begin), weights[0U], len);
+                    for (std::size_t m = 1U; m < weights.size(); ++m)
+                    {
+                        detail::axpy_slice(col_ptr, ard.lower_col_ptr(m, col, row_begin), weights[m], len);
+                    }
                 }
                 out(col, col) = T{0};
                 slice_fn(col_ptr, len);
@@ -3207,11 +3282,17 @@ namespace cxxgpr
             const std::size_t block_len = n_rows * n_cols;
             const bool use_borrowed =
                 ref.slot_at < store.impl_->ard_borrowed.size() && !store.impl_->ard_borrowed[ref.slot_at].empty();
-            const std::span<const T> blocks =
-                use_borrowed ? std::span<const T>{} : std::span<const T>(store.impl_->ard_data[ref.slot_at]);
+            const bool use_borrowed_f64 = !use_borrowed && (ref.slot_at < store.impl_->ard_borrowed_f64.size())
+                && !store.impl_->ard_borrowed_f64[ref.slot_at].empty();
+            const std::span<const T> blocks = (use_borrowed || use_borrowed_f64)
+                ? std::span<const T>{}
+                : std::span<const T>(store.impl_->ard_data[ref.slot_at]);
             const std::span<const MatrixRef<T>> borrowed_dims = use_borrowed
                 ? std::span<const MatrixRef<T>>(store.impl_->ard_borrowed[ref.slot_at])
                 : std::span<const MatrixRef<T>>{};
+            const std::span<const MatrixRef<double>> borrowed_dims_f64 = use_borrowed_f64
+                ? std::span<const MatrixRef<double>>(store.impl_->ard_borrowed_f64[ref.slot_at])
+                : std::span<const MatrixRef<double>>{};
             const std::span<const double> ls(cached_ls[ref.leaf_idx]);
             const auto& leaf = leaves[ref.leaf_idx];
             auto run_cross = [&](ArdWeightView<T> weights, auto&& slice_fn)
@@ -3226,13 +3307,28 @@ namespace cxxgpr
                     const std::size_t src_col = col_begin + c;
                     const std::size_t col_offset = src_col * n_rows;
                     T* col_ptr = &out(0U, c);
-                    const T* dim0_col = use_borrowed ? &borrowed_dims[0U](0U, src_col) : &blocks[col_offset];
-                    detail::scale_set_slice(col_ptr, dim0_col, weights[0U], n_rows);
-                    for (std::size_t m = 1U; m < weights.size(); ++m)
+                    if (use_borrowed_f64)
                     {
-                        const T* dim_col =
-                            use_borrowed ? &borrowed_dims[m](0U, src_col) : &blocks[(m * block_len) + col_offset];
-                        detail::axpy_slice(col_ptr, dim_col, weights[m], n_rows);
+                        detail::scale_set_slice_from_f64(
+                            col_ptr, &borrowed_dims_f64[0U](0U, src_col), weights[0U], n_rows
+                        );
+                        for (std::size_t m = 1U; m < weights.size(); ++m)
+                        {
+                            detail::axpy_slice_from_f64(
+                                col_ptr, &borrowed_dims_f64[m](0U, src_col), weights[m], n_rows
+                            );
+                        }
+                    }
+                    else
+                    {
+                        const T* dim0_col = use_borrowed ? &borrowed_dims[0U](0U, src_col) : &blocks[col_offset];
+                        detail::scale_set_slice(col_ptr, dim0_col, weights[0U], n_rows);
+                        for (std::size_t m = 1U; m < weights.size(); ++m)
+                        {
+                            const T* dim_col =
+                                use_borrowed ? &borrowed_dims[m](0U, src_col) : &blocks[(m * block_len) + col_offset];
+                            detail::axpy_slice(col_ptr, dim_col, weights[m], n_rows);
+                        }
                     }
                     slice_fn(col_ptr, n_rows);
                 }
@@ -3631,7 +3727,7 @@ namespace cxxgpr
                     const ArdSquareView ard = make_ard_square_view(store, a->slot_at);
                     auto res = detail::leaf_apply_ard_packed(
                         leaves[a->leaf_idx], cached_ls[a->leaf_idx], ard.packed, n, out, uplo, exp_mode, out_s2,
-                        ard.borrowed
+                        ard.borrowed, ard.borrowed_f64
                     );
                     if (res.has_value())
                     {
@@ -4075,7 +4171,7 @@ namespace cxxgpr
                 const ArdSquareView ard = make_ard_square_view(store, meta.slot_at);
                 return detail::leaf_apply_ard_incremental(
                     kl, cached_ls[leaf_idx], MatrixRef<T>{}, ard.packed, store.rows(), out, uplo, exp_mode,
-                    ard_s2_cache, prev_ls, s2_valid, inc_steps, commit_s2, ard.borrowed
+                    ard_s2_cache, prev_ls, s2_valid, inc_steps, commit_s2, ard.borrowed, ard.borrowed_f64
                 );
             }
             if (meta.kind == LeafKind::Coord && meta.ard_dims > 0U)
@@ -4132,7 +4228,7 @@ namespace cxxgpr
                 const ArdSquareView ard = make_ard_square_view(store, meta.slot_at);
                 return detail::leaf_commit_ard_s2(
                     kl, cached_ls[leaf_idx], MatrixRef<T>{}, ard.packed, store.rows(), ard_s2_cache, prev_ls, s2_valid,
-                    inc_steps, ard.borrowed
+                    inc_steps, ard.borrowed, ard.borrowed_f64
                 );
             }
             if (meta.kind == LeafKind::Coord && meta.ard_dims > 0U)
@@ -4308,14 +4404,14 @@ namespace cxxgpr
             if (const auto* s = std::get_if<SuppliedScalarRef>(&term))
             {
                 const KernelLeaf& kl = leaves[s->leaf_idx];
-                const auto [dist, dist_packed] = scalar_square_view(s->slot_at, ctx.store);
+                const ScalarSquareView sv = scalar_square_view(s->slot_at, ctx.store);
                 const std::span<double> out_slice = ctx.out_grads.subspan(s->param_begin, s->param_count);
                 if (const auto* custom = std::get_if<CustomKernel>(&kl))
                 {
                     for (std::size_t p = 0U; p < s->param_count; ++p)
                     {
                         if (!capture_expected(
-                                custom->template term<T>().grad(dist, ctx.scratch_a, p, Triangle::Lower), ctx.err
+                                custom->template term<T>().grad(sv.dense, ctx.scratch_a, p, Triangle::Lower), ctx.err
                             ))
                         {
                             return false;
@@ -4325,7 +4421,7 @@ namespace cxxgpr
                     if (need_value)
                     {
                         if (!capture_expected(
-                                custom->template term<T>().apply(dist, ctx.scratch_a, Triangle::Lower), ctx.err
+                                custom->template term<T>().apply(sv.dense, ctx.scratch_a, Triangle::Lower), ctx.err
                             ))
                         {
                             return false;
@@ -4339,8 +4435,8 @@ namespace cxxgpr
                     return true;
                 }
                 auto res = detail::leaf_iso_weighted_grads(
-                    kl, MatrixRef<T>{}, dist, weight, ctx.scratch_a, ctx.col_partials, out_slice, need_value, exp_mode,
-                    dist_packed
+                    kl, MatrixRef<T>{}, sv.dense, weight, ctx.scratch_a, ctx.col_partials, out_slice, need_value,
+                    exp_mode, sv.packed, sv.f64
                 );
                 if (!res.has_value())
                 {
@@ -4364,7 +4460,7 @@ namespace cxxgpr
                 }
                 auto res = detail::leaf_ard_weighted_grads(
                     kl, cached_ls[a->leaf_idx], MatrixRef<T>{}, ard.packed, weight, ctx.scratch_a, ctx.col_partials,
-                    out_slice, need_value, exp_mode, precomputed_s2, ard.borrowed
+                    out_slice, need_value, exp_mode, precomputed_s2, ard.borrowed, ard.borrowed_f64
                 );
                 if (!res.has_value())
                 {
@@ -4760,10 +4856,10 @@ namespace cxxgpr
             NestedBuffers<T>& nested
         ) const
         {
-            const auto [dense, packed] = scalar_square_view(slot_at, store);
-            if (!packed.empty())
+            const ScalarSquareView sv = scalar_square_view(slot_at, store);
+            if (!sv.packed.empty())
             {
-                return detail::leaf_apply_dist_packed_rfp(kl, packed, store.rows(), out, exp_mode, false);
+                return detail::leaf_apply_dist_packed_rfp(kl, sv.packed, store.rows(), out, exp_mode, false);
             }
             if (const auto* custom = std::get_if<CustomKernel>(&kl))
             {
@@ -4773,13 +4869,13 @@ namespace cxxgpr
                     return std::unexpected(GprError::workspace_too_small());
                 }
                 auto dense_out = nested.level(0U, n, n);
-                if (auto res = custom->template term<T>().apply(dense, dense_out, Triangle::Lower); !res.has_value())
+                if (auto res = custom->template term<T>().apply(sv.dense, dense_out, Triangle::Lower); !res.has_value())
                 {
                     return res;
                 }
                 return linalg::rfp::dense_lower_to_rfp(dense_out.as_ref(), out);
             }
-            return detail::leaf_apply_dist_rfp(kl, dense, out, exp_mode, false);
+            return detail::leaf_apply_dist_rfp(kl, sv.dense, out, exp_mode, false, sv.f64);
         }
 
         /// @brief Ensures nested RFP scratch depth and stride suffice for level @p level_idx.
@@ -4839,7 +4935,8 @@ namespace cxxgpr
                 }
                 const ArdSquareView ard = make_ard_square_view(store, a->slot_at);
                 auto res = detail::leaf_apply_ard_packed_rfp(
-                    leaves[a->leaf_idx], cached_ls[a->leaf_idx], ard.packed, n, out, exp_mode, out_s2, ard.borrowed
+                    leaves[a->leaf_idx], cached_ls[a->leaf_idx], ard.packed, n, out, exp_mode, out_s2, ard.borrowed,
+                    ard.borrowed_f64
                 );
                 if (res.has_value() && !out_s2.empty())
                 {
@@ -5103,7 +5200,7 @@ namespace cxxgpr
                 const ArdSquareView ard = make_ard_square_view(store, meta.slot_at);
                 return detail::leaf_apply_ard_incremental_rfp(
                     kl, cached_ls[leaf_idx], MatrixRef<T>{}, ard.packed, store.rows(), out, exp_mode, ard_s2_cache,
-                    prev_ls, s2_valid, inc_steps, commit_s2, ard.borrowed
+                    prev_ls, s2_valid, inc_steps, commit_s2, ard.borrowed, ard.borrowed_f64
                 );
             }
             if (meta.kind == LeafKind::Coord && meta.ard_dims > 0U)
@@ -5160,7 +5257,7 @@ namespace cxxgpr
                 const ArdSquareView ard = make_ard_square_view(store, meta.slot_at);
                 return detail::leaf_commit_ard_s2_rfp(
                     kl, cached_ls[leaf_idx], MatrixRef<T>{}, ard.packed, store.rows(), ard_s2_cache, prev_ls, s2_valid,
-                    inc_steps, ard.borrowed
+                    inc_steps, ard.borrowed, ard.borrowed_f64
                 );
             }
             if (meta.kind == LeafKind::Coord && meta.ard_dims > 0U)
@@ -5349,7 +5446,7 @@ namespace cxxgpr
             if (const auto* s = std::get_if<SuppliedScalarRef>(&term))
             {
                 const KernelLeaf& kl = leaves[s->leaf_idx];
-                const auto [dist, dist_packed] = scalar_square_view(s->slot_at, ctx.store);
+                const ScalarSquareView sv = scalar_square_view(s->slot_at, ctx.store);
                 const std::span<double> out_slice = ctx.out_grads.subspan(s->param_begin, s->param_count);
                 if (const auto* custom = std::get_if<CustomKernel>(&kl))
                 {
@@ -5362,7 +5459,7 @@ namespace cxxgpr
                     for (std::size_t p = 0U; p < s->param_count; ++p)
                     {
                         if (!capture_expected(
-                                custom->template term<T>().grad(dist, ctx.custom_dense_scratch, p, Triangle::Lower),
+                                custom->template term<T>().grad(sv.dense, ctx.custom_dense_scratch, p, Triangle::Lower),
                                 ctx.err
                             ))
                         {
@@ -5380,7 +5477,7 @@ namespace cxxgpr
                     if (need_value)
                     {
                         if (!capture_expected(
-                                custom->template term<T>().apply(dist, ctx.custom_dense_scratch, Triangle::Lower),
+                                custom->template term<T>().apply(sv.dense, ctx.custom_dense_scratch, Triangle::Lower),
                                 ctx.err
                             ))
                         {
@@ -5402,8 +5499,8 @@ namespace cxxgpr
                     return true;
                 }
                 auto res = detail::leaf_iso_weighted_grads_rfp(
-                    kl, MatrixRef<T>{}, dist, weight, ctx.scratch_a, ctx.col_partials, out_slice, need_value, exp_mode,
-                    dist_packed
+                    kl, MatrixRef<T>{}, sv.dense, weight, ctx.scratch_a, ctx.col_partials, out_slice, need_value,
+                    exp_mode, sv.packed, sv.f64
                 );
                 if (!res.has_value())
                 {
@@ -5427,7 +5524,7 @@ namespace cxxgpr
                 }
                 auto res = detail::leaf_ard_weighted_grads_rfp(
                     kl, cached_ls[a->leaf_idx], MatrixRef<T>{}, ard.packed, weight, ctx.scratch_a, ctx.col_partials,
-                    out_slice, need_value, exp_mode, precomputed_s2, ard.borrowed
+                    out_slice, need_value, exp_mode, precomputed_s2, ard.borrowed, ard.borrowed_f64
                 );
                 if (!res.has_value())
                 {
@@ -5810,9 +5907,21 @@ namespace cxxgpr
         {
             if (const auto* s = std::get_if<SuppliedScalarRef>(&term))
             {
-                const MatrixRef<T> full_dist = scalar_cross_view(s->slot_at, store);
+                const ScalarCrossView sv = scalar_cross_view(s->slot_at, store);
+                if (sv.f64.data() != nullptr)
+                {
+                    const MatrixRef<double> slice_f64(
+                        &sv.f64(0U, col_begin), store.rows(), col_end - col_begin, sv.f64.col_stride()
+                    );
+                    return capture_expected(
+                        detail::leaf_apply_cross_dist(
+                            leaves[s->leaf_idx], MatrixRef<T>{}, out, exp_mode, false, slice_f64
+                        ),
+                        err
+                    );
+                }
                 const MatrixRef<T> slice(
-                    &full_dist(0U, col_begin), store.rows(), col_end - col_begin, full_dist.col_stride()
+                    &sv.view(0U, col_begin), store.rows(), col_end - col_begin, sv.view.col_stride()
                 );
                 return capture_expected(
                     detail::leaf_apply_cross_dist(leaves[s->leaf_idx], slice, out, exp_mode, false), err
@@ -6090,10 +6199,21 @@ namespace cxxgpr
                     T* col_ptr = &out(0U, c);
                     std::fill_n(col_ptr, c, T{0});
                     const std::size_t len = n - j;
-                    detail::scale_set_slice(col_ptr + c, ard.lower_col_ptr(0U, j, j), weights[0U], len);
-                    for (std::size_t m = 1U; m < weights.size(); ++m)
+                    if (ard.is_borrowed_f64())
                     {
-                        detail::axpy_slice(col_ptr + c, ard.lower_col_ptr(m, j, j), weights[m], len);
+                        detail::scale_set_slice_from_f64(col_ptr + c, &ard.borrowed_f64[0U](j, j), weights[0U], len);
+                        for (std::size_t m = 1U; m < weights.size(); ++m)
+                        {
+                            detail::axpy_slice_from_f64(col_ptr + c, &ard.borrowed_f64[m](j, j), weights[m], len);
+                        }
+                    }
+                    else
+                    {
+                        detail::scale_set_slice(col_ptr + c, ard.lower_col_ptr(0U, j, j), weights[0U], len);
+                        for (std::size_t m = 1U; m < weights.size(); ++m)
+                        {
+                            detail::axpy_slice(col_ptr + c, ard.lower_col_ptr(m, j, j), weights[m], len);
+                        }
                     }
                     col_ptr[c] = T{0};
                     slice_fn(col_ptr + c, len);
@@ -6141,6 +6261,7 @@ namespace cxxgpr
         /// @brief Copies one lower-triangle squared-distance column into `dst_col` and zeros upper corner entries.
         /// @param[in] dense Dense squared-distance view when unpacked.
         /// @param[in] packed Packed lower-triangular squared-distance span when packed.
+        /// @param[in] f64_dense Borrowed double dense view when active on a float store.
         /// @param[in] n Matrix side length.
         /// @param[in] col_begin Starting column index of the active panel.
         /// @param[in] c Local column offset inside `[col_begin, col_end)`.
@@ -6149,6 +6270,7 @@ namespace cxxgpr
         [[nodiscard]] static std::size_t copy_scalar_lower_panel_col(
             MatrixRef<T> dense,
             std::span<const T> packed,
+            MatrixRef<double> f64_dense,
             std::size_t n,
             std::size_t col_begin,
             std::size_t c,
@@ -6163,6 +6285,14 @@ namespace cxxgpr
                 const std::size_t diag_p = packed_lower_index(n, j, j);
                 std::copy_n(packed.data() + diag_p, lower_len, dst_col + c);
             }
+            else if (f64_dense.data() != nullptr)
+            {
+                const double* const src_col = &f64_dense(j, j);
+                for (std::size_t idx = 0U; idx < lower_len; ++idx)
+                {
+                    dst_col[c + idx] = static_cast<T>(src_col[idx]);
+                }
+            }
             else
             {
                 std::copy_n(&dense(j, j), lower_len, dst_col + c);
@@ -6174,6 +6304,7 @@ namespace cxxgpr
         /// @param[in] leaf Compiled kernel leaf variant.
         /// @param[in] dense Dense squared-distance view when unpacked.
         /// @param[in] packed Packed lower-triangular squared-distance span when packed.
+        /// @param[in] f64_dense Borrowed double dense view when active on a float store.
         /// @param[in] col_begin Inclusive starting row and column index.
         /// @param[in] cols_cur Number of columns in `[col_begin, col_end)`.
         /// @param[out] out Destination `(n - col_begin) x cols_cur` panel view.
@@ -6182,6 +6313,7 @@ namespace cxxgpr
             const KernelLeaf& leaf,
             MatrixRef<T> dense,
             std::span<const T> packed,
+            MatrixRef<double> f64_dense,
             std::size_t col_begin,
             std::size_t cols_cur,
             MatrixMut<T> out
@@ -6203,7 +6335,8 @@ namespace cxxgpr
                 {
                     const auto c = static_cast<std::size_t>(c_s);
                     T* const out_col = &out(0U, c);
-                    const std::size_t lower_len = copy_scalar_lower_panel_col(dense, packed, n, col_begin, c, out_col);
+                    const std::size_t lower_len =
+                        copy_scalar_lower_panel_col(dense, packed, f64_dense, n, col_begin, c, out_col);
                     detail::exp_scaled_nonpos_in_place(out_col + c, lower_len, neg_inv_2l2, exp_mode);
                 }
                 return true;
@@ -6220,7 +6353,8 @@ namespace cxxgpr
                 {
                     const auto c = static_cast<std::size_t>(c_s);
                     T* const out_col = &out(0U, c);
-                    const std::size_t lower_len = copy_scalar_lower_panel_col(dense, packed, n, col_begin, c, out_col);
+                    const std::size_t lower_len =
+                        copy_scalar_lower_panel_col(dense, packed, f64_dense, n, col_begin, c, out_col);
                     detail::matern_s2_in_place(out_col + c, lower_len, scale_sq, nu, exp_mode);
                 }
                 return true;
@@ -6266,10 +6400,10 @@ namespace cxxgpr
             const std::size_t cols_cur = ctx.cols_cur;
             if (const auto* s = std::get_if<SuppliedScalarRef>(&term))
             {
-                const auto scalar_view = scalar_square_view(s->slot_at, ctx.store);
-                const MatrixRef<T> dense = scalar_view.first;
-                const std::span<const T> packed = scalar_view.second;
-                if (eval_supplied_scalar_square_fast(leaves[s->leaf_idx], dense, packed, ctx.col_begin, cols_cur, out))
+                const ScalarSquareView sv = scalar_square_view(s->slot_at, ctx.store);
+                if (eval_supplied_scalar_square_fast(
+                        leaves[s->leaf_idx], sv.dense, sv.packed, sv.f64, ctx.col_begin, cols_cur, out
+                    ))
                 {
                     return true;
                 }
@@ -6287,7 +6421,7 @@ namespace cxxgpr
                 {
                     const auto c = static_cast<std::size_t>(c_s);
                     (void)copy_scalar_lower_panel_col(
-                        dense, packed, n, ctx.col_begin, c, ctx.dist_block.data() + (c * rows_cur)
+                        sv.dense, sv.packed, sv.f64, n, ctx.col_begin, c, ctx.dist_block.data() + (c * rows_cur)
                     );
                 }
                 const MatrixRef<T> dist_ref(ctx.dist_block.data(), rows_cur, cols_cur, rows_cur);
@@ -6657,14 +6791,13 @@ namespace cxxgpr
         {
             if (const auto* s = std::get_if<SuppliedScalarRef>(&term))
             {
-                const auto [dist, dist_packed] = scalar_square_view(s->slot_at, store);
-                auto res = !dist_packed.empty()
+                const ScalarSquareView sv = scalar_square_view(s->slot_at, store);
+                auto res = !sv.packed.empty()
                     ? detail::leaf_grad_dist_packed(
-                          leaves[s->leaf_idx], dist_packed, store.rows(), d_k, param_idx - s->param_begin, uplo,
-                          exp_mode
+                          leaves[s->leaf_idx], sv.packed, store.rows(), d_k, param_idx - s->param_begin, uplo, exp_mode
                       )
                     : detail::leaf_grad_dist(
-                          leaves[s->leaf_idx], dist, d_k, param_idx - s->param_begin, uplo, exp_mode
+                          leaves[s->leaf_idx], sv.dense, d_k, param_idx - s->param_begin, uplo, exp_mode, sv.f64
                       );
                 return capture_expected(std::move(res), err);
             }
@@ -6875,15 +7008,15 @@ namespace cxxgpr
         {
             if (const auto* s = std::get_if<SuppliedScalarRef>(&term))
             {
-                const auto [dist, dist_packed] = scalar_square_view(s->slot_at, store);
-                auto res = !dist_packed.empty()
-                    ? detail::leaf_hess_dist_packed(
-                          leaves[s->leaf_idx], dist_packed, store.rows(), d2_k, i - s->param_begin, j - s->param_begin,
-                          uplo, exp_mode
-                      )
-                    : detail::leaf_hess_dist(
-                          leaves[s->leaf_idx], dist, d2_k, i - s->param_begin, j - s->param_begin, uplo, exp_mode
-                      );
+                const ScalarSquareView sv = scalar_square_view(s->slot_at, store);
+                auto res = !sv.packed.empty() ? detail::leaf_hess_dist_packed(
+                                                    leaves[s->leaf_idx], sv.packed, store.rows(), d2_k,
+                                                    i - s->param_begin, j - s->param_begin, uplo, exp_mode
+                                                )
+                                              : detail::leaf_hess_dist(
+                                                    leaves[s->leaf_idx], sv.dense, d2_k, i - s->param_begin,
+                                                    j - s->param_begin, uplo, exp_mode, sv.f64
+                                                );
                 return capture_expected(std::move(res), err);
             }
             if (const auto* a = std::get_if<SuppliedArdRef>(&term))
@@ -8124,9 +8257,11 @@ namespace cxxgpr
             impl.scalar_tables.resize(num_scalar);
             impl.scalar_is_packed.assign(num_scalar, 0U);
             impl.scalar_borrowed.assign(num_scalar, MatrixRef<T>{});
+            impl.scalar_borrowed_f64.assign(num_scalar, MatrixRef<double>{});
             impl.ard_dims.assign(num_ard, 0U);
             impl.ard_data.resize(num_ard);
             impl.ard_borrowed.resize(num_ard);
+            impl.ard_borrowed_f64.resize(num_ard);
             for (auto& table : impl.scalar_tables)
             {
                 table.clear();
@@ -8136,6 +8271,10 @@ namespace cxxgpr
                 table.clear();
             }
             for (auto& views : impl.ard_borrowed)
+            {
+                views.clear();
+            }
+            for (auto& views : impl.ard_borrowed_f64)
             {
                 views.clear();
             }
@@ -8151,12 +8290,23 @@ namespace cxxgpr
                     [&](auto mat)
                 {
                     using SrcT = std::remove_const_t<std::remove_pointer_t<decltype(mat.data())>>;
-                    const bool can_borrow = allow_borrow && !source.tidy_rel_tol_.has_value() && std::same_as<SrcT, T>;
+                    const bool same_borrow = allow_borrow && !source.tidy_rel_tol_.has_value() && std::same_as<SrcT, T>;
+                    const bool f64_borrow = allow_borrow && !source.tidy_rel_tol_.has_value()
+                        && (!std::same_as<SrcT, T>)
+                        && std::same_as<SrcT, double> && (kernel.impl_->scalar_slot_needs_dense[at] == 0U);
+                    const bool can_borrow = same_borrow || f64_borrow;
                     if constexpr (std::same_as<SrcT, T>)
                     {
-                        if (can_borrow)
+                        if (same_borrow)
                         {
                             impl.scalar_borrowed[at] = mat;
+                        }
+                    }
+                    else if constexpr (std::same_as<SrcT, double>)
+                    {
+                        if (f64_borrow)
+                        {
+                            impl.scalar_borrowed_f64[at] = mat;
                         }
                     }
                     if (!can_borrow)
@@ -8197,12 +8347,22 @@ namespace cxxgpr
                     using SrcT = std::remove_const_t<std::remove_pointer_t<decltype(vec[0].data())>>;
                     const std::size_t dims = vec.size();
                     impl.ard_dims[at] = dims;
-                    const bool can_borrow = allow_borrow && !source.tidy_rel_tol_.has_value() && std::same_as<SrcT, T>;
+                    const bool same_borrow = allow_borrow && !source.tidy_rel_tol_.has_value() && std::same_as<SrcT, T>;
+                    const bool f64_borrow = allow_borrow && !source.tidy_rel_tol_.has_value()
+                        && (!std::same_as<SrcT, T>) && std::same_as<SrcT, double>;
+                    const bool can_borrow = same_borrow || f64_borrow;
                     if constexpr (std::same_as<VecMat, MatrixRef<T>>)
                     {
-                        if (can_borrow)
+                        if (same_borrow)
                         {
                             impl.ard_borrowed[at].assign(vec.begin(), vec.end());
+                        }
+                    }
+                    else if constexpr (std::same_as<VecMat, MatrixRef<double>>)
+                    {
+                        if (f64_borrow)
+                        {
+                            impl.ard_borrowed_f64[at].assign(vec.begin(), vec.end());
                         }
                     }
                     if (!can_borrow)
@@ -8427,9 +8587,11 @@ namespace cxxgpr
             impl->scalar_tables.resize(num_scalar);
             impl->scalar_is_packed.assign(num_scalar, 0U);
             impl->scalar_borrowed.assign(num_scalar, MatrixRef<double>{});
+            impl->scalar_borrowed_f64.assign(num_scalar, MatrixRef<double>{});
             impl->ard_dims = src.ard_dims;
             impl->ard_data.resize(num_ard);
             impl->ard_borrowed.resize(num_ard);
+            impl->ard_borrowed_f64.resize(num_ard);
 
             for (std::size_t at = 0U; at < num_scalar; ++at)
             {
@@ -8437,35 +8599,47 @@ namespace cxxgpr
                     && (kernel64.impl_->scalar_slot_needs_dense[at] == 0U);
                 impl->scalar_is_packed[at] = want_packed ? 1U : 0U;
                 auto& dst_tbl = impl->scalar_tables[at];
+                const bool has_borrow_f64 =
+                    (at < src.scalar_borrowed_f64.size()) && (src.scalar_borrowed_f64[at].data() != nullptr);
                 const bool has_borrow =
                     (at < src.scalar_borrowed.size()) && (src.scalar_borrowed[at].data() != nullptr);
                 const bool src_packed = (at < src.scalar_is_packed.size()) && (src.scalar_is_packed[at] != 0U);
 
-                if (has_borrow)
+                if (has_borrow_f64 || has_borrow)
                 {
-                    const auto view = src.scalar_borrowed[at];
-                    if (want_packed)
+                    auto copy_view = [&](auto view)
                     {
-                        dst_tbl.resize(packed_len(n).value_or(0U));
-                        for (std::size_t j = 0U; j < n; ++j)
+                        if (want_packed)
                         {
-                            const std::size_t dp = packed_lower_index(n, j, j);
-                            for (std::size_t i = j; i < n; ++i)
+                            dst_tbl.resize(packed_len(n).value_or(0U));
+                            for (std::size_t j = 0U; j < n; ++j)
                             {
-                                dst_tbl[dp + (i - j)] = static_cast<double>(view(i, j));
+                                const std::size_t dp = packed_lower_index(n, j, j);
+                                for (std::size_t i = j; i < n; ++i)
+                                {
+                                    dst_tbl[dp + (i - j)] = static_cast<double>(view(i, j));
+                                }
                             }
                         }
+                        else
+                        {
+                            dst_tbl.resize(n * cols);
+                            for (std::size_t j = 0U; j < cols; ++j)
+                            {
+                                for (std::size_t i = 0U; i < n; ++i)
+                                {
+                                    dst_tbl[(j * n) + i] = static_cast<double>(view(i, j));
+                                }
+                            }
+                        }
+                    };
+                    if (has_borrow_f64)
+                    {
+                        copy_view(src.scalar_borrowed_f64[at]);
                     }
                     else
                     {
-                        dst_tbl.resize(n * cols);
-                        for (std::size_t j = 0U; j < cols; ++j)
-                        {
-                            for (std::size_t i = 0U; i < n; ++i)
-                            {
-                                dst_tbl[(j * n) + i] = static_cast<double>(view(i, j));
-                            }
-                        }
+                        copy_view(src.scalar_borrowed[at]);
                     }
                 }
                 else if (src_packed)
@@ -8524,13 +8698,13 @@ namespace cxxgpr
             for (std::size_t at = 0U; at < num_ard; ++at)
             {
                 auto& dst_ard = impl->ard_data[at];
-                if (at < src.ard_borrowed.size() && !src.ard_borrowed[at].empty())
+                auto copy_ard_borrowed = [&](const auto& views)
                 {
                     if (src.square)
                     {
                         const std::size_t per_dim = packed_len(n).value_or(0U);
-                        dst_ard.reserve(per_dim * src.ard_borrowed[at].size());
-                        for (const auto& blk : src.ard_borrowed[at])
+                        dst_ard.reserve(per_dim * views.size());
+                        for (const auto& blk : views)
                         {
                             for (std::size_t j = 0U; j < n; ++j)
                             {
@@ -8544,8 +8718,8 @@ namespace cxxgpr
                     else
                     {
                         const std::size_t blk_len = n * cols;
-                        dst_ard.reserve(blk_len * src.ard_borrowed[at].size());
-                        for (const auto& blk : src.ard_borrowed[at])
+                        dst_ard.reserve(blk_len * views.size());
+                        for (const auto& blk : views)
                         {
                             for (std::size_t j = 0U; j < cols; ++j)
                             {
@@ -8556,6 +8730,14 @@ namespace cxxgpr
                             }
                         }
                     }
+                };
+                if (at < src.ard_borrowed_f64.size() && !src.ard_borrowed_f64[at].empty())
+                {
+                    copy_ard_borrowed(src.ard_borrowed_f64[at]);
+                }
+                else if (at < src.ard_borrowed.size() && !src.ard_borrowed[at].empty())
+                {
+                    copy_ard_borrowed(src.ard_borrowed[at]);
                 }
                 else
                 {
@@ -9323,18 +9505,33 @@ namespace cxxgpr
             impl.scalar_tables.resize(num_scalar);
             impl.scalar_is_packed.assign(num_scalar, 0U);
             impl.scalar_borrowed.assign(num_scalar, MatrixRef<double>{});
+            impl.scalar_borrowed_f64.assign(num_scalar, MatrixRef<double>{});
             impl.ard_dims = src.ard_dims;
             impl.ard_data.resize(num_ard);
             impl.ard_borrowed.resize(num_ard);
+            impl.ard_borrowed_f64.resize(num_ard);
 
             const std::size_t blk_len = n * cols;
             for (std::size_t at = 0U; at < num_scalar; ++at)
             {
                 auto& dst_tbl = impl.scalar_tables[at];
                 dst_tbl.resize(blk_len);
+                const bool has_borrow_f64 =
+                    (at < src.scalar_borrowed_f64.size()) && (src.scalar_borrowed_f64[at].data() != nullptr);
                 const bool has_borrow =
                     (at < src.scalar_borrowed.size()) && (src.scalar_borrowed[at].data() != nullptr);
-                if (has_borrow)
+                if (has_borrow_f64)
+                {
+                    const auto view = src.scalar_borrowed_f64[at];
+                    for (std::size_t j = 0U; j < cols; ++j)
+                    {
+                        for (std::size_t i = 0U; i < n; ++i)
+                        {
+                            dst_tbl[(j * n) + i] = view(i, j);
+                        }
+                    }
+                }
+                else if (has_borrow)
                 {
                     const auto view = src.scalar_borrowed[at];
                     for (std::size_t j = 0U; j < cols; ++j)
@@ -9358,14 +9555,15 @@ namespace cxxgpr
             for (std::size_t at = 0U; at < num_ard; ++at)
             {
                 impl.ard_borrowed[at].clear();
+                impl.ard_borrowed_f64[at].clear();
                 auto& dst_ard = impl.ard_data[at];
-                if (at < src.ard_borrowed.size() && !src.ard_borrowed[at].empty())
+                auto copy_ard_cross = [&](const auto& views)
                 {
-                    const std::size_t dims_count = src.ard_borrowed[at].size();
+                    const std::size_t dims_count = views.size();
                     dst_ard.resize(dims_count * blk_len);
                     for (std::size_t m_idx = 0U; m_idx < dims_count; ++m_idx)
                     {
-                        const auto& blk = src.ard_borrowed[at][m_idx];
+                        const auto& blk = views[m_idx];
                         double* dst_slice = dst_ard.data() + (m_idx * blk_len);
                         for (std::size_t j = 0U; j < cols; ++j)
                         {
@@ -9375,6 +9573,14 @@ namespace cxxgpr
                             }
                         }
                     }
+                };
+                if (at < src.ard_borrowed_f64.size() && !src.ard_borrowed_f64[at].empty())
+                {
+                    copy_ard_cross(src.ard_borrowed_f64[at]);
+                }
+                else if (at < src.ard_borrowed.size() && !src.ard_borrowed[at].empty())
+                {
+                    copy_ard_cross(src.ard_borrowed[at]);
                 }
                 else
                 {
@@ -10111,21 +10317,29 @@ namespace cxxgpr
             {
                 if (slot.ard_dims.has_value())
                 {
-                    if (slot.at < impl.ard_borrowed.size() && !impl.ard_borrowed[slot.at].empty())
+                    auto export_ard_views = [&](const auto& views)
                     {
                         std::vector<T> packed_ard;
-                        packed_ard.reserve(per_blk * impl.ard_borrowed[slot.at].size());
-                        for (const auto& view : impl.ard_borrowed[slot.at])
+                        packed_ard.reserve(per_blk * views.size());
+                        for (const auto& view : views)
                         {
                             for (std::size_t j = 0U; j < n; ++j)
                             {
                                 for (std::size_t i = j; i < n; ++i)
                                 {
-                                    packed_ard.push_back(view(i, j));
+                                    packed_ard.push_back(static_cast<T>(view(i, j)));
                                 }
                             }
                         }
                         out.push_back(std::move(packed_ard));
+                    };
+                    if (slot.at < impl.ard_borrowed_f64.size() && !impl.ard_borrowed_f64[slot.at].empty())
+                    {
+                        export_ard_views(impl.ard_borrowed_f64[slot.at]);
+                    }
+                    else if (slot.at < impl.ard_borrowed.size() && !impl.ard_borrowed[slot.at].empty())
+                    {
+                        export_ard_views(impl.ard_borrowed[slot.at]);
                     }
                     else
                     {
@@ -10140,7 +10354,18 @@ namespace cxxgpr
                 }
                 std::vector<T> packed_table(per_blk);
                 std::size_t pos = 0;
-                if (slot.at < impl.scalar_borrowed.size() && impl.scalar_borrowed[slot.at].data() != nullptr)
+                if (slot.at < impl.scalar_borrowed_f64.size() && impl.scalar_borrowed_f64[slot.at].data() != nullptr)
+                {
+                    const auto view = impl.scalar_borrowed_f64[slot.at];
+                    for (std::size_t j = 0; j < n; ++j)
+                    {
+                        for (std::size_t i = j; i < n; ++i)
+                        {
+                            packed_table[pos++] = static_cast<T>(view(i, j));
+                        }
+                    }
+                }
+                else if (slot.at < impl.scalar_borrowed.size() && impl.scalar_borrowed[slot.at].data() != nullptr)
                 {
                     const auto view = impl.scalar_borrowed[slot.at];
                     for (std::size_t j = 0; j < n; ++j)

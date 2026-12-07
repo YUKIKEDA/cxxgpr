@@ -3429,4 +3429,144 @@ namespace
         }
     }
 
+    /// @brief Verifies MixedPrecision F64 fallback checkpoints emit F64 l tensor, mmap directly on load, and
+    /// preserve exact inference and into_fitted() detachment.
+    TEST(PersistModelsTest, MixedPrecisionF64FallbackRoundTripMmapAndIntoFitted)
+    {
+        // Spec: FMT-04, FMT-05, FMT-07, DES-05, DES-21
+        constexpr std::size_t n = 64U;
+        constexpr std::size_t m = 12U;
+        std::vector<double> x(n);
+        std::vector<double> y(n);
+        for (std::size_t i = 0U; i < n; ++i)
+        {
+            const double xi = static_cast<double>(i) / static_cast<double>(n - 1U);
+            x[i] = xi;
+            y[i] = std::sin(6.283185307179586 * xi) + (0.25 * std::cos(12.566370614359172 * xi));
+        }
+        std::vector<double> xq(m);
+        for (std::size_t j = 0U; j < m; ++j)
+        {
+            xq[j] = (static_cast<double>(j) + 0.35) / static_cast<double>(m);
+        }
+        const cxxgpr::MatrixRef<double> x_ref(x.data(), n, 1U, n);
+        const cxxgpr::MatrixRef<double> xq_ref(xq.data(), m, 1U, m);
+
+        auto lik = cxxgpr::GaussianLikelihood::create(1e-4)
+                       .value()
+                       .with_bounds(cxxgpr::Interval::create(1e-20, 1e5).value())
+                       .value();
+        ASSERT_TRUE(lik.set_params(std::array<double, 1>{std::log(1e-10)}).has_value());
+        const auto spec = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.25).value());
+        const auto zero_jitter = cxxgpr::JitterPolicy::fixed(0.0).value();
+
+        const auto check_roundtrip =
+            [&](const auto& fit, auto tag_type, const std::string& tag, cxxgpr::MatrixRef<double> q_ref)
+        {
+            using P = std::decay_t<decltype(tag_type)>;
+            const std::size_t order = fit.n_train();
+            ASSERT_TRUE(fit.uses_f64_factor()) << tag;
+
+            const auto orig_pred = fit.predict(q_ref);
+            const auto orig_cov = fit.predict_covariance(q_ref);
+            const auto orig_draws = fit.sample(q_ref, 3U, 42U);
+            const auto orig_loo = fit.loo_predict();
+            ASSERT_TRUE(orig_pred.has_value());
+            ASSERT_TRUE(orig_cov.has_value());
+            ASSERT_TRUE(orig_draws.has_value());
+            ASSERT_TRUE(orig_loo.has_value());
+
+            const TempDirGuard dir("mp_f64_fallback_" + tag);
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(fit, dir.path).has_value());
+
+            const std::string st = read_file_bytes(dir.path / "model.safetensors");
+            const std::size_t l_pos = st.find(R"("l":{)");
+            ASSERT_NE(l_pos, std::string::npos);
+            const std::size_t close_brace = st.find('}', l_pos);
+            ASSERT_NE(close_brace, std::string::npos);
+            EXPECT_NE(st.substr(l_pos, close_brace - l_pos).find(R"("dtype":"F64")"), std::string::npos) << tag;
+
+            std::optional<cxxgpr::persist::LoadedGpr> loaded_opt;
+            {
+                auto loaded = cxxgpr::persist::LoadedGpr::load(dir.path);
+                ASSERT_TRUE(loaded.has_value()) << tag << ": " << loaded.error().message();
+                EXPECT_TRUE(loaded->has_factor()) << tag;
+                EXPECT_TRUE(loaded->has_mmap_factor()) << tag;
+
+                const auto ld_pred = loaded->predict(q_ref);
+                const auto ld_cov = loaded->predict_covariance(q_ref);
+                const auto ld_draws = loaded->sample(q_ref, 3U, 42U);
+                const auto ld_loo = loaded->loo_predict();
+                ASSERT_TRUE(ld_pred.has_value());
+                ASSERT_TRUE(ld_cov.has_value());
+                ASSERT_TRUE(ld_draws.has_value());
+                ASSERT_TRUE(ld_loo.has_value());
+                EXPECT_EQ(*ld_pred, *orig_pred);
+                EXPECT_EQ(*ld_cov, *orig_cov);
+                EXPECT_EQ(*ld_draws, *orig_draws);
+                EXPECT_EQ(*ld_loo, *orig_loo);
+
+                loaded_opt.emplace(std::move(*loaded));
+            }
+
+            const auto extracted = loaded_opt->template into_fitted<cxxgpr::optimizer::Fixed, P>();
+            ASSERT_TRUE(extracted.has_value()) << tag << ": " << extracted.error().message();
+            EXPECT_TRUE(extracted->uses_f64_factor()) << tag;
+            EXPECT_EQ(extracted->l_factor().order(), 0U);
+            EXPECT_EQ(extracted->l_factor_f64().order(), order);
+
+            // Detach mmap handle and verify standalone FittedGpr survives directory deletion.
+            loaded_opt.reset();
+            std::error_code ec;
+            std::filesystem::remove_all(dir.path, ec);
+            EXPECT_FALSE(ec);
+
+            const auto ext_pred = extracted->predict(q_ref);
+            ASSERT_TRUE(ext_pred.has_value());
+            EXPECT_EQ(*ext_pred, *orig_pred);
+        };
+
+        const auto fit_reev =
+            cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                .with_likelihood(lik)
+                .with_jitter(zero_jitter)
+                .factor(x_ref, y);
+        ASSERT_TRUE(fit_reev.has_value()) << fit_reev.error().message();
+        check_roundtrip(*fit_reev, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>{}, "reeval", xq_ref);
+
+        // PromoteStorage triggers fallback via RejectedByAccept when float input quantization misses exact kernel.
+        {
+            constexpr std::size_t n_ps = 64U;
+            constexpr std::size_t d_ps = 2U;
+            constexpr std::size_t m_ps = 10U;
+            std::vector<double> x_ps(n_ps * d_ps);
+            std::vector<double> y_ps(n_ps);
+            std::vector<double> xq_ps(m_ps * d_ps);
+            cxxgpr::Xoshiro256PlusPlus rng(23);
+            for (double& v : x_ps)
+            {
+                v = 1000.0 + rng.unit();
+            }
+            for (std::size_t i = 0U; i < n_ps; ++i)
+            {
+                y_ps[i] = std::sin(3.0 * (x_ps[i] - 1000.0)) + (x_ps[n_ps + i] - 1000.0) + (0.05 * rng.unit_normal());
+            }
+            for (double& v : xq_ps)
+            {
+                v = 1000.0 + rng.unit();
+            }
+            const auto ps_kernel = cxxgpr::KernelSpec(cxxgpr::ConstantKernel::create(1.0).value())
+                * cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.05).value());
+            const cxxgpr::MatrixRef<double> x_ps_ref(x_ps.data(), n_ps, d_ps, n_ps);
+            const cxxgpr::MatrixRef<double> xq_ps_ref(xq_ps.data(), m_ps, d_ps, m_ps);
+
+            const auto fit_ps =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>(ps_kernel)
+                    .with_noise_variance(1e-2)
+                    ->factor(x_ps_ref, y_ps);
+            ASSERT_TRUE(fit_ps.has_value()) << fit_ps.error().message();
+            check_roundtrip(*fit_ps, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>{}, "promote", xq_ps_ref);
+        }
+    }
+
 }  // namespace

@@ -242,7 +242,7 @@ The writer pads the header so that $8 + H$ is a multiple of 8, and starts every 
 |---|---|---|---|---|
 | `x` | `[n, d]` | `F64` | always (omitted for a distance-only model, where $d = 0$) | training inputs before the input transform |
 | `y` | `[n]` | `F64` | always | training targets before the target transform |
-| `l` | `[n(n+1)/2]` (`"rfp"`) or `[n, n]` (legacy `"dense"`) | `double`: `F64`; `single`, `mixed`: `F32` | `has_factor` is `true` | lower-triangular Cholesky factor $L$ of $K + (\sigma_n^2 + j) I$: 1D normal lower RFP (`TRANSR='N'`, `UPLO='L'`) under `"rfp"`, or zero-upper-filled column-major matrix under `"dense"` |
+| `l` | `[n(n+1)/2]` (`"rfp"`) or `[n, n]` (legacy `"dense"`) | `double`: `F64`; `single`: `F32`; `mixed`: `F32` (or `F64` on fallback) | `has_factor` is `true` | lower-triangular Cholesky factor $L$ of $K + (\sigma_n^2 + j) I$: 1D normal lower RFP (`TRANSR='N'`, `UPLO='L'`) under `"rfp"`, or zero-upper-filled column-major matrix under `"dense"` |
 | `alpha` | `[n]` | `single`: `F32`; `double`, `mixed`: `F64` | `has_factor` is `true` | weights $\alpha = (K + (\sigma_n^2 + j) I)^{-1}\mathbf{y}'$ in transformed target space, where $j$ is `factor_jitter` |
 | `d2.<k>` | scalar slot: `[n(n+1)/2]`; ARD slot: `[dims, n(n+1)/2]` | `double`: `F64`; `single`, `mixed`: `F32` | supplied-distance models, one per slot $k$ | the lower triangle of the validated training distances of slot $k$ (see below) |
 
@@ -263,7 +263,7 @@ A model with six training points and one feature, saved with `save_with_factor` 
 }
 ```
 
-In a `"mixed"` model the same header lists `l` as `F32` (`data_offsets` spanning $2 n(n+1)$ bytes) and `alpha` as `F64`.
+In a non-fallback `"mixed"` model the same header lists `l` as `F32` (`data_offsets` spanning $2 n(n+1)$ bytes) and `alpha` as `F64`; when a `"mixed"` fit retains an `F64` fallback factor (`uses_f64_factor() == true`), `l` is emitted as `F64`.
 
 ### Reading with Python
 
@@ -308,7 +308,7 @@ def read_safetensors(path):
 9. Custom nodes are looked up in the registry. An unknown `persist_id`: `PersistErrorKind::UnregisteredId`.
 10. If `has_factor` is `false`, the factorization is recomputed from the stored data and hyperparameters. Failure: `GprErrorCode::CholeskyFailed`.
 
-With `has_factor == true`, the loader uses `l` and `alpha` as stored and does not refactor. For `double` precision with `factor_layout: "rfp"` it binds `l` directly to a read-only memory map; legacy `"dense"` checkpoints pack `l` into owned RFP memory, and every other `l` is copied into memory.
+With `has_factor == true`, the loader uses `l` and `alpha` as stored and does not refactor. Whenever `l` is `F64` with `factor_layout: "rfp"` (`double` precision, or a `mixed` model saved from an `F64` fallback), the loader binds `l` directly to a read-only memory map; legacy `"dense"` checkpoints pack `l` into owned RFP memory, and `F32` factors are copied into memory.
 
 ## Errors
 

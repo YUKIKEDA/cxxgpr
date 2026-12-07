@@ -323,7 +323,8 @@ namespace cxxgpr::detail
         /// @brief Validates dimensions and optional finiteness of a square squared-distance matrix and output view.
         /// @details Enforces empty-input, squareness, shape-match, and optional active-triangle finiteness checks in
         /// deterministic order before leaf evaluation.
-        /// @tparam T Storage floating-point scalar type.
+        /// @tparam DistT Distance scalar type (`double` or `float`).
+        /// @tparam OutT Target matrix floating-point scalar type (`double` or `float`).
         /// @param[in] dist Input squared Euclidean distance matrix.
         /// @param[in] out Target output matrix view.
         /// @param[in] uplo Triangle of `dist` and `out` that will be read and written.
@@ -332,9 +333,9 @@ namespace cxxgpr::detail
         /// @retval GprErrorCode::EmptyInput If `dist` has zero rows or columns.
         /// @retval GprErrorCode::LengthMismatch If `dist` is non-square or `out` has a different shape.
         /// @retval GprErrorCode::NonFiniteInput If `validate_entries` is true and an active entry is non-finite.
-        template <KernelScalarConcept T>
+        template <typename DistT, KernelScalarConcept OutT>
         [[nodiscard]] std::expected<void, GprError> validate_square_dist(
-            MatrixRef<T> dist, MatrixMut<T> out, Triangle uplo, bool validate_entries = true
+            MatrixRef<DistT> dist, MatrixMut<OutT> out, Triangle uplo, bool validate_entries = true
         )
         {
             // Enforce deterministic validation order: empty -> squareness -> output shape -> finiteness.
@@ -383,10 +384,12 @@ namespace cxxgpr::detail
         /// @tparam T Storage floating-point scalar type.
         template <KernelScalarConcept T> struct SquareDistView
         {
-            /// @brief Dense column-major square view when `packed` is empty.
+            /// @brief Dense column-major square view when `packed` and `dense_f64` are empty.
             MatrixRef<T> dense{};
             /// @brief Packed lower-triangular scalar span when non-empty.
             std::span<const T> packed{};
+            /// @brief Borrowed double column-major square view narrowed on the fly when non-empty.
+            MatrixRef<double> dense_f64;
             /// @brief Square matrix order `n`.
             std::size_t n{0U};
 
@@ -402,6 +405,10 @@ namespace cxxgpr::detail
             {
                 if (!is_packed())
                 {
+                    if (!dense_f64.is_empty())
+                    {
+                        return static_cast<T>(dense_f64(row, col));
+                    }
                     return dense(row, col);
                 }
                 if (row < col)
@@ -421,6 +428,15 @@ namespace cxxgpr::detail
                 const std::size_t len = row_end - row_begin;
                 if (!is_packed())
                 {
+                    if (!dense_f64.is_empty())
+                    {
+                        const double* src = &dense_f64(row_begin, col);
+                        for (std::size_t k = 0U; k < len; ++k)
+                        {
+                            dst[k] = static_cast<T>(src[k]);
+                        }
+                        return;
+                    }
                     std::copy_n(&dense(row_begin, col), len, dst);
                     return;
                 }
@@ -476,7 +492,8 @@ namespace cxxgpr::detail
         /// output view.
         /// @details Checks non-emptiness, exact shape agreement with `out`, and optional finiteness of all entries in
         /// `dist`.
-        /// @tparam T Storage floating-point scalar type.
+        /// @tparam DistT Distance scalar type (`double` or `float`).
+        /// @tparam OutT Target matrix floating-point scalar type (`double` or `float`).
         /// @param[in] dist Input rectangular squared-distance matrix.
         /// @param[in] out Target cross-covariance output matrix view.
         /// @param[in] validate_entries When true, verifies all entries of `dist` are finite.
@@ -484,9 +501,9 @@ namespace cxxgpr::detail
         /// @retval GprErrorCode::EmptyInput If `dist` has zero rows or columns.
         /// @retval GprErrorCode::LengthMismatch If `out` shape differs from `dist`.
         /// @retval GprErrorCode::NonFiniteInput If `validate_entries` is true and any entry of `dist` is non-finite.
-        template <KernelScalarConcept T>
+        template <typename DistT, KernelScalarConcept OutT>
         [[nodiscard]] std::expected<void, GprError> validate_cross_dist(
-            MatrixRef<T> dist, MatrixMut<T> out, bool validate_entries = true
+            MatrixRef<DistT> dist, MatrixMut<OutT> out, bool validate_entries = true
         )
         {
             // Check empty input and shape match before scanning every matrix entry for finiteness.
@@ -1303,7 +1320,7 @@ namespace cxxgpr::detail
                 }
                 else if constexpr (std::is_same_v<LeafT, CustomKernel>)
                 {
-                    if (dist_view.is_packed())
+                    if (dist_view.is_packed() || !dist_view.dense_f64.is_empty())
                     {
                         return std::unexpected(
                             GprError::unsupported_kernel_operation("CustomKernel requires dense distance matrix")
@@ -1333,6 +1350,7 @@ namespace cxxgpr::detail
         /// @param[in] uplo Active matrix triangle to fill.
         /// @param[in] exp_mode Exponential evaluation backend.
         /// @param[in] validate_entries When true, verifies active entries of `dist` are finite.
+        /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
         /// @return Empty expected on success, or validation/operation error.
         /// @retval GprErrorCode::UnsupportedKernelOperation If `leaf` requires point coordinates.
         template <KernelScalarConcept T>
@@ -1342,9 +1360,20 @@ namespace cxxgpr::detail
             MatrixMut<T> out,
             Triangle uplo,
             KernelExp exp_mode,
-            bool validate_entries
+            bool validate_entries,
+            MatrixRef<double> dist_f64 = {}
         )
         {
+            if (!dist_f64.is_empty())
+            {
+                if (auto v = validate_square_dist(dist_f64, out, uplo, validate_entries); !v.has_value())
+                {
+                    return v;
+                }
+                return eval_leaf_dist_view(
+                    leaf, SquareDistView<T>{.dense_f64 = dist_f64, .n = dist_f64.rows()}, out, uplo, exp_mode
+                );
+            }
             if (auto v = validate_square_dist(dist, out, uplo, validate_entries); !v.has_value())
             {
                 return v;
@@ -1597,18 +1626,48 @@ namespace cxxgpr::detail
         /// @param[out] out Target cross-covariance matrix of shape `(n1, n2)`.
         /// @param[in] exp_mode Exponential evaluation backend.
         /// @param[in] validate_entries When true, verifies all entries of `dist` are finite before evaluation.
+        /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
         /// @return Empty expected on success, or validation/operation error.
         /// @retval GprErrorCode::UnsupportedKernelOperation If `leaf` requires point coordinates.
         template <KernelScalarConcept T>
         [[nodiscard]] std::expected<void, GprError> eval_leaf_cross_dist(
-            const KernelLeaf& leaf, MatrixRef<T> dist, MatrixMut<T> out, KernelExp exp_mode, bool validate_entries
+            const KernelLeaf& leaf,
+            MatrixRef<T> dist,
+            MatrixMut<T> out,
+            KernelExp exp_mode,
+            bool validate_entries,
+            MatrixRef<double> dist_f64 = {}
         )
         {
+            const bool use_f64 = !dist_f64.is_empty();
             // Validate rectangular cross distance matrix and output shape.
-            if (auto v = validate_cross_dist(dist, out, validate_entries); !v.has_value())
+            if (use_f64)
+            {
+                if (auto v = validate_cross_dist(dist_f64, out, validate_entries); !v.has_value())
+                {
+                    return v;
+                }
+            }
+            else if (auto v = validate_cross_dist(dist, out, validate_entries); !v.has_value())
             {
                 return v;
             }
+            const std::size_t n_rows = use_f64 ? dist_f64.rows() : dist.rows();
+            const std::size_t n_cols = use_f64 ? dist_f64.cols() : dist.cols();
+            auto copy_cross_col = [&](std::size_t col) noexcept
+            {
+                T* const dst = &out(0U, col);
+                if (use_f64)
+                {
+                    const double* const src = &dist_f64(0U, col);
+                    for (std::size_t r = 0U; r < n_rows; ++r)
+                    {
+                        dst[r] = static_cast<T>(src[r]);
+                    }
+                    return;
+                }
+                std::copy_n(&dist(0U, col), n_rows, dst);
+            };
             return std::visit(
                 [&](const auto& k) -> std::expected<void, GprError>
             {
@@ -1617,15 +1676,14 @@ namespace cxxgpr::detail
                 {
                     const T ell = static_cast<T>(k.lengthscale());
                     const T neg_inv_2l2 = -T{1} / (T{2} * ell * ell);
-                    const std::size_t n_rows = dist.rows();
-                    const auto cols_s = static_cast<std::ptrdiff_t>(dist.cols());
+                    const auto cols_s = static_cast<std::ptrdiff_t>(n_cols);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if ((n_rows * dist.cols()) >= 65536U)
+#    pragma omp parallel for schedule(static) if ((n_rows * n_cols) >= 65536U)
 #endif
                     for (std::ptrdiff_t col_s = 0; col_s < cols_s; ++col_s)
                     {
                         const auto col = static_cast<std::size_t>(col_s);
-                        std::copy_n(&dist(0U, col), n_rows, &out(0U, col));
+                        copy_cross_col(col);
                         detail::exp_scaled_nonpos_in_place(&out(0U, col), n_rows, neg_inv_2l2, exp_mode);
                     }
                     return {};
@@ -1634,15 +1692,14 @@ namespace cxxgpr::detail
                 {
                     const T scale_sq = matern_scale_sq<T>(k.nu()) / static_cast<T>(k.lengthscale() * k.lengthscale());
                     const MaternNu nu = k.nu();
-                    const std::size_t n_rows = dist.rows();
-                    const auto cols_s = static_cast<std::ptrdiff_t>(dist.cols());
+                    const auto cols_s = static_cast<std::ptrdiff_t>(n_cols);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if ((n_rows * dist.cols()) >= 65536U)
+#    pragma omp parallel for schedule(static) if ((n_rows * n_cols) >= 65536U)
 #endif
                     for (std::ptrdiff_t col_s = 0; col_s < cols_s; ++col_s)
                     {
                         const auto col = static_cast<std::size_t>(col_s);
-                        std::copy_n(&dist(0U, col), n_rows, &out(0U, col));
+                        copy_cross_col(col);
                         detail::matern_s2_in_place(&out(0U, col), n_rows, scale_sq, nu, exp_mode);
                     }
                     return {};
@@ -1653,15 +1710,14 @@ namespace cxxgpr::detail
                     const T period = static_cast<T>(k.period());
                     const T neg_coeff = -T{2} / (ell * ell);
                     const T pi_p = std::numbers::pi_v<T> / period;
-                    const std::size_t n_rows = dist.rows();
-                    const auto cols_s = static_cast<std::ptrdiff_t>(dist.cols());
+                    const auto cols_s = static_cast<std::ptrdiff_t>(n_cols);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if ((n_rows * dist.cols()) >= 65536U)
+#    pragma omp parallel for schedule(static) if ((n_rows * n_cols) >= 65536U)
 #endif
                     for (std::ptrdiff_t col_s = 0; col_s < cols_s; ++col_s)
                     {
                         const auto col = static_cast<std::size_t>(col_s);
-                        std::copy_n(&dist(0U, col), n_rows, &out(0U, col));
+                        copy_cross_col(col);
                         transform_periodic_d2_slice_in_place(&out(0U, col), n_rows, neg_coeff, pi_p, exp_mode);
                     }
                     return {};
@@ -1671,15 +1727,14 @@ namespace cxxgpr::detail
                     const T ell = static_cast<T>(k.lengthscale());
                     const T alpha = static_cast<T>(k.alpha());
                     const T w_scale = T{1} / (T{2} * alpha * ell * ell);
-                    const std::size_t n_rows = dist.rows();
-                    const auto cols_s = static_cast<std::ptrdiff_t>(dist.cols());
+                    const auto cols_s = static_cast<std::ptrdiff_t>(n_cols);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if ((n_rows * dist.cols()) >= 65536U)
+#    pragma omp parallel for schedule(static) if ((n_rows * n_cols) >= 65536U)
 #endif
                     for (std::ptrdiff_t col_s = 0; col_s < cols_s; ++col_s)
                     {
                         const auto col = static_cast<std::size_t>(col_s);
-                        std::copy_n(&dist(0U, col), n_rows, &out(0U, col));
+                        copy_cross_col(col);
                         transform_rq_slice_in_place(&out(0U, col), n_rows, w_scale, alpha, exp_mode);
                     }
                     return {};
@@ -1687,17 +1742,25 @@ namespace cxxgpr::detail
                 else if constexpr (std::is_same_v<LeafT, ConstantKernel>)
                 {
                     const T c = static_cast<T>(k.constant());
-                    write_cross_dist(dist, out, [c](T, std::size_t, std::size_t) { return c; });
+                    const MatrixRef<T> shape_ref = use_f64 ? out.as_ref() : dist;
+                    write_cross_dist(shape_ref, out, [c](T, std::size_t, std::size_t) { return c; });
                     return {};
                 }
                 else if constexpr (std::is_same_v<LeafT, WhiteKernel>)
                 {
                     // Cross-covariance between distinct training and query observations has zero white noise.
-                    write_cross_dist(dist, out, [](T, std::size_t, std::size_t) { return T{0}; });
+                    const MatrixRef<T> shape_ref = use_f64 ? out.as_ref() : dist;
+                    write_cross_dist(shape_ref, out, [](T, std::size_t, std::size_t) { return T{0}; });
                     return {};
                 }
                 else if constexpr (std::is_same_v<LeafT, CustomKernel>)
                 {
+                    if (use_f64)
+                    {
+                        return std::unexpected(
+                            GprError::unsupported_kernel_operation("CustomKernel requires storage-precision distances")
+                        );
+                    }
                     return k.template term<T>().apply_cross(dist, out);
                 }
                 else
@@ -2363,6 +2426,7 @@ namespace cxxgpr::detail
     /// @param[in] uplo Active matrix triangle to fill.
     /// @param[in] exp_mode Exponential evaluation backend.
     /// @param[in] validate_entries When true, checks that active entries of `dist` are finite.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return Empty expected on success, or validation/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_apply_dist(
@@ -2371,10 +2435,11 @@ namespace cxxgpr::detail
         MatrixMut<T> out,
         Triangle uplo,
         KernelExp exp_mode,
-        bool validate_entries
+        bool validate_entries,
+        MatrixRef<double> dist_f64
     )
     {
-        return eval_leaf_dist(leaf, dist, out, uplo, exp_mode, validate_entries);
+        return eval_leaf_dist(leaf, dist, out, uplo, exp_mode, validate_entries, dist_f64);
     }
 
     /// @brief Evaluates a square Gram matrix triangle for `leaf` from packed lower-triangular squared distances.
@@ -2435,13 +2500,19 @@ namespace cxxgpr::detail
     /// @param[out] out Output cross-covariance matrix.
     /// @param[in] exp_mode Exponential evaluation backend.
     /// @param[in] validate_entries When true, checks that all entries of `dist` are finite.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return Empty expected on success, or validation/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_apply_cross_dist(
-        const KernelLeaf& leaf, MatrixRef<T> dist, MatrixMut<T> out, KernelExp exp_mode, bool validate_entries
+        const KernelLeaf& leaf,
+        MatrixRef<T> dist,
+        MatrixMut<T> out,
+        KernelExp exp_mode,
+        bool validate_entries,
+        MatrixRef<double> dist_f64
     )
     {
-        return eval_leaf_cross_dist(leaf, dist, out, exp_mode, validate_entries);
+        return eval_leaf_cross_dist(leaf, dist, out, exp_mode, validate_entries, dist_f64);
     }
 
     /// @brief Evaluates a rectangular cross-covariance matrix for `leaf` from point coordinates.
@@ -2668,6 +2739,7 @@ namespace cxxgpr::detail
     /// @param[in] param_idx Local hyperparameter index within `leaf`.
     /// @param[in] uplo Active matrix triangle to write.
     /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return Empty expected on success, or validation/index/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_grad_dist(
@@ -2676,9 +2748,20 @@ namespace cxxgpr::detail
         MatrixMut<T> d_k,
         std::size_t param_idx,
         Triangle uplo,
-        KernelExp exp_mode
+        KernelExp exp_mode,
+        MatrixRef<double> dist_f64
     )
     {
+        if (!dist_f64.is_empty())
+        {
+            if (auto v = validate_square_dist(dist_f64, d_k, uplo); !v.has_value())
+            {
+                return v;
+            }
+            return leaf_grad_dist_view(
+                leaf, SquareDistView<T>{.dense_f64 = dist_f64, .n = dist_f64.rows()}, d_k, param_idx, uplo, exp_mode
+            );
+        }
         if (auto v = validate_square_dist(dist, d_k, uplo); !v.has_value())
         {
             return v;
@@ -3069,6 +3152,7 @@ namespace cxxgpr::detail
     /// @param[in] j Second local hyperparameter index within `leaf`.
     /// @param[in] uplo Active matrix triangle to write.
     /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return Empty expected on success, or validation/index/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_hess_dist(
@@ -3078,9 +3162,20 @@ namespace cxxgpr::detail
         std::size_t i,
         std::size_t j,
         Triangle uplo,
-        KernelExp exp_mode
+        KernelExp exp_mode,
+        MatrixRef<double> dist_f64
     )
     {
+        if (!dist_f64.is_empty())
+        {
+            if (auto v = validate_square_dist(dist_f64, d2_k, uplo); !v.has_value())
+            {
+                return v;
+            }
+            return leaf_hess_dist_view(
+                leaf, SquareDistView<T>{.dense_f64 = dist_f64, .n = dist_f64.rows()}, d2_k, i, j, uplo, exp_mode
+            );
+        }
         if (auto v = validate_square_dist(dist, d2_k, uplo); !v.has_value())
         {
             return v;
@@ -3365,10 +3460,10 @@ namespace cxxgpr::detail
     }
 
     template std::expected<void, GprError> leaf_apply_dist<double>(
-        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, Triangle, KernelExp, bool
+        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, Triangle, KernelExp, bool, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_apply_dist<float>(
-        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, Triangle, KernelExp, bool
+        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, Triangle, KernelExp, bool, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_apply_dist_packed<double>(
         const KernelLeaf&, std::span<const double>, std::size_t, MatrixMut<double>, Triangle, KernelExp, bool
@@ -3395,10 +3490,10 @@ namespace cxxgpr::detail
         std::span<float>
     );
     template std::expected<void, GprError> leaf_apply_cross_dist<double>(
-        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, KernelExp, bool
+        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, KernelExp, bool, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_apply_cross_dist<float>(
-        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, KernelExp, bool
+        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, KernelExp, bool, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_apply_cross_points<double>(
         const KernelLeaf&,
@@ -3425,10 +3520,10 @@ namespace cxxgpr::detail
         const KernelLeaf&, MatrixRef<float>, std::span<float>, std::span<const double>
     );
     template std::expected<void, GprError> leaf_grad_dist<double>(
-        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, std::size_t, Triangle, KernelExp
+        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, std::size_t, Triangle, KernelExp, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_grad_dist<float>(
-        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, std::size_t, Triangle, KernelExp
+        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, std::size_t, Triangle, KernelExp, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_grad_dist_packed<double>(
         const KernelLeaf&, std::span<const double>, std::size_t, MatrixMut<double>, std::size_t, Triangle, KernelExp
@@ -3449,10 +3544,24 @@ namespace cxxgpr::detail
         const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, std::size_t, Triangle, KernelExp, std::span<const double>
     );
     template std::expected<void, GprError> leaf_hess_dist<double>(
-        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, std::size_t, std::size_t, Triangle, KernelExp
+        const KernelLeaf&,
+        MatrixRef<double>,
+        MatrixMut<double>,
+        std::size_t,
+        std::size_t,
+        Triangle,
+        KernelExp,
+        MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_hess_dist<float>(
-        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, std::size_t, std::size_t, Triangle, KernelExp
+        const KernelLeaf&,
+        MatrixRef<float>,
+        MatrixMut<float>,
+        std::size_t,
+        std::size_t,
+        Triangle,
+        KernelExp,
+        MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_hess_dist_packed<double>(
         const KernelLeaf&,
@@ -3532,18 +3641,23 @@ namespace cxxgpr::detail
             std::span<const T> packed{};
             /// @brief Borrowed per-dimension column-major `(n, n)` views when non-empty.
             std::span<const MatrixRef<T>> borrowed{};
+            /// @brief Borrowed double per-dimension `(n, n)` views narrowed on the fly when non-empty.
+            std::span<const MatrixRef<double>> borrowed_f64;
             /// @brief Square matrix order `n`.
             std::size_t n{0U};
             /// @brief Lower-triangle entry count per dimension `n * (n + 1) / 2`.
             std::size_t per_dim{0U};
 
             /// @brief Reports whether the view reads borrowed caller matrices directly.
-            /// @return True when @c borrowed is non-empty.
-            [[nodiscard]] bool is_borrowed() const noexcept { return !borrowed.empty(); }
+            /// @return True when @c borrowed or @c borrowed_f64 is non-empty.
+            [[nodiscard]] bool is_borrowed() const noexcept { return !borrowed.empty() || !borrowed_f64.empty(); }
 
             /// @brief Reports whether any ARD table supply is bound.
-            /// @return True when neither @c packed nor @c borrowed is populated.
-            [[nodiscard]] bool empty() const noexcept { return packed.empty() && borrowed.empty(); }
+            /// @return True when neither @c packed nor borrowed views are populated.
+            [[nodiscard]] bool empty() const noexcept
+            {
+                return packed.empty() && borrowed.empty() && borrowed_f64.empty();
+            }
 
             /// @brief Reads symmetric squared difference for dimension `dim` and pair `(row, col)`.
             /// @param[in] dim Zero-based feature dimension index.
@@ -3552,13 +3666,21 @@ namespace cxxgpr::detail
             /// @return Stored `(x_{row, dim} - x_{col, dim})^2` entry.
             [[nodiscard]] T at(std::size_t dim, std::size_t row, std::size_t col) const noexcept
             {
-                if (is_borrowed())
+                if (!borrowed.empty())
                 {
                     if (row < col)
                     {
                         std::swap(row, col);
                     }
                     return borrowed[dim](row, col);
+                }
+                if (!borrowed_f64.empty())
+                {
+                    if (row < col)
+                    {
+                        std::swap(row, col);
+                    }
+                    return static_cast<T>(borrowed_f64[dim](row, col));
                 }
                 return packed[(dim * per_dim) + packed_lower_index(n, row, col)];
             }
@@ -3570,12 +3692,88 @@ namespace cxxgpr::detail
             /// @return Pointer to contiguous column entries `[row_begin .. n - 1]`.
             [[nodiscard]] const T* lower_col_ptr(std::size_t dim, std::size_t col, std::size_t row_begin) const noexcept
             {
-                if (is_borrowed())
+                if (!borrowed.empty())
                 {
                     return &borrowed[dim](row_begin, col);
                 }
                 const std::size_t col_packed_base = ((col * ((2U * n) - col - 1U)) / 2U) + row_begin;
                 return &packed[(dim * per_dim) + col_packed_base];
+            }
+
+            /// @brief Accumulates weighted lower-triangular column slice `[row_begin .. row_begin + len)` into `dst`.
+            /// @param[out] dst Destination slice receiving weighted squared distances.
+            /// @param[in] col Zero-based column index.
+            /// @param[in] row_begin Starting row index (`row_begin >= col`).
+            /// @param[in] weights Precomputed per-dimension inverse lengthscale squared weights.
+            /// @param[in] len Number of contiguous elements in the slice.
+            void accum_lower_col(
+                T* dst, std::size_t col, std::size_t row_begin, ArdWeightView<T> weights, std::size_t len
+            ) const noexcept
+            {
+                if (!borrowed_f64.empty())
+                {
+                    detail::scale_set_slice_from_f64(dst, &borrowed_f64[0U](row_begin, col), weights[0U], len);
+                    for (std::size_t dim = 1U; dim < weights.size(); ++dim)
+                    {
+                        detail::axpy_slice_from_f64(dst, &borrowed_f64[dim](row_begin, col), weights[dim], len);
+                    }
+                    return;
+                }
+                detail::scale_set_slice(dst, lower_col_ptr(0U, col, row_begin), weights[0U], len);
+                for (std::size_t dim = 1U; dim < weights.size(); ++dim)
+                {
+                    detail::axpy_slice(dst, lower_col_ptr(dim, col, row_begin), weights[dim], len);
+                }
+            }
+
+            /// @brief Adds scaled lower-triangular slice for dimension `dim` into `dst`.
+            /// @param[in,out] dst Destination slice updated in place.
+            /// @param[in] dim Zero-based feature dimension index.
+            /// @param[in] col Zero-based column index.
+            /// @param[in] row_begin Starting row index (`row_begin >= col`).
+            /// @param[in] delta_w Incremental weight change applied to dimension `dim`.
+            /// @param[in] len Number of contiguous elements in the slice.
+            void axpy_lower_col(
+                T* dst, std::size_t dim, std::size_t col, std::size_t row_begin, T delta_w, std::size_t len
+            ) const noexcept
+            {
+                if (!borrowed_f64.empty())
+                {
+                    detail::axpy_slice_from_f64(dst, &borrowed_f64[dim](row_begin, col), delta_w, len);
+                    return;
+                }
+                detail::axpy_slice(dst, lower_col_ptr(dim, col, row_begin), delta_w, len);
+            }
+
+            /// @brief Contracts radial weights `rad_ptr` against dimension `dim` lower slice `[row_begin .. row_begin
+            /// + len)`.
+            /// @param[in] rad_ptr Radial derivative weight slice pointer.
+            /// @param[in] dim Zero-based feature dimension index.
+            /// @param[in] col Zero-based column index.
+            /// @param[in] row_begin Starting row index (`row_begin >= col`).
+            /// @param[in] len Number of contiguous elements in the slice.
+            /// @param[in] inv_l2 Inverse squared lengthscale `1 / l_{dim}^2`.
+            /// @return Dot product of radial weights and scaled squared distance slice.
+            [[nodiscard]] double dot_lower_col(
+                const T* rad_ptr, std::size_t dim, std::size_t col, std::size_t row_begin, std::size_t len, T inv_l2
+            ) const noexcept
+            {
+                double acc = 0.0;
+                if (!borrowed_f64.empty())
+                {
+                    const double* dm = &borrowed_f64[dim](row_begin, col);
+                    for (std::size_t k = 0U; k < len; ++k)
+                    {
+                        acc += static_cast<double>(rad_ptr[k]) * static_cast<double>(static_cast<T>(dm[k]) * inv_l2);
+                    }
+                    return acc;
+                }
+                const T* const dim_col = lower_col_ptr(dim, col, row_begin);
+                for (std::size_t k = 0U; k < len; ++k)
+                {
+                    acc += static_cast<double>(rad_ptr[k]) * static_cast<double>(dim_col[k] * inv_l2);
+                }
+                return acc;
             }
         };
 
@@ -3638,11 +3836,7 @@ namespace cxxgpr::detail
                 }
                 const std::size_t col_packed_base = ((col * ((2U * n) - col - 1U)) / 2U) + row_begin;
                 T* col_ptr = &out(row_begin, col);
-                detail::scale_set_slice(col_ptr, ard.lower_col_ptr(0U, col, row_begin), weights[0U], len);
-                for (std::size_t dim = 1U; dim < weights.size(); ++dim)
-                {
-                    detail::axpy_slice(col_ptr, ard.lower_col_ptr(dim, col, row_begin), weights[dim], len);
-                }
+                ard.accum_lower_col(col_ptr, col, row_begin, weights, len);
                 out(col, col) = T{0};
                 if (capture_s2)
                 {
@@ -3859,14 +4053,14 @@ namespace cxxgpr::detail
         };
 
         /// @brief Validates borrowed per-dimension square matrices against dimension count and order `n`.
-        /// @tparam T Storage floating-point scalar type.
+        /// @tparam SrcT Element scalar type of the borrowed per-dimension matrices (`double` or `float`).
         /// @param[in] ard_borrowed Borrowed per-dimension views.
         /// @param[in] expected_dims Expected feature dimension count.
         /// @param[in] n Expected square matrix order.
         /// @return Empty expected on success, or EmptyInput / LengthMismatch.
-        template <KernelScalarConcept T>
+        template <typename SrcT>
         [[nodiscard]] std::expected<void, GprError> validate_ard_borrowed_views(
-            std::span<const MatrixRef<T>> ard_borrowed, std::size_t expected_dims, std::size_t n
+            std::span<const MatrixRef<SrcT>> ard_borrowed, std::size_t expected_dims, std::size_t n
         )
         {
             if (ard_borrowed.size() != expected_dims)
@@ -3894,6 +4088,7 @@ namespace cxxgpr::detail
         /// @param[in] x Coordinate matrix used when neither @p ard_packed nor @p ard_borrowed is supplied.
         /// @param[in] ard_packed Packed lower-triangular differences.
         /// @param[in] ard_borrowed Borrowed per-dimension square views.
+        /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension square views narrowed on the fly.
         /// @param[in] n Expected point count.
         /// @return Resolved `ArdInputMode`, or `GprError`.
         template <KernelScalarConcept T>
@@ -3903,6 +4098,7 @@ namespace cxxgpr::detail
             MatrixRef<T> x,
             std::span<const T> ard_packed,
             std::span<const MatrixRef<T>> ard_borrowed,
+            std::span<const MatrixRef<double>> ard_borrowed_f64,
             std::size_t n
         )
         {
@@ -3918,6 +4114,14 @@ namespace cxxgpr::detail
             if (!ard_borrowed.empty())
             {
                 if (auto ok = validate_ard_borrowed_views(ard_borrowed, ls.size(), n); !ok.has_value())
+                {
+                    return std::unexpected(std::move(ok).error());
+                }
+                return ArdInputMode{.use_supplied = true, .use_borrowed = true};
+            }
+            if (!ard_borrowed_f64.empty())
+            {
+                if (auto ok = validate_ard_borrowed_views(ard_borrowed_f64, ls.size(), n); !ok.has_value())
                 {
                     return std::unexpected(std::move(ok).error());
                 }
@@ -4081,7 +4285,7 @@ namespace cxxgpr::detail
                 }
                 if (use_supplied)
                 {
-                    detail::axpy_slice(dst_col, ard.lower_col_ptr(dim, col, col), delta_w, len);
+                    ard.axpy_lower_col(dst_col, dim, col, col, delta_w, len);
                 }
                 else
                 {
@@ -4149,11 +4353,7 @@ namespace cxxgpr::detail
                         T* s2_ptr = &ard_s2_cache[col_packed_base];
                         if (use_supplied)
                         {
-                            detail::scale_set_slice(s2_ptr, ard.lower_col_ptr(0U, col, col), weights[0U], len);
-                            for (std::size_t dim = 1U; dim < weights.size(); ++dim)
-                            {
-                                detail::axpy_slice(s2_ptr, ard.lower_col_ptr(dim, col, col), weights[dim], len);
-                            }
+                            ard.accum_lower_col(s2_ptr, col, col, weights, len);
                         }
                         else
                         {
@@ -4203,7 +4403,8 @@ namespace cxxgpr::detail
     /// @param[in] uplo Active matrix region to write.
     /// @param[in] exp_mode Exponential evaluation backend.
     /// @param[out] out_ard_s2 Optional lower-packed buffer receiving unscaled ARD $s^2$ when sized `n * (n + 1) / 2`.
-    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views used when @p ard_packed is empty.
+    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views used when `ard_packed` is empty.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return Empty expected on success, or validation/shape/operation error.
     /// @retval GprErrorCode::EmptyInput If `n == 0`, `ls.empty()`, or a borrowed matrix is empty or null.
     /// @retval GprErrorCode::LengthMismatch If `out` is not `(n, n)` or `ard_packed`/`ard_borrowed` size mismatches.
@@ -4218,7 +4419,8 @@ namespace cxxgpr::detail
         Triangle uplo,
         KernelExp exp_mode,
         std::span<T> out_ard_s2,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
         // Validate non-empty inputs, square output dimensions, and packed/borrowed ARD buffer sizes.
@@ -4238,6 +4440,13 @@ namespace cxxgpr::detail
                 return std::unexpected(std::move(ok).error());
             }
         }
+        else if (!ard_borrowed_f64.empty())
+        {
+            if (auto ok = validate_ard_borrowed_views(ard_borrowed_f64, ls.size(), n); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+        }
         else if (ard_packed.size() != ls.size() * per_dim)
         {
             return std::unexpected(GprError::length_mismatch("ARD cache size mismatch"));
@@ -4246,7 +4455,13 @@ namespace cxxgpr::detail
         {
             return std::unexpected(GprError::length_mismatch("ARD s^2 output buffer size mismatch"));
         }
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
         const bool capture_s2 = (out_ard_s2.size() == per_dim);
         if (std::holds_alternative<RbfArdKernel>(leaf))
         {
@@ -4370,7 +4585,8 @@ namespace cxxgpr::detail
     /// @param[in,out] s2_valid True while `ard_s2_cache` corresponds to `prev_ls[0..d-1]`.
     /// @param[in,out] inc_steps Consecutive incremental updates applied since last rebuild.
     /// @param[in] commit_s2 True to commit `ard_s2_cache` state updates; false for non-destructive trial evaluation.
-    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views when @p ard_packed is empty.
+    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views when `ard_packed` is empty.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return Empty expected on success, or validation/shape/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_apply_ard_incremental(
@@ -4387,21 +4603,28 @@ namespace cxxgpr::detail
         bool& s2_valid,
         std::size_t& inc_steps,
         bool commit_s2,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
         if (out.rows() != n || out.cols() != n)
         {
             return std::unexpected(GprError::length_mismatch("output matrix shape mismatch"));
         }
-        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, n);
+        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, ard_borrowed_f64, n);
         if (!mode_res.has_value())
         {
             return std::unexpected(std::move(mode_res).error());
         }
         const ArdInputMode mode = *mode_res;
         const std::size_t per_dim = (n * (n + 1U)) / 2U;
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
 
         if (ard_s2_cache.size() != per_dim || prev_ls.size() < ls.size())
         {
@@ -4411,7 +4634,9 @@ namespace cxxgpr::detail
                 inc_steps = 0U;
             }
             return mode.use_supplied
-                ? leaf_apply_ard_packed(leaf, ls, ard_packed, n, out, uplo, exp_mode, {}, ard_borrowed)
+                ? leaf_apply_ard_packed(
+                      leaf, ls, ard_packed, n, out, uplo, exp_mode, {}, ard_borrowed, ard_borrowed_f64
+                  )
                 : leaf_apply_points(leaf, x, out, uplo, exp_mode, ls);
         }
 
@@ -4607,7 +4832,9 @@ namespace cxxgpr::detail
         if (!commit_s2)
         {
             return mode.use_supplied
-                ? leaf_apply_ard_packed(leaf, ls, ard_packed, n, out, uplo, exp_mode, {}, ard_borrowed)
+                ? leaf_apply_ard_packed(
+                      leaf, ls, ard_packed, n, out, uplo, exp_mode, {}, ard_borrowed, ard_borrowed_f64
+                  )
                 : leaf_apply_points(leaf, x, out, uplo, exp_mode, ls);
         }
 
@@ -4650,7 +4877,8 @@ namespace cxxgpr::detail
     /// @param[in,out] prev_ls Pre-allocated lengthscale snapshot buffer of length at least `ls.size()`.
     /// @param[in,out] s2_valid True while `ard_s2_cache` corresponds to `prev_ls[0..d-1]`.
     /// @param[in,out] inc_steps Consecutive incremental updates applied since last rebuild.
-    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views when @p ard_packed is empty.
+    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views when `ard_packed` is empty.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return Empty expected on success, or validation/shape/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_commit_ard_s2(
@@ -4663,17 +4891,24 @@ namespace cxxgpr::detail
         std::span<double> prev_ls,
         bool& s2_valid,
         std::size_t& inc_steps,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
-        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, n);
+        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, ard_borrowed_f64, n);
         if (!mode_res.has_value())
         {
             return std::unexpected(std::move(mode_res).error());
         }
         const ArdInputMode mode = *mode_res;
         const std::size_t per_dim = (n * (n + 1U)) / 2U;
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
         if (ard_s2_cache.size() != per_dim || prev_ls.size() < ls.size())
         {
             return std::unexpected(GprError::length_mismatch("ARD s^2 baseline buffer size mismatch"));
@@ -5086,6 +5321,7 @@ namespace cxxgpr::detail
         Triangle,
         KernelExp,
         std::span<double>,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_apply_ard_packed<float>(
@@ -5097,7 +5333,8 @@ namespace cxxgpr::detail
         Triangle,
         KernelExp,
         std::span<float>,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_apply_ard_incremental<double>(
         const KernelLeaf&,
@@ -5113,6 +5350,7 @@ namespace cxxgpr::detail
         bool&,
         std::size_t&,
         bool,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_apply_ard_incremental<float>(
@@ -5129,7 +5367,8 @@ namespace cxxgpr::detail
         bool&,
         std::size_t&,
         bool,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_commit_ard_s2<double>(
         const KernelLeaf&,
@@ -5141,6 +5380,7 @@ namespace cxxgpr::detail
         std::span<double>,
         bool&,
         std::size_t&,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_commit_ard_s2<float>(
@@ -5153,7 +5393,8 @@ namespace cxxgpr::detail
         std::span<double>,
         bool&,
         std::size_t&,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_grad_ard_packed<double>(
         const KernelLeaf&,
@@ -5216,6 +5457,7 @@ namespace cxxgpr::detail
     /// @param[in] exp_mode Exponential evaluation backend (`Accurate` or `FastApprox`).
     /// @param[in] precomputed_ard_s2 Optional lower-packed $s^2$ cache from forward evaluation.
     /// @param[in] ard_borrowed Optional span of `d` borrowed `n x n` column-major `(dx_d)^2` views.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return $\langle \text{weight}, K_{\text{leaf}} \rangle_F$ if `need_value` is true (else `0.0`), or error.
     /// @retval GprErrorCode::UnsupportedKernelOperation When `leaf` is not an ARD leaf.
     /// @retval GprErrorCode::EmptyInput When `ls`, `weight`, or uncached `x` is empty.
@@ -5235,7 +5477,8 @@ namespace cxxgpr::detail
         bool need_value,
         KernelExp exp_mode,
         std::span<const T> precomputed_ard_s2,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
         const bool is_rbf = std::holds_alternative<RbfArdKernel>(leaf);
@@ -5264,8 +5507,9 @@ namespace cxxgpr::detail
             return std::unexpected(GprError::length_mismatch("gradient output span length mismatch"));
         }
         const bool use_borrowed = !ard_borrowed.empty();
+        const bool use_borrowed_f64 = !ard_borrowed_f64.empty();
         const bool use_packed = !ard_packed.empty();
-        const bool use_supplied = use_borrowed || use_packed;
+        const bool use_supplied = use_borrowed || use_borrowed_f64 || use_packed;
         const std::size_t per_dim = (n * (n + 1U)) / 2U;
         if (!precomputed_ard_s2.empty() && precomputed_ard_s2.size() != per_dim)
         {
@@ -5275,6 +5519,13 @@ namespace cxxgpr::detail
         if (use_borrowed)
         {
             if (auto ok = validate_ard_borrowed_views(ard_borrowed, ls.size(), n); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+        }
+        else if (use_borrowed_f64)
+        {
+            if (auto ok = validate_ard_borrowed_views(ard_borrowed_f64, ls.size(), n); !ok.has_value())
             {
                 return std::unexpected(std::move(ok).error());
             }
@@ -5301,7 +5552,13 @@ namespace cxxgpr::detail
                 return std::unexpected(d_ok.error());
             }
         }
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
 
         double leaf_val = 0.0;
         auto weight_res = with_ard_inv_ell2<T>(
@@ -5326,11 +5583,7 @@ namespace cxxgpr::detail
                     }
                     else if (use_supplied)
                     {
-                        detail::scale_set_slice(col_ptr, ard.lower_col_ptr(0U, col, col), weights[0U], len);
-                        for (std::size_t dim = 1U; dim < weights.size(); ++dim)
-                        {
-                            detail::axpy_slice(col_ptr, ard.lower_col_ptr(dim, col, col), weights[dim], len);
-                        }
+                        ard.accum_lower_col(col_ptr, col, col, weights, len);
                     }
                     else
                     {
@@ -5453,13 +5706,8 @@ namespace cxxgpr::detail
                         double acc = 0.0;
                         if (use_supplied)
                         {
-                            const T* dim_col = ard.lower_col_ptr(dim, col, col + 1U);
                             const std::size_t len = n - (col + 1U);
-                            for (std::size_t k = 0U; k < len; ++k)
-                            {
-                                acc += static_cast<double>(w_rad_col[col + 1U + k])
-                                    * static_cast<double>(dim_col[k] * inv_l2);
-                            }
+                            acc = ard.dot_lower_col(w_rad_col + col + 1U, dim, col, col + 1U, len, inv_l2);
                         }
                         else
                         {
@@ -5506,11 +5754,11 @@ namespace cxxgpr::detail
             {
                 eval_ard_from_s2_packed<T>(leaf, precomputed_ard_s2, n, scratch, Triangle::Lower, exp_mode);
             }
-            else if (auto ev = use_supplied
-                    ? leaf_apply_ard_packed(
-                          leaf, ls, ard_packed, n, scratch, Triangle::Lower, exp_mode, {}, ard_borrowed
-                      )
-                    : leaf_apply_points(leaf, x, scratch, Triangle::Lower, exp_mode, ls);
+            else if (auto ev = use_supplied ? leaf_apply_ard_packed(
+                                                  leaf, ls, ard_packed, n, scratch, Triangle::Lower, exp_mode, {},
+                                                  ard_borrowed, ard_borrowed_f64
+                                              )
+                                            : leaf_apply_points(leaf, x, scratch, Triangle::Lower, exp_mode, ls);
                 !ev.has_value())
             {
                 return std::unexpected(std::move(ev).error());
@@ -5552,6 +5800,7 @@ namespace cxxgpr::detail
         bool,
         KernelExp,
         std::span<const double>,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<double, GprError> leaf_ard_weighted_grads<float>(
@@ -5566,7 +5815,8 @@ namespace cxxgpr::detail
         bool,
         KernelExp,
         std::span<const float>,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
 
     /// @brief Evaluates all hyperparameters and optional value contraction of an isotropic or linear leaf in one pass.
@@ -5583,7 +5833,8 @@ namespace cxxgpr::detail
     /// @param[out] out_grads Output span sized to `leaf_num_params(leaf)`.
     /// @param[in] need_value True to also return $\langle \text{weight}, K_{\text{leaf}} \rangle_F$.
     /// @param[in] exp_mode Exponential evaluation backend (`Accurate` or `FastApprox`).
-    /// @param[in] dist_packed Optional packed lower-triangular distances (preferred over @p dist when non-empty).
+    /// @param[in] dist_packed Optional packed lower-triangular distances (preferred over `dist` when non-empty).
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return $\langle \text{weight}, K_{\text{leaf}} \rangle_F$ if `need_value`, else `0.0`, or validation error.
     /// @retval GprErrorCode::UnsupportedKernelOperation When `leaf` is not isotropic-distance or `LinearKernel`.
     /// @retval GprErrorCode::EmptyInput When `weight`, required `x`, or supplied `dist` is empty or null.
@@ -5600,7 +5851,8 @@ namespace cxxgpr::detail
         std::span<double> out_grads,
         bool need_value,
         KernelExp exp_mode,
-        std::span<const T> dist_packed
+        std::span<const T> dist_packed,
+        MatrixRef<double> dist_f64
     )
     {
         const auto* rbf = std::get_if<RbfKernel>(&leaf);
@@ -5634,7 +5886,8 @@ namespace cxxgpr::detail
         }
         const bool use_packed = (lin == nullptr) && !dist_packed.empty();
         const bool use_dense = (lin == nullptr) && !use_packed && !dist.is_empty();
-        const bool use_dist = use_packed || use_dense;
+        const bool use_f64 = (lin == nullptr) && !use_packed && !use_dense && !dist_f64.is_empty();
+        const bool use_dist = use_packed || use_dense || use_f64;
         if (use_packed)
         {
             const auto expected_len = packed_len(n);
@@ -5654,6 +5907,17 @@ namespace cxxgpr::detail
                 return std::unexpected(GprError::empty_input());
             }
             if (dist.rows() != n || dist.cols() != n)
+            {
+                return std::unexpected(GprError::length_mismatch("distance matrix dimension mismatch"));
+            }
+        }
+        else if (use_f64)
+        {
+            if (dist_f64.data() == nullptr)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            if (dist_f64.rows() != n || dist_f64.cols() != n)
             {
                 return std::unexpected(GprError::length_mismatch("distance matrix dimension mismatch"));
             }
@@ -5717,6 +5981,16 @@ namespace cxxgpr::detail
             else if (use_dense)
             {
                 d2_lower = &dist(col, col);
+            }
+            else if (use_f64)
+            {
+                T* const dist_slice = &scratch(col, col);
+                const double* const src_col = &dist_f64(col, col);
+                for (std::size_t r = 0U; r < len; ++r)
+                {
+                    dist_slice[r] = static_cast<T>(src_col[r]);
+                }
+                d2_lower = dist_slice;
             }
             else
             {
@@ -5969,7 +6243,8 @@ namespace cxxgpr::detail
         std::span<double>,
         bool,
         KernelExp,
-        std::span<const double>
+        std::span<const double>,
+        MatrixRef<double>
     );
     template std::expected<double, GprError> leaf_iso_weighted_grads<float>(
         const KernelLeaf&,
@@ -5981,7 +6256,8 @@ namespace cxxgpr::detail
         std::span<double>,
         bool,
         KernelExp,
-        std::span<const float>
+        std::span<const float>,
+        MatrixRef<double>
     );
 
     namespace
@@ -6065,14 +6341,15 @@ namespace cxxgpr::detail
         }
 
         /// @brief Validates a dense symmetric squared-distance matrix against an RFP output buffer.
-        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @tparam DistT Distance scalar type (`double` or `float`).
+        /// @tparam OutT RFP output scalar type (`double` or `float`).
         /// @param[in] dist Dense square matrix whose lower triangle holds squared distances.
         /// @param[in] out Destination square RFP buffer.
         /// @param[in] validate_entries If true, verifies lower-triangle elements are finite.
         /// @return Empty expected value on success, or @c GprError on invalid shape or non-finite input.
-        template <KernelScalarConcept T>
+        template <typename DistT, KernelScalarConcept OutT>
         [[nodiscard]] std::expected<void, GprError> validate_rfp_dist(
-            MatrixRef<T> dist, RfpMut<T> out, bool validate_entries
+            MatrixRef<DistT> dist, RfpMut<OutT> out, bool validate_entries
         )
         {
             if (dist.is_empty() || dist.data() == nullptr || out.is_empty() || out.data() == nullptr)
@@ -6138,10 +6415,12 @@ namespace cxxgpr::detail
         /// @tparam T Scalar evaluation type (@c double or @c float).
         template <KernelScalarConcept T> struct SquareDistRfpSource
         {
-            /// @brief Non-empty dense view when reading from a square matrix.
-            MatrixRef<T> dense;
-            /// @brief Packed column-major lower-triangle span when @ref dense is empty.
-            std::span<const T> packed;
+            /// @brief Non-empty dense view when reading from a square storage-precision matrix.
+            MatrixRef<T> dense{};
+            /// @brief Packed column-major lower-triangle span when @ref dense and @ref dense_f64 are empty.
+            std::span<const T> packed{};
+            /// @brief Borrowed double square matrix narrowed on the fly when non-empty.
+            MatrixRef<double> dense_f64;
             /// @brief Square matrix order n.
             std::size_t n = 0;
 
@@ -6154,6 +6433,10 @@ namespace cxxgpr::detail
                 if (!dense.is_empty())
                 {
                     return dense(row, col);
+                }
+                if (!dense_f64.is_empty())
+                {
+                    return static_cast<T>(dense_f64(row, col));
                 }
                 return packed[rfp_packed_lower_index(n, row, col)];
             }
@@ -6168,6 +6451,25 @@ namespace cxxgpr::detail
                     return &dense(col, col);
                 }
                 return &packed[rfp_packed_lower_index(n, col, col)];
+            }
+
+            /// @brief Copies `[col .. col + len)` lower-triangular slice into `dst`, narrowing from `dense_f64` if
+            /// active.
+            /// @param[in] col Zero-based column index.
+            /// @param[out] dst Destination slice buffer of length at least `len`.
+            /// @param[in] len Number of contiguous elements to copy.
+            void copy_lower_col(std::size_t col, T* dst, std::size_t len) const noexcept
+            {
+                if (!dense_f64.is_empty())
+                {
+                    const double* src = &dense_f64(col, col);
+                    for (std::size_t k = 0U; k < len; ++k)
+                    {
+                        dst[k] = static_cast<T>(src[k]);
+                    }
+                    return;
+                }
+                std::copy_n(lower_col_ptr(col), len, dst);
             }
         };
 
@@ -6189,7 +6491,7 @@ namespace cxxgpr::detail
                     const auto sl = rfp_slice(out, s);
                     if (sl.is_col_slice)
                     {
-                        std::copy_n(src.lower_col_ptr(sl.anchor), sl.len, sl.ptr);
+                        src.copy_lower_col(sl.anchor, sl.ptr, sl.len);
                     }
                     else
                     {
@@ -6376,15 +6678,7 @@ namespace cxxgpr::detail
                     const auto sl = rfp_slice(out, s);
                     if (sl.is_col_slice)
                     {
-                        detail::scale_set_slice(
-                            sl.ptr, ard.lower_col_ptr(0U, sl.anchor, sl.anchor), weights[0U], sl.len
-                        );
-                        for (std::size_t dim = 1U; dim < weights.size(); ++dim)
-                        {
-                            detail::axpy_slice(
-                                sl.ptr, ard.lower_col_ptr(dim, sl.anchor, sl.anchor), weights[dim], sl.len
-                            );
-                        }
+                        ard.accum_lower_col(sl.ptr, sl.anchor, sl.anchor, weights, sl.len);
                     }
                     else
                     {
@@ -6475,7 +6769,7 @@ namespace cxxgpr::detail
                 {
                     if (sl.is_col_slice)
                     {
-                        detail::axpy_slice(dst_ptr, ard.lower_col_ptr(dim, sl.anchor, sl.anchor), delta_w, sl.len);
+                        ard.axpy_lower_col(dst_ptr, dim, sl.anchor, sl.anchor, delta_w, sl.len);
                     }
                     else
                     {
@@ -6552,16 +6846,7 @@ namespace cxxgpr::detail
                         {
                             if (s2_sl.is_col_slice)
                             {
-                                detail::scale_set_slice(
-                                    s2_sl.ptr, ard.lower_col_ptr(0U, s2_sl.anchor, s2_sl.anchor), weights[0U], s2_sl.len
-                                );
-                                for (std::size_t dim = 1U; dim < weights.size(); ++dim)
-                                {
-                                    detail::axpy_slice(
-                                        s2_sl.ptr, ard.lower_col_ptr(dim, s2_sl.anchor, s2_sl.anchor), weights[dim],
-                                        s2_sl.len
-                                    );
-                                }
+                                ard.accum_lower_col(s2_sl.ptr, s2_sl.anchor, s2_sl.anchor, weights, s2_sl.len);
                             }
                             else
                             {
@@ -6620,12 +6905,28 @@ namespace cxxgpr::detail
     /// @param[out] out Destination square RFP buffer.
     /// @param[in] exp_mode Exponential backend mode.
     /// @param[in] validate_entries If true, validates finiteness of lower-triangle entries.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return Empty expected value on success, or @c GprError on validation or leaf failure.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_apply_dist_rfp(
-        const KernelLeaf& leaf, MatrixRef<T> dist, RfpMut<T> out, KernelExp exp_mode, bool validate_entries
+        const KernelLeaf& leaf,
+        MatrixRef<T> dist,
+        RfpMut<T> out,
+        KernelExp exp_mode,
+        bool validate_entries,
+        MatrixRef<double> dist_f64
     )
     {
+        if (!dist_f64.is_empty())
+        {
+            if (auto v = validate_rfp_dist(dist_f64, out, validate_entries); !v.has_value())
+            {
+                return v;
+            }
+            return eval_leaf_dist_source_rfp(
+                leaf, SquareDistRfpSource<T>{.dense_f64 = dist_f64, .n = dist_f64.rows()}, out, exp_mode
+            );
+        }
         if (auto v = validate_rfp_dist(dist, out, validate_entries); !v.has_value())
         {
             return v;
@@ -6873,7 +7174,8 @@ namespace cxxgpr::detail
     /// @param[out] out Destination square RFP buffer.
     /// @param[in] exp_mode Exponential backend mode.
     /// @param[out] out_ard_s2_rfp Optional RFP buffer capturing combined ARD weighted squared distances.
-    /// @param[in] ard_borrowed Optional span of per-dimension dense distance views overriding @p ard_packed.
+    /// @param[in] ard_borrowed Optional span of per-dimension dense distance views overriding `ard_packed`.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return Empty expected value on success, or @c GprError on invalid shape, lengthscales, or leaf kind.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_apply_ard_packed_rfp(
@@ -6884,7 +7186,8 @@ namespace cxxgpr::detail
         RfpMut<T> out,
         KernelExp exp_mode,
         std::span<T> out_ard_s2_rfp,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
         if (n == 0U || ls.empty() || out.is_empty() || out.data() == nullptr)
@@ -6903,6 +7206,13 @@ namespace cxxgpr::detail
                 return std::unexpected(std::move(ok).error());
             }
         }
+        else if (!ard_borrowed_f64.empty())
+        {
+            if (auto ok = validate_ard_borrowed_views(ard_borrowed_f64, ls.size(), n); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+        }
         else if (ard_packed.size() != ls.size() * per_dim)
         {
             return std::unexpected(GprError::length_mismatch("ARD cache size mismatch"));
@@ -6911,7 +7221,13 @@ namespace cxxgpr::detail
         {
             return std::unexpected(GprError::length_mismatch("ARD s^2 output buffer size mismatch"));
         }
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
         if (std::holds_alternative<RbfArdKernel>(leaf))
         {
             return with_ard_inv_ell2<T>(
@@ -6970,7 +7286,8 @@ namespace cxxgpr::detail
     /// @param[in,out] s2_valid Validity flag for @p ard_s2_cache.
     /// @param[in,out] inc_steps Sequential incremental update step counter.
     /// @param[in] commit_s2 If true, commits updated s^2 and lengthscales into cache buffers.
-    /// @param[in] ard_borrowed Optional per-dimension dense views overriding @p ard_packed.
+    /// @param[in] ard_borrowed Optional per-dimension dense views overriding `ard_packed`.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return Empty expected value on success, or @c GprError on validation or evaluation failure.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_apply_ard_incremental_rfp(
@@ -6986,21 +7303,28 @@ namespace cxxgpr::detail
         bool& s2_valid,
         std::size_t& inc_steps,
         bool commit_s2,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
         if (out.order() != n)
         {
             return std::unexpected(GprError::length_mismatch("RFP output matrix order mismatch"));
         }
-        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, n);
+        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, ard_borrowed_f64, n);
         if (!mode_res.has_value())
         {
             return std::unexpected(std::move(mode_res).error());
         }
         const ArdInputMode mode = *mode_res;
         const std::size_t per_dim = rfp_size(n);
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
 
         if (ard_s2_cache.size() != per_dim || prev_ls.size() < ls.size())
         {
@@ -7010,7 +7334,7 @@ namespace cxxgpr::detail
                 inc_steps = 0U;
             }
             return mode.use_supplied
-                ? leaf_apply_ard_packed_rfp(leaf, ls, ard_packed, n, out, exp_mode, {}, ard_borrowed)
+                ? leaf_apply_ard_packed_rfp(leaf, ls, ard_packed, n, out, exp_mode, {}, ard_borrowed, ard_borrowed_f64)
                 : leaf_apply_points_rfp(leaf, x, out, exp_mode, ls);
         }
 
@@ -7072,7 +7396,7 @@ namespace cxxgpr::detail
         if (!commit_s2)
         {
             return mode.use_supplied
-                ? leaf_apply_ard_packed_rfp(leaf, ls, ard_packed, n, out, exp_mode, {}, ard_borrowed)
+                ? leaf_apply_ard_packed_rfp(leaf, ls, ard_packed, n, out, exp_mode, {}, ard_borrowed, ard_borrowed_f64)
                 : leaf_apply_points_rfp(leaf, x, out, exp_mode, ls);
         }
 
@@ -7105,7 +7429,8 @@ namespace cxxgpr::detail
     /// @param[in,out] prev_ls Lengthscale vector synchronized with @p ard_s2_cache.
     /// @param[in,out] s2_valid Validity flag for @p ard_s2_cache.
     /// @param[in,out] inc_steps Sequential incremental update step counter.
-    /// @param[in] ard_borrowed Optional per-dimension dense views overriding @p ard_packed.
+    /// @param[in] ard_borrowed Optional per-dimension dense views overriding `ard_packed`.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return Empty expected value on success, or @c GprError on validation failure.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_commit_ard_s2_rfp(
@@ -7118,17 +7443,24 @@ namespace cxxgpr::detail
         std::span<double> prev_ls,
         bool& s2_valid,
         std::size_t& inc_steps,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
-        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, n);
+        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, ard_borrowed_f64, n);
         if (!mode_res.has_value())
         {
             return std::unexpected(std::move(mode_res).error());
         }
         const ArdInputMode mode = *mode_res;
         const std::size_t per_dim = rfp_size(n);
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
         if (ard_s2_cache.size() != per_dim || prev_ls.size() < ls.size())
         {
             return std::unexpected(GprError::length_mismatch("ARD s^2 baseline buffer size mismatch"));
@@ -7201,7 +7533,8 @@ namespace cxxgpr::detail
     /// @param[in] need_value Whether to compute and return <@p weight, K_leaf>.
     /// @param[in] exp_mode Exponential backend mode.
     /// @param[in] precomputed_ard_s2_rfp Optional precomputed ARD s^2 RFP cache.
-    /// @param[in] ard_borrowed Optional per-dimension dense views overriding @p ard_packed.
+    /// @param[in] ard_borrowed Optional per-dimension dense views overriding `ard_packed`.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return Contracted inner product <@p weight, K_leaf> when @p need_value is true (or 0.0), or @c GprError.
     template <KernelScalarConcept T>
     std::expected<double, GprError> leaf_ard_weighted_grads_rfp(
@@ -7216,7 +7549,8 @@ namespace cxxgpr::detail
         bool need_value,
         KernelExp exp_mode,
         std::span<const T> precomputed_ard_s2_rfp,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
         if (ls.empty() || weight.is_empty() || weight.data() == nullptr)
@@ -7242,10 +7576,18 @@ namespace cxxgpr::detail
         }
         const std::size_t per_dim = rfp_size(n);
         const bool use_borrowed = !ard_borrowed.empty();
-        const bool use_supplied = use_borrowed || !ard_packed.empty();
+        const bool use_borrowed_f64 = !ard_borrowed_f64.empty();
+        const bool use_supplied = use_borrowed || use_borrowed_f64 || !ard_packed.empty();
         if (use_borrowed)
         {
             if (auto ok = validate_ard_borrowed_views(ard_borrowed, ls.size(), n); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+        }
+        else if (use_borrowed_f64)
+        {
+            if (auto ok = validate_ard_borrowed_views(ard_borrowed_f64, ls.size(), n); !ok.has_value())
             {
                 return std::unexpected(std::move(ok).error());
             }
@@ -7277,7 +7619,13 @@ namespace cxxgpr::detail
             return std::unexpected(GprError::length_mismatch("precomputed ARD s^2 buffer size mismatch"));
         }
         const bool has_precomputed_s2 = (precomputed_ard_s2_rfp.size() == per_dim);
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
 
         double leaf_val = 0.0;
         const RfpRef<T> s2_rfp_ref = has_precomputed_s2 ? RfpRef<T>(precomputed_ard_s2_rfp.data(), n) : RfpRef<T>{};
@@ -7306,16 +7654,7 @@ namespace cxxgpr::detail
                     {
                         if (scr_sl.is_col_slice)
                         {
-                            detail::scale_set_slice(
-                                scr_sl.ptr, ard.lower_col_ptr(0U, scr_sl.anchor, scr_sl.anchor), weights[0U], scr_sl.len
-                            );
-                            for (std::size_t dim = 1U; dim < weights.size(); ++dim)
-                            {
-                                detail::axpy_slice(
-                                    scr_sl.ptr, ard.lower_col_ptr(dim, scr_sl.anchor, scr_sl.anchor), weights[dim],
-                                    scr_sl.len
-                                );
-                            }
+                            ard.accum_lower_col(scr_sl.ptr, scr_sl.anchor, scr_sl.anchor, weights, scr_sl.len);
                         }
                         else
                         {
@@ -7478,19 +7817,16 @@ namespace cxxgpr::detail
                 {
                     if (rad_sl.is_col_slice)
                     {
-                        const T* const dim_col = ard.lower_col_ptr(dim, rad_sl.anchor, rad_sl.anchor);
-                        for (std::size_t k = 1U; k < rad_sl.len; ++k)
-                        {
-                            acc += static_cast<double>(rad_sl.ptr[k]) * static_cast<double>(dim_col[k] * inv_l2);
-                        }
+                        return (rad_sl.len > 1U)
+                            ? ard.dot_lower_col(
+                                  rad_sl.ptr + 1U, dim, rad_sl.anchor, rad_sl.anchor + 1U, rad_sl.len - 1U, inv_l2
+                              )
+                            : 0.0;
                     }
-                    else
+                    for (std::size_t k = 0U; k < rad_sl.diag_pos; ++k)
                     {
-                        for (std::size_t k = 0U; k < rad_sl.diag_pos; ++k)
-                        {
-                            acc += static_cast<double>(rad_sl.ptr[k])
-                                * static_cast<double>(ard.at(dim, rad_sl.anchor, rad_sl.partner_begin + k) * inv_l2);
-                        }
+                        acc += static_cast<double>(rad_sl.ptr[k])
+                            * static_cast<double>(ard.at(dim, rad_sl.anchor, rad_sl.partner_begin + k) * inv_l2);
                     }
                     return acc;
                 }
@@ -7570,7 +7906,9 @@ namespace cxxgpr::detail
                 eval_ard_from_s2_rfp<T>(leaf, precomputed_ard_s2_rfp, n, rfp_scratch, exp_mode);
             }
             else if (auto ev = use_supplied
-                    ? leaf_apply_ard_packed_rfp(leaf, ls, ard_packed, n, rfp_scratch, exp_mode, {}, ard_borrowed)
+                    ? leaf_apply_ard_packed_rfp(
+                          leaf, ls, ard_packed, n, rfp_scratch, exp_mode, {}, ard_borrowed, ard_borrowed_f64
+                      )
                     : leaf_apply_points_rfp(leaf, x, rfp_scratch, exp_mode, ls);
                 !ev.has_value())
             {
@@ -7593,7 +7931,8 @@ namespace cxxgpr::detail
     /// @param[out] out_grads Output span receiving leaf parameter gradients.
     /// @param[in] need_value Whether to compute and return <@p weight, K_leaf>.
     /// @param[in] exp_mode Exponential backend mode.
-    /// @param[in] dist_packed Packed lower-triangle squared distances overriding @p dist when non-empty.
+    /// @param[in] dist_packed Packed lower-triangle squared distances overriding `dist` when non-empty.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return Contracted inner product <@p weight, K_leaf> when @p need_value is true (or 0.0), or @c GprError.
     template <KernelScalarConcept T>
     std::expected<double, GprError> leaf_iso_weighted_grads_rfp(
@@ -7606,7 +7945,8 @@ namespace cxxgpr::detail
         std::span<double> out_grads,
         bool need_value,
         KernelExp exp_mode,
-        std::span<const T> dist_packed
+        std::span<const T> dist_packed,
+        MatrixRef<double> dist_f64
     )
     {
         const auto* rbf = std::get_if<RbfKernel>(&leaf);
@@ -7633,7 +7973,8 @@ namespace cxxgpr::detail
             return std::unexpected(GprError::length_mismatch("weighted gradient output length mismatch"));
         }
         const bool has_dist_packed = !dist_packed.empty();
-        const bool use_dist = !dist.is_empty() || has_dist_packed;
+        const bool has_dist_f64 = !has_dist_packed && dist.is_empty() && !dist_f64.is_empty();
+        const bool use_dist = !dist.is_empty() || has_dist_packed || has_dist_f64;
         if (lin != nullptr || !use_dist)
         {
             if (x.is_empty() || x.data() == nullptr)
@@ -7652,7 +7993,8 @@ namespace cxxgpr::detail
                 return std::unexpected(GprError::length_mismatch("packed distance length mismatch"));
             }
         }
-        else if (!dist.is_empty() && (dist.rows() != n || dist.cols() != n || dist.data() == nullptr))
+        else if ((!dist.is_empty() && (dist.rows() != n || dist.cols() != n || dist.data() == nullptr))
+            || (has_dist_f64 && (dist_f64.rows() != n || dist_f64.cols() != n || dist_f64.data() == nullptr)))
         {
             return std::unexpected(GprError::length_mismatch("distance matrix shape mismatch"));
         }
@@ -7715,7 +8057,7 @@ namespace cxxgpr::detail
         const T rq_denom =
             (rq != nullptr) ? (T{2} * rq_alpha * static_cast<T>(rq->lengthscale() * rq->lengthscale())) : T{1};
         const bool has_param1 = (per != nullptr) || (rq != nullptr);
-        const SquareDistRfpSource<T> src{.dense = dist, .packed = dist_packed, .n = n};
+        const SquareDistRfpSource<T> src{.dense = dist, .packed = dist_packed, .dense_f64 = dist_f64, .n = n};
 
         auto eval_rbf_range = [rbf_inv_2l2, exp_mode, need_value](
                                   const T* d2_seg, const T* w_seg, std::size_t count, double& g0_off, double& val_off
@@ -7756,7 +8098,15 @@ namespace cxxgpr::detail
             {
                 if (scr_sl.is_col_slice)
                 {
-                    d2_ptr = src.lower_col_ptr(scr_sl.anchor);
+                    if (!src.dense_f64.is_empty())
+                    {
+                        src.copy_lower_col(scr_sl.anchor, scr_sl.ptr, scr_sl.len);
+                        d2_ptr = scr_sl.ptr;
+                    }
+                    else
+                    {
+                        d2_ptr = src.lower_col_ptr(scr_sl.anchor);
+                    }
                 }
                 else
                 {
@@ -7991,10 +8341,10 @@ namespace cxxgpr::detail
     }
 
     template std::expected<void, GprError> leaf_apply_dist_rfp<double>(
-        const KernelLeaf&, MatrixRef<double>, RfpMut<double>, KernelExp, bool
+        const KernelLeaf&, MatrixRef<double>, RfpMut<double>, KernelExp, bool, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_apply_dist_rfp<float>(
-        const KernelLeaf&, MatrixRef<float>, RfpMut<float>, KernelExp, bool
+        const KernelLeaf&, MatrixRef<float>, RfpMut<float>, KernelExp, bool, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_apply_dist_packed_rfp<double>(
         const KernelLeaf&, std::span<const double>, std::size_t, RfpMut<double>, KernelExp, bool
@@ -8016,6 +8366,7 @@ namespace cxxgpr::detail
         RfpMut<double>,
         KernelExp,
         std::span<double>,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_apply_ard_packed_rfp<float>(
@@ -8026,7 +8377,8 @@ namespace cxxgpr::detail
         RfpMut<float>,
         KernelExp,
         std::span<float>,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_apply_ard_incremental_rfp<double>(
         const KernelLeaf&,
@@ -8041,6 +8393,7 @@ namespace cxxgpr::detail
         bool&,
         std::size_t&,
         bool,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_apply_ard_incremental_rfp<float>(
@@ -8056,7 +8409,8 @@ namespace cxxgpr::detail
         bool&,
         std::size_t&,
         bool,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_commit_ard_s2_rfp<double>(
         const KernelLeaf&,
@@ -8068,6 +8422,7 @@ namespace cxxgpr::detail
         std::span<double>,
         bool&,
         std::size_t&,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_commit_ard_s2_rfp<float>(
@@ -8080,7 +8435,8 @@ namespace cxxgpr::detail
         std::span<double>,
         bool&,
         std::size_t&,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
     template std::expected<double, GprError> leaf_ard_weighted_grads_rfp<double>(
         const KernelLeaf&,
@@ -8094,6 +8450,7 @@ namespace cxxgpr::detail
         bool,
         KernelExp,
         std::span<const double>,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<double, GprError> leaf_ard_weighted_grads_rfp<float>(
@@ -8108,7 +8465,8 @@ namespace cxxgpr::detail
         bool,
         KernelExp,
         std::span<const float>,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
     template std::expected<double, GprError> leaf_iso_weighted_grads_rfp<double>(
         const KernelLeaf&,
@@ -8120,7 +8478,8 @@ namespace cxxgpr::detail
         std::span<double>,
         bool,
         KernelExp,
-        std::span<const double>
+        std::span<const double>,
+        MatrixRef<double>
     );
     template std::expected<double, GprError> leaf_iso_weighted_grads_rfp<float>(
         const KernelLeaf&,
@@ -8132,7 +8491,8 @@ namespace cxxgpr::detail
         std::span<double>,
         bool,
         KernelExp,
-        std::span<const float>
+        std::span<const float>,
+        MatrixRef<double>
     );
 
 }  // namespace cxxgpr::detail

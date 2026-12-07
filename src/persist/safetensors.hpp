@@ -153,6 +153,11 @@ namespace cxxgpr::persist::detail
         /// @return True when name is present in records_.
         [[nodiscard]] bool contains(std::string_view name) const;
 
+        /// @brief Returns the declared dtype of tensor @p name if present in the parsed header index.
+        /// @param[in] name Tensor key name to look up.
+        /// @return Stored TensorDtype if found, or std::nullopt when absent.
+        [[nodiscard]] std::optional<TensorDtype> dtype_of(std::string_view name) const;
+
         /// @brief Returns a zero-copy F64 span into the mapped file after validating shape, alignment, and finiteness.
         /// @details Verifies tensor presence, TensorDtype::F64, exact shape equality, 8-byte pointer alignment,
         /// and finiteness of every stored double element.

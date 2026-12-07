@@ -370,6 +370,7 @@ The standard deviation includes the observation noise (`VarianceKind::Observatio
 | `query_k_star`, `query_scratch` | Cross-covariance $K_*$ (later $L^{-1}K_*$) and its scratch (n × m) |
 | `query_nested` | `NestedBuffers` for the cross-covariance tree |
 | `query_kss`, `query_diag_scratch` | Prior variances $k(x_*,x_*)$ and the diagonal-evaluation scratch |
+| `query_kss_f64`, `query_diag_scratch_f64` | Double-precision prior variances $k(x_*,x_*)$ and diagonal scratch used when `MixedPrecision` predicts with a retained `double` fallback factor |
 | `train_n`, `query_m`, `dims` | The capacities last requested |
 | `query_x_block_f64`, `query_k_block_f64`, `query_scratch_block_f64`, `query_nested_f64` | Double-precision column-block buffers (up to `refinement_column_block` columns) used by `MixedPrecision<ReevaluateKernel>` for predictive means |
 

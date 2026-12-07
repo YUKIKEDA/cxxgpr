@@ -242,7 +242,7 @@
 |---|---|---|---|---|
 | `x` | `[n, d]` | `F64` | 常に（距離のみのモデルは $d = 0$ なので省く） | 入力変換の前の学習入力 |
 | `y` | `[n]` | `F64` | 常に | 目的変数変換の前の学習目的変数 |
-| `l` | `[n(n+1)/2]`（`"rfp"`）または `[n, n]`（旧 `"dense"`） | `double`: `F64`、`single` と `mixed`: `F32` | `has_factor` が `true` | $K + (\sigma_n^2 + j) I$ の下三角コレスキー因子 $L$。`"rfp"` では 1 次元 normal lower RFP（`TRANSR='N'`、`UPLO='L'`）、`"dense"` では上三角を 0 で埋めた列優先行列 |
+| `l` | `[n(n+1)/2]`（`"rfp"`）または `[n, n]`（旧 `"dense"`） | `double`: `F64`、`single`: `F32`、`mixed`: `F32`（フォールバック時は `F64`） | `has_factor` が `true` | $K + (\sigma_n^2 + j) I$ の下三角コレスキー因子 $L$。`"rfp"` では 1 次元 normal lower RFP（`TRANSR='N'`、`UPLO='L'`）、`"dense"` では上三角を 0 で埋めた列優先行列 |
 | `alpha` | `[n]` | `single`: `F32`、`double` と `mixed`: `F64` | `has_factor` が `true` | 変換後の目的変数空間での重み $\alpha = (K + (\sigma_n^2 + j) I)^{-1}\mathbf{y}'$。$j$ は `factor_jitter` |
 | `d2.<k>` | スカラースロット: `[n(n+1)/2]`、ARD スロット: `[dims, n(n+1)/2]` | `double`: `F64`、`single` と `mixed`: `F32` | 供給距離のモデル。スロット $k$ ごとに 1 つ | スロット $k$ の、検査済みの学習距離の下三角（下記） |
 
@@ -263,7 +263,7 @@
 }
 ```
 
-`"mixed"` のモデルでは、同じヘッダーで `l` が `F32`（`data_offsets` の幅は $2 n(n+1)$ バイト）、`alpha` が `F64` になる。
+フォールバックのない `"mixed"` のモデルでは、同じヘッダーで `l` が `F32`（`data_offsets` の幅は $2 n(n+1)$ バイト）、`alpha` が `F64` になる。`F64` フォールバック因子を保持した `"mixed"` モデル（`uses_f64_factor() == true`）では、`l` も `F64` で保存される。
 
 ### Python での読み取り
 
@@ -308,7 +308,7 @@ def read_safetensors(path):
 9. `custom` ノードをレジストリで検索する。未知の `persist_id` は `PersistErrorKind::UnregisteredId`。
 10. `has_factor` が `false` なら、保存されたデータとハイパーパラメータから分解を再計算する。失敗は `GprErrorCode::CholeskyFailed`。
 
-`has_factor == true` のとき、ローダーは `l` と `alpha` を保存されたとおりに使い、再分解しない。`double` 精度かつ `factor_layout: "rfp"` では、`l` を読み取り専用のメモリマップへ直接結びつける。旧 `"dense"` チェックポイントは所有 RFP メモリへ詰め替え、それ以外の `l` はメモリへコピーする。
+`has_factor == true` のとき、ローダーは `l` と `alpha` を保存されたとおりに使い、再分解しない。`l` が `F64` かつ `factor_layout: "rfp"` の場合（`double` 精度、または `F64` フォールバック因子を保存した `mixed` モデル）、`l` を読み取り専用のメモリマップへ直接結びつける。旧 `"dense"` チェックポイントは所有 RFP メモリへ詰め替え、`F32` の因子はメモリへコピーする。
 
 ## エラー
 

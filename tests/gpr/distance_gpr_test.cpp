@@ -3606,4 +3606,370 @@ namespace
         }
     }
 
+    /// @brief Verifies MixedPrecision F64 Cholesky fallback on DistanceGpr retains l_factor_f64 and matches
+    /// DoublePrecision variance, covariance, sample, and LOO in both DistanceOnly and WithPoints modes.
+    TEST(DistanceGprTest, MixedPrecisionF64FallbackRetainsF64FactorAndMatchesDoubleInference)
+    {
+        // Spec: DES-05, DES-21
+        constexpr std::size_t n = 48U;
+        constexpr std::size_t m = 12U;
+        constexpr std::size_t d = 1U;
+        const Data data = make_data(n, m, d);
+        const Tables tbl = euclid_tables(data);
+
+        const auto make_lik = [](double noise)
+        {
+            auto lik = cxxgpr::GaussianLikelihood::create(1e-4)
+                           .value()
+                           .with_bounds(cxxgpr::Interval::create(1e-20, 1e5).value())
+                           .value();
+            EXPECT_TRUE(lik.set_params(std::array<double, 1>{std::log(noise)}).has_value());
+            return lik;
+        };
+        const auto zero_jitter = cxxgpr::JitterPolicy::fixed(0.0).value();
+        const auto small_lik = make_lik(1e-10);
+        const auto ok_lik = make_lik(0.1);
+
+        // Well-conditioned check: uses_f64_factor() == false.
+        {
+            const cxxgpr::ScalarDistance slot;
+            const auto dk = slot.rbf(cxxgpr::RbfKernel::create(0.5).value());
+            cxxgpr::DistanceSource train_src;
+            train_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(tbl.train.data(), n, n)).assume_valid(true);
+            const auto mp_ok =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(dk)
+                    .with_likelihood(ok_lik)
+                    .with_jitter(zero_jitter)
+                    .with_retain_distances(false)
+                    .factor(train_src, data.y);
+            ASSERT_TRUE(mp_ok.has_value());
+            EXPECT_FALSE(mp_ok->uses_f64_factor());
+            EXPECT_EQ(mp_ok->l_factor().order(), n);
+            EXPECT_EQ(mp_ok->l_factor_f64().order(), 0U);
+        }
+
+        // DistanceOnly fallback: ReevaluateKernel & PromoteStorage.
+        {
+            const cxxgpr::ScalarDistance slot;
+            const auto dk = slot.rbf(cxxgpr::RbfKernel::create(0.25).value());
+            cxxgpr::DistanceSource train_src;
+            train_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(tbl.train.data(), n, n)).assume_valid(true);
+            cxxgpr::DistanceSource cross_src;
+            cross_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(tbl.cross.data(), n, m)).assume_valid(true);
+            cxxgpr::DistanceSource query_src;
+            query_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(tbl.query.data(), m, m)).assume_valid(true);
+
+            const auto ref_f64 = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(dk)
+                                     .with_likelihood(small_lik)
+                                     .with_jitter(zero_jitter)
+                                     .factor(train_src, data.y);
+            ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
+            const auto ref_pred = ref_f64->predict(cross_src);
+            const auto ref_cov = ref_f64->predict_covariance(cross_src, query_src);
+            const auto ref_samples = ref_f64->sample(cross_src, query_src, 3U, 99U);
+            const auto ref_loo = ref_f64->loo_predict();
+            ASSERT_TRUE(ref_pred.has_value());
+            ASSERT_TRUE(ref_cov.has_value());
+            ASSERT_TRUE(ref_samples.has_value());
+            ASSERT_TRUE(ref_loo.has_value());
+
+            const auto mp =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(dk)
+                    .with_likelihood(small_lik)
+                    .with_jitter(zero_jitter)
+                    .with_retain_distances(false)
+                    .factor(train_src, data.y);
+            ASSERT_TRUE(mp.has_value()) << mp.error().message();
+            EXPECT_TRUE(mp->uses_f64_factor());
+            EXPECT_EQ(mp->l_factor().order(), 0U);
+            EXPECT_EQ(mp->l_factor_f64().order(), n);
+
+            cxxgpr::Prediction<double> out_pred;
+            ASSERT_TRUE(mp->predict_into(cross_src, out_pred).has_value());
+            {
+                const cxxgpr::test_support::NoAllocationScope no_alloc;
+                ASSERT_TRUE(mp->predict_into(cross_src, out_pred).has_value());
+            }
+            for (std::size_t j = 0U; j < m; ++j)
+            {
+                EXPECT_NEAR(out_pred.mean[j], ref_pred->mean[j], 1e-10);
+                EXPECT_NEAR(out_pred.variance[j], ref_pred->variance[j], 1e-12);
+            }
+
+            const auto cov = mp->predict_covariance(cross_src, query_src);
+            ASSERT_TRUE(cov.has_value());
+            for (std::size_t idx = 0U; idx < cov->covariance.size(); ++idx)
+            {
+                EXPECT_NEAR(cov->covariance[idx], ref_cov->covariance[idx], 1e-12);
+            }
+
+            const auto samples = mp->sample(cross_src, query_src, 3U, 99U);
+            ASSERT_TRUE(samples.has_value());
+            for (std::size_t idx = 0U; idx < samples->size(); ++idx)
+            {
+                EXPECT_NEAR((*samples)[idx], (*ref_samples)[idx], 1e-9);
+            }
+
+            const auto loo = mp->loo_predict();
+            ASSERT_TRUE(loo.has_value());
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                EXPECT_NEAR(loo->mean[i], ref_loo->mean[i], 1e-10);
+                EXPECT_NEAR(loo->variance[i], ref_loo->variance[i], 1e-11);
+            }
+        }
+
+        // WithPoints fallback: both ReevaluateKernel (small noise) and PromoteStorage (RejectedByAccept).
+        {
+            const cxxgpr::ScalarDistance s_slot;
+            const auto wp_dk = s_slot.rbf(cxxgpr::RbfKernel::create(0.25).value()).with_points()
+                + cxxgpr::KernelSpec(cxxgpr::LinearKernel::create(0.05).value());
+            cxxgpr::DistanceSource train_src;
+            train_src.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(tbl.train.data(), n, n)).assume_valid(true);
+            cxxgpr::DistanceSource cross_src;
+            cross_src.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(tbl.cross.data(), n, m)).assume_valid(true);
+            cxxgpr::DistanceSource query_src;
+            query_src.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(tbl.query.data(), m, m)).assume_valid(true);
+            const cxxgpr::MatrixRef<double> x_ref(data.x.data(), n, d, n);
+            const cxxgpr::MatrixRef<double> q_ref(data.q.data(), m, d, m);
+
+            const auto ref_wp =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision, cxxgpr::WithPoints>(wp_dk)
+                    .with_likelihood(small_lik)
+                    .with_jitter(zero_jitter)
+                    .factor(train_src, x_ref, data.y);
+            const auto mp_wp = cxxgpr::DistanceGpr<
+                cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>, cxxgpr::WithPoints>(wp_dk)
+                                   .with_likelihood(small_lik)
+                                   .with_jitter(zero_jitter)
+                                   .with_retain_distances(false)
+                                   .factor(train_src, x_ref, data.y);
+            ASSERT_TRUE(ref_wp.has_value());
+            ASSERT_TRUE(mp_wp.has_value());
+            EXPECT_TRUE(mp_wp->uses_f64_factor());
+            EXPECT_EQ(mp_wp->l_factor_f64().order(), n);
+
+            const auto ref_cov = ref_wp->predict_covariance(cross_src, query_src, q_ref);
+            const auto mp_cov = mp_wp->predict_covariance(cross_src, query_src, q_ref);
+            ASSERT_TRUE(ref_cov.has_value());
+            ASSERT_TRUE(mp_cov.has_value());
+            for (std::size_t idx = 0U; idx < mp_cov->covariance.size(); ++idx)
+            {
+                EXPECT_NEAR(mp_cov->covariance[idx], ref_cov->covariance[idx], 1e-11);
+            }
+
+            const auto ref_loo = ref_wp->loo_predict();
+            const auto mp_loo = mp_wp->loo_predict();
+            ASSERT_TRUE(ref_loo.has_value());
+            ASSERT_TRUE(mp_loo.has_value());
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                EXPECT_NEAR(mp_loo->variance[i], ref_loo->variance[i], 1e-10);
+            }
+        }
+        {
+            constexpr std::size_t n_ps = 64U;
+            constexpr std::size_t m_ps = 10U;
+            std::vector<double> x_ps(n_ps);
+            std::vector<double> y_ps(n_ps);
+            std::vector<double> q_ps(m_ps);
+            cxxgpr::Xoshiro256PlusPlus rng(31);
+            for (double& v : x_ps)
+            {
+                v = 1000.0 + rng.unit();
+            }
+            for (std::size_t i = 0U; i < n_ps; ++i)
+            {
+                y_ps[i] = std::sin(3.0 * (x_ps[i] - 1000.0)) + (0.05 * rng.unit_normal());
+            }
+            for (double& v : q_ps)
+            {
+                v = 1000.0 + rng.unit();
+            }
+            const std::vector<double> d2_tr = table(x_ps, n_ps, x_ps, n_ps, 1U, 0U);
+            const std::vector<double> d2_cr = table(x_ps, n_ps, q_ps, m_ps, 1U, 0U);
+            const std::vector<double> d2_qq = table(q_ps, m_ps, q_ps, m_ps, 1U, 0U);
+
+            const cxxgpr::ScalarDistance s_slot;
+            const auto ps_dk = s_slot.rbf(cxxgpr::RbfKernel::create(1.0).value()).with_points()
+                * cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.05).value());
+            cxxgpr::DistanceSource src_tr;
+            src_tr.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(d2_tr.data(), n_ps, n_ps)).assume_valid(true);
+            cxxgpr::DistanceSource src_cr;
+            src_cr.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(d2_cr.data(), n_ps, m_ps)).assume_valid(true);
+            cxxgpr::DistanceSource src_qq;
+            src_qq.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(d2_qq.data(), m_ps, m_ps)).assume_valid(true);
+            const cxxgpr::MatrixRef<double> x_ps_ref(x_ps.data(), n_ps, 1U, n_ps);
+            const cxxgpr::MatrixRef<double> q_ps_ref(q_ps.data(), m_ps, 1U, m_ps);
+
+            const auto ref_ps =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision, cxxgpr::WithPoints>(ps_dk)
+                    .with_noise_variance(1e-2)
+                    ->factor(src_tr, x_ps_ref, y_ps);
+            const auto mp_ps = cxxgpr::DistanceGpr<
+                cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>, cxxgpr::WithPoints>(ps_dk)
+                                   .with_noise_variance(1e-2)
+                                   ->with_retain_distances(false)
+                                   .factor(src_tr, x_ps_ref, y_ps);
+            ASSERT_TRUE(ref_ps.has_value());
+            ASSERT_TRUE(mp_ps.has_value());
+            const auto summary_ps = mp_ps->refinement_summary();
+            ASSERT_TRUE(summary_ps.has_value());
+            if (summary_ps.has_value())
+            {
+                EXPECT_EQ(summary_ps->status, cxxgpr::RefinementStatus::RejectedByAccept);
+            }
+            EXPECT_TRUE(mp_ps->uses_f64_factor());
+            EXPECT_EQ(mp_ps->l_factor().order(), 0U);
+            EXPECT_EQ(mp_ps->l_factor_f64().order(), n_ps);
+
+            const auto ref_cov = ref_ps->predict_covariance(src_cr, src_qq, q_ps_ref);
+            const auto mp_cov = mp_ps->predict_covariance(src_cr, src_qq, q_ps_ref);
+            ASSERT_TRUE(ref_cov.has_value());
+            ASSERT_TRUE(mp_cov.has_value());
+            for (std::size_t idx = 0U; idx < mp_cov->covariance.size(); ++idx)
+            {
+                EXPECT_NEAR(mp_cov->covariance[idx], ref_cov->covariance[idx], 1e-11);
+            }
+        }
+    }
+
+    /// @brief Verifies non-retained SinglePrecision and MixedPrecision DistanceGpr borrow double scalar and ARD
+    /// distance matrices zero-copy, preserve double accuracy in MixedPrecision, avoid float copies, and reject
+    /// overflow.
+    TEST(DistanceGprTest, HeterogeneousDoubleSourceZeroCopyBorrowAndOverflowValidation)
+    {
+        // Spec: DES-21
+        constexpr std::size_t n = 64U;
+        constexpr std::size_t m = 12U;
+        constexpr std::size_t d = 4U;
+        const Data data = make_data(n, m, d);
+        const Tables tbl = euclid_tables(data);
+        std::vector<std::vector<double>> ard_train_bufs(d);
+        std::vector<std::vector<double>> ard_cross_bufs(d);
+        std::vector<cxxgpr::MatrixRef<double>> ard_train_views;
+        std::vector<cxxgpr::MatrixRef<double>> ard_cross_views;
+        ard_train_views.reserve(d);
+        ard_cross_views.reserve(d);
+        for (std::size_t k = 0U; k < d; ++k)
+        {
+            ard_train_bufs[k] = table(data.x, n, data.x, n, d, k);
+            ard_cross_bufs[k] = table(data.x, n, data.q, m, d, k);
+            ard_train_views.emplace_back(ard_train_bufs[k].data(), n, n);
+            ard_cross_views.emplace_back(ard_cross_bufs[k].data(), n, m);
+        }
+
+        const cxxgpr::ScalarDistance s_slot;
+        const auto a_slot = cxxgpr::ArdDistance::create(d).value();
+        const auto dk = s_slot.rbf(cxxgpr::RbfKernel::create(0.7).value())
+            + (*a_slot.matern_ard(
+                cxxgpr::MaternArdKernel::create(
+                    std::array<double, 4>{0.6, 1.1, 0.9, 1.3}, cxxgpr::MaternNu::ThreeHalves
+                )
+                    .value()
+            ));
+
+        cxxgpr::DistanceSource train_src;
+        train_src.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(tbl.train.data(), n, n))
+            .bind_ard(a_slot.slot(), ard_train_views);
+        cxxgpr::DistanceSource cross_src;
+        cross_src.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(tbl.cross.data(), n, m))
+            .bind_ard(a_slot.slot(), ard_cross_views);
+
+        // SinglePrecision with retain == false borrows double inputs zero-copy -> bitwise identical to float copies
+        // while saving at least d * packed_len(n) * sizeof(float) heap bytes on the store.
+        {
+            std::size_t ret_alloc_bytes = 0U;
+            std::size_t bor_alloc_bytes = 0U;
+            const auto sp_ret = [&]()
+            {
+                const cxxgpr::test_support::AllocationBytesScope scope;
+                auto res = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::SinglePrecision>(dk)
+                               .with_retain_distances(true)
+                               .factor(train_src, data.y);
+                ret_alloc_bytes = scope.delta_bytes();
+                return res;
+            }();
+            const auto sp_bor = [&]()
+            {
+                const cxxgpr::test_support::AllocationBytesScope scope;
+                auto res = cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::SinglePrecision>(dk)
+                               .with_retain_distances(false)
+                               .factor(train_src, data.y);
+                bor_alloc_bytes = scope.delta_bytes();
+                return res;
+            }();
+            ASSERT_TRUE(sp_ret.has_value());
+            ASSERT_TRUE(sp_bor.has_value());
+            const std::size_t ard_packed_bytes = d * ((n * (n + 1U)) / 2U) * sizeof(float);
+            EXPECT_LE(bor_alloc_bytes + ard_packed_bytes, ret_alloc_bytes);
+
+            const auto pred_ret = sp_ret->predict(cross_src);
+            const auto pred_bor = sp_bor->predict(cross_src);
+            ASSERT_TRUE(pred_ret.has_value());
+            ASSERT_TRUE(pred_bor.has_value());
+            EXPECT_TRUE(bits_equal(pred_ret->mean, pred_bor->mean));
+            EXPECT_TRUE(bits_equal(pred_ret->variance, pred_bor->variance));
+
+            const auto lbfgs_ret = cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::SinglePrecision>(dk)
+                                       .with_retain_distances(true)
+                                       .fit(train_src, data.y);
+            const auto lbfgs_bor = cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::SinglePrecision>(dk)
+                                       .with_retain_distances(false)
+                                       .fit(train_src, data.y);
+            ASSERT_TRUE(lbfgs_ret.has_value());
+            ASSERT_TRUE(lbfgs_bor.has_value());
+            EXPECT_EQ(
+                std::bit_cast<std::uint64_t>(lbfgs_ret->neg_log_marginal_likelihood()),
+                std::bit_cast<std::uint64_t>(lbfgs_bor->neg_log_marginal_likelihood())
+            );
+        }
+
+        // MixedPrecision<ReevaluateKernel> with retain == false borrows double sources and promotes with full double
+        // precision rather than float-quantized tables, matching DoublePrecision tightly.
+        const auto ref_f64 =
+            cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(dk).factor(train_src, data.y);
+        const auto mp_bor =
+            cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(dk)
+                .with_retain_distances(false)
+                .factor(train_src, data.y);
+        ASSERT_TRUE(ref_f64.has_value());
+        ASSERT_TRUE(mp_bor.has_value());
+        const auto p_f64 = ref_f64->predict(cross_src);
+        const auto p_mp = mp_bor->predict(cross_src);
+        ASSERT_TRUE(p_f64.has_value());
+        ASSERT_TRUE(p_mp.has_value());
+        for (std::size_t j = 0U; j < m; ++j)
+        {
+            EXPECT_NEAR(p_mp->mean[j], p_f64->mean[j], 1e-11);
+            EXPECT_NEAR(p_mp->variance[j], p_f64->variance[j], 1e-6);
+        }
+
+        // Overflow (> FLT_MAX) in double inputs must be rejected even when non-retained zero-copy borrowing is active.
+        {
+            std::vector<double> bad_sq = tbl.train;
+            bad_sq[1U] = 1e300;
+            bad_sq[n] = 1e300;
+            cxxgpr::DistanceSource bad_train;
+            bad_train.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(bad_sq.data(), n, n))
+                .bind_ard(a_slot.slot(), ard_train_views);
+            const auto err =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(dk)
+                    .with_retain_distances(false)
+                    .factor(bad_train, data.y);
+            ASSERT_FALSE(err.has_value());
+            EXPECT_EQ(err.error().code(), cxxgpr::GprErrorCode::InvalidDistance);
+        }
+        {
+            std::vector<double> bad_cross = tbl.cross;
+            bad_cross[0U] = 1e300;
+            cxxgpr::DistanceSource bad_q;
+            bad_q.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(bad_cross.data(), n, m))
+                .bind_ard(a_slot.slot(), ard_cross_views);
+            const auto err = mp_bor->predict(bad_q);
+            ASSERT_FALSE(err.has_value());
+            EXPECT_EQ(err.error().code(), cxxgpr::GprErrorCode::InvalidDistance);
+        }
+    }
+
 }  // namespace
