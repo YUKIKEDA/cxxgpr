@@ -144,11 +144,26 @@ jobs:
         run: |
           cmake --preset ${{ matrix.preset }}
           cmake --build --preset ${{ matrix.preset }}
+          set +e
           if [ -n "$CI_TEST_REGEX" ]; then
             ctest --preset ${{ matrix.preset }} -R "$CI_TEST_REGEX"
           else
             ctest --preset ${{ matrix.preset }}
           fi
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] && [ "${{ matrix.preset }}" = "linux-debug" ]; then
+            echo "=== PT_TLS of cxxgpr_test_gpr_models ==="
+            readelf -l out/build/linux-debug/tests/cxxgpr_test_gpr_models | grep -A 2 TLS || true
+            sudo apt-get update -qq && sudo apt-get install -y -qq gdb
+            echo "=== gdb backtrace ==="
+            gdb -batch \
+              -ex "run --gtest_filter=GprModelsTest.DeepAlternatingTreeFitPredictCovarianceLooFitInSmallStack" \
+              -ex "bt 40" \
+              -ex "info registers rsp rbp" \
+              out/build/linux-debug/tests/cxxgpr_test_gpr_models || true
+          fi
+          exit "$rc"
       - name: Check numeric canary baseline
         if: matrix.preset == 'linux-release'
         run: python3 -X utf8 tools/qa/results.py check --if-certified --case numeric-canary --run out/build/linux-release/cxxgpr_numeric_canary
