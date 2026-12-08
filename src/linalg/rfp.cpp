@@ -119,8 +119,9 @@ namespace cxxgpr::linalg::rfp
                 {
                     return fin;
                 }
+                return require_positive_diag(l);
             }
-            return require_positive_diag(l);
+            return {};
         }
 
         /// @brief Validates both RFP factor `l` and dense right-hand side `rhs` prior to in-place solve.
