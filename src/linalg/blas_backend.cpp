@@ -5389,6 +5389,105 @@ namespace cxxgpr::detail
             blas_syrk_lower(true, m, n, T{-1}, v_ptr, n, T{1}, cov_ptr, ldc);
         }
 
+#if defined(CXXGPR_HAS_OPENBLAS) && !defined(NDEBUG)
+        /// @brief Upper bound on `m * n * k` for OpenBLAS `dgemm`/`sgemm` small-matrix kernels.
+        /// @details OpenBLAS x86_64 small-matrix kernels (`dgemm_small_kernel_*`, `sgemm_small_kernel_*`)
+        /// are dispatched when `m * n * k <= 1,000,000`. In unoptimized `-O0` Debug builds (e.g., vcpkg
+        /// `x64-linux` Debug), those AVX-512 kernels spill vector temporaries onto a >90 KiB stack frame,
+        /// overflowing small thread stacks (128 KiB). Routing those Debug calls to a compact scalar GEMM
+        /// keeps stack usage bounded without affecting Release performance.
+        constexpr std::size_t kOpenBlasDebugSmallGemmMaxOps = 1'000'000U;
+
+        /// @brief Returns true when `m * n * k <= kOpenBlasDebugSmallGemmMaxOps` without overflow.
+        /// @param[in] m Positive row count of `op(A)` and `C`.
+        /// @param[in] n Positive column count of `op(B)` and `C`.
+        /// @param[in] k Positive inner contraction dimension.
+        /// @return True if `m * n * k` falls within OpenBLAS's small-matrix kernel threshold.
+        [[nodiscard]] constexpr bool is_openblas_debug_small_gemm(
+            const std::size_t m, const std::size_t n, const std::size_t k
+        ) noexcept
+        {
+            return (m <= kOpenBlasDebugSmallGemmMaxOps) && (n <= kOpenBlasDebugSmallGemmMaxOps / m)
+                && (k <= (kOpenBlasDebugSmallGemmMaxOps / m) / n);
+        }
+
+        /// @brief Compact scalar column-major GEMM `C = alpha * op(A) * op(B) + beta * C`.
+        /// @tparam T Floating-point scalar type (`double` or `float`).
+        /// @param[in] trans_a Transpose flag for matrix A.
+        /// @param[in] trans_b Transpose flag for matrix B.
+        /// @param[in] m Number of rows of `op(A)` and `C`.
+        /// @param[in] n Number of columns of `op(B)` and `C`.
+        /// @param[in] k Inner contraction dimension.
+        /// @param[in] alpha Scalar multiplier for `op(A) * op(B)`.
+        /// @param[in] a Pointer to column-major matrix A.
+        /// @param[in] lda Leading dimension of A.
+        /// @param[in] b Pointer to column-major matrix B.
+        /// @param[in] ldb Leading dimension of B.
+        /// @param[in] beta Scalar multiplier for C.
+        /// @param[in,out] c Pointer to column-major output matrix C.
+        /// @param[in] ldc Leading dimension of C.
+        template <typename T>
+        void openblas_debug_small_gemm(
+            const bool trans_a,
+            const bool trans_b,
+            const std::size_t m,
+            const std::size_t n,
+            const std::size_t k,
+            const T alpha,
+            const T* const a,
+            const std::size_t lda,
+            const T* const b,
+            const std::size_t ldb,
+            const T beta,
+            T* const c,
+            const std::size_t ldc
+        ) noexcept
+        {
+            for (std::size_t j = 0U; j < n; ++j)
+            {
+                T* const c_col = c + (j * ldc);
+                if (beta == T{0})
+                {
+                    for (std::size_t i = 0U; i < m; ++i)
+                    {
+                        c_col[i] = T{0};
+                    }
+                }
+                else if (beta != T{1})
+                {
+                    for (std::size_t i = 0U; i < m; ++i)
+                    {
+                        c_col[i] *= beta;
+                    }
+                }
+                if (alpha == T{0})
+                {
+                    continue;
+                }
+                for (std::size_t p = 0U; p < k; ++p)
+                {
+                    const T b_pj = trans_b ? b[j + (p * ldb)] : b[p + (j * ldb)];
+                    const T scaled_b = alpha * b_pj;
+                    if (!trans_a)
+                    {
+                        const T* const a_col = a + (p * lda);
+                        for (std::size_t i = 0U; i < m; ++i)
+                        {
+                            c_col[i] += a_col[i] * scaled_b;
+                        }
+                    }
+                    else
+                    {
+                        for (std::size_t i = 0U; i < m; ++i)
+                        {
+                            c_col[i] += a[p + (i * lda)] * scaled_b;
+                        }
+                    }
+                }
+            }
+        }
+#endif  // defined(CXXGPR_HAS_OPENBLAS) && !defined(NDEBUG)
+
     }  // namespace
 
     /// @brief Computes C = alpha * op(A) * op(B) + beta * C for column-major double matrices.
@@ -5442,6 +5541,13 @@ namespace cxxgpr::detail
             return;
         }
 #if defined(CXXGPR_HAS_MKL) || defined(CXXGPR_HAS_OPENBLAS)
+#    if defined(CXXGPR_HAS_OPENBLAS) && !defined(NDEBUG)
+        if (is_openblas_debug_small_gemm(m, n, k))
+        {
+            openblas_debug_small_gemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+            return;
+        }
+#    endif
 #    ifdef CXXGPR_HAS_MKL
         const MklLocalThreadsGuard mkl_guard(m <= 256U && n <= 256U && k <= 256U);
 #    endif
@@ -5508,6 +5614,13 @@ namespace cxxgpr::detail
             return;
         }
 #if defined(CXXGPR_HAS_MKL) || defined(CXXGPR_HAS_OPENBLAS)
+#    if defined(CXXGPR_HAS_OPENBLAS) && !defined(NDEBUG)
+        if (is_openblas_debug_small_gemm(m, n, k))
+        {
+            openblas_debug_small_gemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+            return;
+        }
+#    endif
 #    ifdef CXXGPR_HAS_MKL
         const MklLocalThreadsGuard mkl_guard(m <= 256U && n <= 256U && k <= 256U);
 #    endif
