@@ -389,7 +389,7 @@ namespace cxxgpr::detail
             /// @brief Packed lower-triangular scalar span when non-empty.
             std::span<const T> packed{};
             /// @brief Borrowed double column-major square view narrowed on the fly when non-empty.
-            MatrixRef<double> dense_f64;
+            MatrixRef<double> dense_f64{};
             /// @brief Square matrix order `n`.
             std::size_t n{0U};
 
@@ -3642,7 +3642,7 @@ namespace cxxgpr::detail
             /// @brief Borrowed per-dimension column-major `(n, n)` views when non-empty.
             std::span<const MatrixRef<T>> borrowed{};
             /// @brief Borrowed double per-dimension `(n, n)` views narrowed on the fly when non-empty.
-            std::span<const MatrixRef<double>> borrowed_f64;
+            std::span<const MatrixRef<double>> borrowed_f64{};
             /// @brief Square matrix order `n`.
             std::size_t n{0U};
             /// @brief Lower-triangle entry count per dimension `n * (n + 1) / 2`.
@@ -6420,7 +6420,7 @@ namespace cxxgpr::detail
             /// @brief Packed column-major lower-triangle span when @ref dense and @ref dense_f64 are empty.
             std::span<const T> packed{};
             /// @brief Borrowed double square matrix narrowed on the fly when non-empty.
-            MatrixRef<double> dense_f64;
+            MatrixRef<double> dense_f64{};
             /// @brief Square matrix order n.
             std::size_t n = 0;
 

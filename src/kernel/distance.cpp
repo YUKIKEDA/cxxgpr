@@ -2771,20 +2771,20 @@ namespace cxxgpr
         struct ScalarSquareView
         {
             /// @brief Contiguous dense matrix view matching storage scalar `T`.
-            MatrixRef<T> dense;
+            MatrixRef<T> dense{};
             /// @brief Packed lower-triangular scalar distance buffer matching storage scalar `T`.
-            std::span<const T> packed;
+            std::span<const T> packed{};
             /// @brief Borrowed double matrix view narrowed on the fly when `T` is float.
-            MatrixRef<double> f64;
+            MatrixRef<double> f64{};
         };
 
         /// @brief Non-owning view descriptor for one scalar slot of a rectangular cross distance store.
         struct ScalarCrossView
         {
             /// @brief Contiguous dense matrix view matching storage scalar `T`.
-            MatrixRef<T> view;
+            MatrixRef<T> view{};
             /// @brief Borrowed double matrix view narrowed on the fly when `T` is float.
-            MatrixRef<double> f64;
+            MatrixRef<double> f64{};
         };
 
         /// @brief Resolves one scalar slot of a square store as dense, packed lower span, or borrowed double view.
