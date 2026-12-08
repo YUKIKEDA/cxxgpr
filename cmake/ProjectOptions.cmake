@@ -30,6 +30,7 @@ function(cxxgpr_configure_target target)
             -Wconversion
             -Wsign-conversion
             -fno-fast-math
+            -ffp-contract=off
         )
         if(CXXGPR_ARCH_KEY STREQUAL "x64")
             if(CXXGPR_X86_ISA STREQUAL "AVX512")
