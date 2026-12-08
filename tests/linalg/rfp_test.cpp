@@ -254,7 +254,7 @@ namespace
     {
         constexpr std::array<std::size_t, 12> sizes{1U, 2U, 3U, 4U, 5U, 7U, 15U, 16U, 63U, 64U, 65U, 129U};
         const bool is_f64 = std::same_as<Scalar, double>;
-        const Scalar shift = is_f64 ? Scalar{0.05} : Scalar{0.05F};
+        const Scalar shift = is_f64 ? static_cast<Scalar>(0.05) : static_cast<Scalar>(0.05F);
         const double l_tol = is_f64 ? 1e-12 : 1e-5;
         const double w_tol = is_f64 ? 1e-11 : 1e-4;
 
@@ -805,7 +805,7 @@ namespace
 
         // Non-finite inputs across A11, A21, T22
         constexpr std::size_t n = 9U;
-        for (const auto [r, c] : std::array<std::pair<std::size_t, std::size_t>, 3>{
+        for (const auto& [r, c] : std::array<std::pair<std::size_t, std::size_t>, 3>{
                  {{1U, 1U}, {6U, 1U}, {7U, 6U}}
         })
         {
