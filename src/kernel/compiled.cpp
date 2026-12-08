@@ -2888,7 +2888,7 @@ namespace cxxgpr
             std::optional<GprError>& err;
         };
 
-        /// @brief Recursive body of `eval_hess_points` with minimal stack frame size.
+        /// @brief Iterative body of `eval_hess_points` with bounded stack usage on deep kernel trees.
         /// @param[in] term Compiled AST node.
         /// @param[out] d2_k Output second-derivative matrix.
         /// @param[in] level_idx Current nesting depth inside `ctx.nested`.
@@ -2898,59 +2898,135 @@ namespace cxxgpr
             const Term& term, const MatrixMut<T>& d2_k, std::size_t level_idx, const HessPointsCtx& ctx
         ) const
         {
-            if (const auto* leaf = std::get_if<LeafRef>(&term))
+            struct PendingProduct
             {
-                return hess_leaf_points_step(
-                    *leaf, ctx.x, d2_k, ctx.i, ctx.j, ctx.uplo, ctx.nested, level_idx, ctx.cache, ctx.err
-                );
-            }
-            if (const auto* s = std::get_if<SumTerm>(&term))
+                const ProductTerm* prod{nullptr};
+                std::size_t owner{0U};
+            };
+
+            constexpr std::size_t kInlineDepth = 144U;
+            std::array<PendingProduct, kInlineDepth> inline_pending{};
+            std::vector<PendingProduct> overflow_pending;
+            std::size_t pending_count = 0U;
+
+            auto push_pending = [&](const ProductTerm* prod, std::size_t owner)
             {
-                for (const auto& child : s->terms)
+                const PendingProduct item{prod, owner};
+                if (pending_count < kInlineDepth)
                 {
-                    const bool has_i = contains_param(child, ctx.i);
-                    const bool has_j = contains_param(child, ctx.j);
-                    if (has_i && has_j)
+                    inline_pending[pending_count] = item;
+                }
+                else
+                {
+                    overflow_pending.push_back(item);
+                }
+                ++pending_count;
+            };
+            auto pop_pending = [&]() noexcept -> PendingProduct
+            {
+                --pending_count;
+                if (pending_count < kInlineDepth)
+                {
+                    return inline_pending[pending_count];
+                }
+                const PendingProduct item = overflow_pending.back();
+                overflow_pending.pop_back();
+                return item;
+            };
+
+            const Term* cur = &term;
+            for (;;)
+            {
+                if (const auto* leaf = std::get_if<LeafRef>(cur))
+                {
+                    if (!hess_leaf_points_step(
+                            *leaf, ctx.x, d2_k, ctx.i, ctx.j, ctx.uplo, ctx.nested, level_idx, ctx.cache, ctx.err
+                        ))
                     {
-                        return eval_hess_points_rec(child, d2_k, level_idx, ctx);
+                        return false;
                     }
-                    if (has_i || has_j)
+                    break;
+                }
+                if (const auto* s = std::get_if<SumTerm>(cur))
+                {
+                    const Term* next = nullptr;
+                    bool vanished = false;
+                    for (const auto& child : s->terms)
                     {
-                        // Mixed partial derivatives across separate summands vanish identically.
-                        fill_region(d2_k, T{0}, ctx.uplo);
-                        return true;
+                        const bool has_i = contains_param(child, ctx.i);
+                        const bool has_j = contains_param(child, ctx.j);
+                        if (has_i && has_j)
+                        {
+                            next = &child;
+                            break;
+                        }
+                        if (has_i || has_j)
+                        {
+                            // Mixed partial derivatives across separate summands vanish identically.
+                            fill_region(d2_k, T{0}, ctx.uplo);
+                            vanished = true;
+                            break;
+                        }
+                    }
+                    if (next != nullptr)
+                    {
+                        cur = next;
+                        continue;
+                    }
+                    if (vanished)
+                    {
+                        break;
+                    }
+                    return fail_param_out_of_range(ctx.err);
+                }
+
+                const auto& p = std::get<ProductTerm>(*cur);
+                std::size_t owner_i = p.terms.size();
+                std::size_t owner_j = p.terms.size();
+                for (std::size_t m = 0; m < p.terms.size(); ++m)
+                {
+                    if (contains_param(p.terms[m], ctx.i))
+                    {
+                        owner_i = m;
+                    }
+                    if (contains_param(p.terms[m], ctx.j))
+                    {
+                        owner_j = m;
                     }
                 }
-                return fail_param_out_of_range(ctx.err);
-            }
-            const auto& p = std::get<ProductTerm>(term);
-            std::size_t owner_i = p.terms.size();
-            std::size_t owner_j = p.terms.size();
-            for (std::size_t m = 0; m < p.terms.size(); ++m)
-            {
-                if (contains_param(p.terms[m], ctx.i))
+                if (owner_i == p.terms.size() || owner_j == p.terms.size())
                 {
-                    owner_i = m;
+                    return fail_param_out_of_range(ctx.err);
                 }
-                if (contains_param(p.terms[m], ctx.j))
+                // Same-factor Hessian times remaining sibling factor Grams.
+                if (owner_i == owner_j)
                 {
-                    owner_j = m;
+                    push_pending(&p, owner_i);
+                    cur = &p.terms[owner_i];
+                    continue;
                 }
-            }
-            if (owner_i == p.terms.size() || owner_j == p.terms.size())
-            {
-                return fail_param_out_of_range(ctx.err);
-            }
-            // Same-factor Hessian times remaining sibling factor Grams.
-            if (owner_i == owner_j)
-            {
-                if (!eval_hess_points_rec(p.terms[owner_i], d2_k, level_idx, ctx))
+                // Cross-factor Hessian: multiply gradients of owner_i and owner_j by any remaining factors.
+                const GradPointsCtx gctx{
+                    .x = ctx.x,
+                    .uplo = ctx.uplo,
+                    .scratch_a = ctx.scratch_b,
+                    .scratch_b = ctx.scratch_c,
+                    .nested = ctx.nested,
+                    .cache = ctx.cache,
+                    .err = ctx.err,
+                };
+                if (!eval_grad_points_rec(p.terms[owner_i], d2_k, ctx.i, level_idx, gctx))
                 {
                     return false;
                 }
+                if (!eval_grad_points_rec(p.terms[owner_j], ctx.scratch_a, ctx.j, level_idx, gctx))
+                {
+                    return false;
+                }
+                mul_into(d2_k, ctx.scratch_a.as_ref(), ctx.uplo);
                 for (std::size_t m = 0; m < p.terms.size(); ++m)
                 {
-                    if (m == owner_i)
+                    if (m == owner_i || m == owner_j)
                     {
                         continue;
                     }
@@ -2963,41 +3039,27 @@ namespace cxxgpr
                     }
                     mul_into(d2_k, ctx.scratch_b.as_ref(), ctx.uplo);
                 }
-                return true;
+                break;
             }
-            // Cross-factor Hessian: multiply gradients of owner_i and owner_j by any remaining factors.
-            const GradPointsCtx gctx{
-                .x = ctx.x,
-                .uplo = ctx.uplo,
-                .scratch_a = ctx.scratch_b,
-                .scratch_b = ctx.scratch_c,
-                .nested = ctx.nested,
-                .cache = ctx.cache,
-                .err = ctx.err,
-            };
-            if (!eval_grad_points_rec(p.terms[owner_i], d2_k, ctx.i, level_idx, gctx))
+
+            while (pending_count > 0U)
             {
-                return false;
-            }
-            if (!eval_grad_points_rec(p.terms[owner_j], ctx.scratch_a, ctx.j, level_idx, gctx))
-            {
-                return false;
-            }
-            mul_into(d2_k, ctx.scratch_a.as_ref(), ctx.uplo);
-            for (std::size_t m = 0; m < p.terms.size(); ++m)
-            {
-                if (m == owner_i || m == owner_j)
+                const PendingProduct item = pop_pending();
+                for (std::size_t m = 0; m < item.prod->terms.size(); ++m)
                 {
-                    continue;
+                    if (m == item.owner)
+                    {
+                        continue;
+                    }
+                    if (!eval_term_points_rec(
+                            item.prod->terms[m], ctx.x, ctx.scratch_b, ctx.uplo, ctx.scratch_c, ctx.nested, level_idx,
+                            ctx.cache, ctx.err
+                        ))
+                    {
+                        return false;
+                    }
+                    mul_into(d2_k, ctx.scratch_b.as_ref(), ctx.uplo);
                 }
-                if (!eval_term_points_rec(
-                        p.terms[m], ctx.x, ctx.scratch_b, ctx.uplo, ctx.scratch_c, ctx.nested, level_idx, ctx.cache,
-                        ctx.err
-                    ))
-                {
-                    return false;
-                }
-                mul_into(d2_k, ctx.scratch_b.as_ref(), ctx.uplo);
             }
             return true;
         }
@@ -5067,128 +5129,302 @@ namespace cxxgpr
             return val;
         }
 
-        /// @brief Recursively propagates RFP adjoint weights down an AST term to accumulate parameter gradients.
-        /// @param[in] term Current AST term.
-        /// @param[in] weight Incoming symmetric RFP adjoint matrix.
-        /// @param[in] grad_offset Base offset into `ctx.out_grads`.
-        /// @param[in] walk_cursor Next free slot in `ctx.weighted_bufs`.
-        /// @param[in] need_value True when caller requires `<weight, K_term>_F`.
+        /// @brief Stack frame for iterative RFP adjoint weight propagation across deep kernel trees.
+        struct WalkWeightedRfpFrame
+        {
+            /// @brief Active AST node category for this frame.
+            enum class Kind : std::uint8_t
+            {
+                /// @brief SumTerm frame accumulating child value contractions.
+                Sum,
+                /// @brief ProductTerm frame with a single varying child and optional constant scale.
+                ProductSingle,
+                /// @brief ProductTerm frame with multiple varying children sharing prepared factor buffers.
+                ProductMulti,
+            };
+
+            /// @brief Active AST node category.
+            Kind kind{Kind::Sum};
+            /// @brief True when the parent requires `<weight, K_term>_F`.
+            bool need_value{false};
+            /// @brief True when the ProductTerm contains constant factors.
+            bool has_const{false};
+            /// @brief Pointer to the AST node represented by this frame.
+            const Term* term{nullptr};
+            /// @brief Incoming symmetric RFP adjoint matrix for this node.
+            RfpRef<T> weight{};
+            /// @brief Base offset into `ctx.out_grads`.
+            std::size_t grad_offset{0U};
+            /// @brief Base adjoint buffer slot in `ctx.weighted_bufs`.
+            std::size_t walk_cursor{0U};
+            /// @brief Index of the next child term to visit.
+            std::size_t child_idx{0U};
+            /// @brief Accumulated parameter offset across visited children.
+            std::size_t p_off{0U};
+            /// @brief Parameter offset of the single varying factor in a ProductSingle frame.
+            std::size_t varying_off{0U};
+            /// @brief Parameter count of the single varying factor in a ProductSingle frame.
+            std::size_t varying_count{0U};
+            /// @brief Base slot in `ctx.weighted_bufs` storing prepared ProductMulti factor Grams.
+            std::size_t g_base{0U};
+            /// @brief First free adjoint slot after prepared ProductMulti factor Grams.
+            std::size_t next_cursor{0U};
+            /// @brief Number of varying factors in a ProductMulti frame.
+            std::size_t varying{0U};
+            /// @brief Index of the next varying factor in a ProductMulti frame.
+            std::size_t cur_v{0U};
+            /// @brief Folded constant factor product for ProductSingle and ProductMulti frames.
+            T scale{T{1}};
+            /// @brief Running sum of child `<weight, K_child>_F` contractions for Sum frames.
+            double accum{0.0};
+        };
+
+        /// @brief Iteratively propagates RFP adjoint weights down an AST term to accumulate parameter gradients.
+        /// @details Uses a compact inline frame stack (falling back to heap storage only beyond 144 levels) so deep
+        /// alternating kernel trees stay within tight thread stack budgets even in unoptimized Debug builds while
+        /// preserving zero heap allocations on normal hot paths.
+        /// @param[in] root_term Root AST term.
+        /// @param[in] root_weight Incoming symmetric RFP adjoint matrix.
+        /// @param[in] root_grad_offset Base offset into `ctx.out_grads`.
+        /// @param[in] root_walk_cursor Next free slot in `ctx.weighted_bufs`.
+        /// @param[in] root_need_value True when caller requires `<weight, K_term>_F`.
         /// @param[in] ctx Shared contraction context.
-        /// @param[out] out_val Receives `<weight, K_term>_F` when `need_value` is true.
+        /// @param[out] out_val Receives `<weight, K_term>_F` when `root_need_value` is true.
         /// @return True on success, false if `ctx.err` records an error.
         [[nodiscard]] bool walk_weighted_rfp_rec(
-            const Term& term,
-            const RfpRef<T>& weight,
-            std::size_t grad_offset,
-            std::size_t walk_cursor,
-            bool need_value,
+            const Term& root_term,
+            const RfpRef<T>& root_weight,
+            std::size_t root_grad_offset,
+            std::size_t root_walk_cursor,
+            bool root_need_value,
             const WalkWeightedRfpCtx& ctx,
             double& out_val
         ) const
         {
-            if (const auto* s = std::get_if<SumTerm>(&term))
+            constexpr std::size_t kInlineDepth = 144U;
+            std::array<WalkWeightedRfpFrame, kInlineDepth> inline_frames{};
+            std::vector<WalkWeightedRfpFrame> overflow_frames;
+            std::size_t depth = 0U;
+
+            auto push_frame = [&](const WalkWeightedRfpFrame& frame)
             {
-                std::size_t p_off = 0U;
-                double value = 0.0;
-                for (const auto& child : s->terms)
+                if (depth < kInlineDepth)
                 {
-                    const auto [cb, ce] = param_range(child);
-                    double child_val = 0.0;
-                    if (!walk_weighted_rfp_rec(
-                            child, weight, grad_offset + p_off, walk_cursor, need_value, ctx, child_val
+                    inline_frames[depth] = frame;
+                }
+                else
+                {
+                    overflow_frames.push_back(frame);
+                }
+                ++depth;
+            };
+            auto top_frame = [&]() noexcept -> WalkWeightedRfpFrame&
+            {
+                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames.back();
+            };
+            auto pop_frame = [&]() noexcept
+            {
+                if (depth > kInlineDepth)
+                {
+                    overflow_frames.pop_back();
+                }
+                --depth;
+            };
+
+            const Term* cur_term = &root_term;
+            RfpRef<T> cur_weight = root_weight;
+            std::size_t cur_grad_offset = root_grad_offset;
+            std::size_t cur_walk_cursor = root_walk_cursor;
+            bool cur_need_value = root_need_value;
+
+            for (;;)
+            {
+                bool has_completed = false;
+                double completed_val = 0.0;
+
+                if (const auto* s = std::get_if<SumTerm>(cur_term))
+                {
+                    if (s->terms.empty())
+                    {
+                        completed_val = 0.0;
+                        has_completed = true;
+                    }
+                    else
+                    {
+                        const auto [cb, ce] = param_range(s->terms[0]);
+                        WalkWeightedRfpFrame frame{};
+                        frame.kind = WalkWeightedRfpFrame::Kind::Sum;
+                        frame.need_value = cur_need_value;
+                        frame.term = cur_term;
+                        frame.weight = cur_weight;
+                        frame.grad_offset = cur_grad_offset;
+                        frame.walk_cursor = cur_walk_cursor;
+                        frame.child_idx = 1U;
+                        frame.p_off = ce - cb;
+                        frame.accum = 0.0;
+                        push_frame(frame);
+                        cur_term = &s->terms[0];
+                        continue;
+                    }
+                }
+                else if (const auto* leaf = std::get_if<LeafRef>(cur_term))
+                {
+                    if (!walk_weighted_rfp_leaf_step(
+                            *leaf, cur_weight, ctx.out_grads.subspan(cur_grad_offset, leaf->param_count),
+                            cur_need_value, ctx, completed_val
                         ))
                     {
                         return false;
                     }
-                    value += child_val;
-                    p_off += (ce - cb);
+                    has_completed = true;
                 }
-                out_val = value;
-                return true;
-            }
-            if (const auto* leaf = std::get_if<LeafRef>(&term))
-            {
-                return walk_weighted_rfp_leaf_step(
-                    *leaf, weight, ctx.out_grads.subspan(grad_offset, leaf->param_count), need_value, ctx, out_val
-                );
-            }
-
-            const auto& p = std::get<ProductTerm>(term);
-            const std::size_t varying = varying_factors(p.terms);
-            const T scale = constant_scale(p.terms);
-            const bool has_const = (varying < p.terms.size());
-
-            if (varying == 0U)
-            {
-                walk_weighted_rfp_const_only(p, weight, scale, grad_offset, ctx, out_val);
-                return true;
-            }
-
-            if (varying == 1U)
-            {
-                double val = 0.0;
-                std::size_t p_off = 0U;
-                std::size_t varying_off = 0U;
-                std::size_t varying_count = 0U;
-                for (const auto& f : p.terms)
+                else
                 {
-                    const auto [fb, fe] = param_range(f);
-                    const std::size_t count = fe - fb;
-                    if (!is_constant_term(f))
+                    const auto& p = std::get<ProductTerm>(*cur_term);
+                    const std::size_t varying = varying_factors(p.terms);
+                    const T scale = constant_scale(p.terms);
+                    const bool has_const = (varying < p.terms.size());
+
+                    if (varying == 0U)
                     {
-                        varying_off = p_off;
-                        varying_count = count;
-                        if (!walk_weighted_rfp_rec(
-                                f, weight, grad_offset + p_off, walk_cursor, need_value || has_const, ctx, val
-                            ))
+                        walk_weighted_rfp_const_only(p, cur_weight, scale, cur_grad_offset, ctx, completed_val);
+                        has_completed = true;
+                    }
+                    else if (varying == 1U)
+                    {
+                        std::size_t p_off = 0U;
+                        std::size_t varying_off = 0U;
+                        std::size_t varying_count = 0U;
+                        const Term* varying_term = nullptr;
+                        for (const auto& f : p.terms)
+                        {
+                            const auto [fb, fe] = param_range(f);
+                            const std::size_t count = fe - fb;
+                            if (!is_constant_term(f))
+                            {
+                                varying_off = p_off;
+                                varying_count = count;
+                                varying_term = &f;
+                                break;
+                            }
+                            p_off += count;
+                        }
+                        WalkWeightedRfpFrame frame{};
+                        frame.kind = WalkWeightedRfpFrame::Kind::ProductSingle;
+                        frame.need_value = cur_need_value;
+                        frame.has_const = has_const;
+                        frame.term = cur_term;
+                        frame.grad_offset = cur_grad_offset;
+                        frame.varying_off = varying_off;
+                        frame.varying_count = varying_count;
+                        frame.scale = scale;
+                        push_frame(frame);
+                        cur_term = varying_term;
+                        cur_grad_offset += varying_off;
+                        cur_need_value = cur_need_value || has_const;
+                        continue;
+                    }
+                    else
+                    {
+                        const bool use_kept = (ctx.kept_root == cur_term);
+                        const std::size_t g_base = use_kept ? ctx.kept_offset : cur_walk_cursor;
+                        const std::size_t next_cursor = use_kept ? cur_walk_cursor : (cur_walk_cursor + varying);
+                        if (!walk_weighted_rfp_prepare_factors(p, g_base, next_cursor, varying, use_kept, ctx))
                         {
                             return false;
                         }
+                        WalkWeightedRfpFrame frame{};
+                        frame.kind = WalkWeightedRfpFrame::Kind::ProductMulti;
+                        frame.need_value = cur_need_value;
+                        frame.has_const = has_const;
+                        frame.term = cur_term;
+                        frame.weight = cur_weight;
+                        frame.grad_offset = cur_grad_offset;
+                        frame.g_base = g_base;
+                        frame.next_cursor = next_cursor;
+                        frame.varying = varying;
+                        frame.scale = scale;
+                        push_frame(frame);
+                        has_completed = true;
                     }
-                    p_off += count;
                 }
-                walk_weighted_rfp_scale_and_fill_consts(
-                    p, scale, grad_offset, varying_off, varying_count, has_const, ctx, val
-                );
-                out_val = val;
-                return true;
-            }
 
-            const bool use_kept = (ctx.kept_root == &term);
-            const std::size_t g_base = use_kept ? ctx.kept_offset : walk_cursor;
-            const std::size_t next_cursor = use_kept ? walk_cursor : (walk_cursor + varying);
-            if (!walk_weighted_rfp_prepare_factors(p, g_base, next_cursor, varying, use_kept, ctx))
-            {
-                return false;
-            }
-
-            std::size_t p_off = 0U;
-            std::size_t cur_v = 0U;
-            for (const auto& f : p.terms)
-            {
-                const auto [fb, fe] = param_range(f);
-                if (!is_constant_term(f))
+                while (has_completed)
                 {
-                    const RfpRef<T> w_eff_ref =
-                        walk_weighted_rfp_build_weff(weight, scale, g_base, next_cursor, varying, cur_v, ctx);
-                    double ignored_val = 0.0;
-                    if (!walk_weighted_rfp_rec(
-                            f, w_eff_ref, grad_offset + p_off, next_cursor + 1U, false, ctx, ignored_val
-                        ))
+                    if (depth == 0U)
                     {
-                        return false;
+                        out_val = completed_val;
+                        return true;
                     }
-                    ++cur_v;
+                    WalkWeightedRfpFrame& top = top_frame();
+                    if (top.kind == WalkWeightedRfpFrame::Kind::Sum)
+                    {
+                        top.accum += completed_val;
+                        const auto& s = std::get<SumTerm>(*top.term);
+                        if (top.child_idx < s.terms.size())
+                        {
+                            const Term& next_child = s.terms[top.child_idx++];
+                            const auto [cb, ce] = param_range(next_child);
+                            cur_term = &next_child;
+                            cur_weight = top.weight;
+                            cur_grad_offset = top.grad_offset + top.p_off;
+                            cur_walk_cursor = top.walk_cursor;
+                            cur_need_value = top.need_value;
+                            top.p_off += (ce - cb);
+                            has_completed = false;
+                        }
+                        else
+                        {
+                            completed_val = top.accum;
+                            pop_frame();
+                        }
+                    }
+                    else if (top.kind == WalkWeightedRfpFrame::Kind::ProductSingle)
+                    {
+                        const auto& p = std::get<ProductTerm>(*top.term);
+                        double val = completed_val;
+                        walk_weighted_rfp_scale_and_fill_consts(
+                            p, top.scale, top.grad_offset, top.varying_off, top.varying_count, top.has_const, ctx, val
+                        );
+                        completed_val = val;
+                        pop_frame();
+                    }
+                    else
+                    {
+                        const auto& p = std::get<ProductTerm>(*top.term);
+                        while (top.child_idx < p.terms.size())
+                        {
+                            const Term& f = p.terms[top.child_idx++];
+                            const auto [fb, fe] = param_range(f);
+                            const std::size_t cur_p_off = top.p_off;
+                            top.p_off += (fe - fb);
+                            if (!is_constant_term(f))
+                            {
+                                cur_term = &f;
+                                cur_weight = walk_weighted_rfp_build_weff(
+                                    top.weight, top.scale, top.g_base, top.next_cursor, top.varying, top.cur_v, ctx
+                                );
+                                ++top.cur_v;
+                                cur_grad_offset = top.grad_offset + cur_p_off;
+                                cur_walk_cursor = top.next_cursor + 1U;
+                                cur_need_value = false;
+                                has_completed = false;
+                                break;
+                            }
+                        }
+                        if (has_completed)
+                        {
+                            completed_val = (top.need_value || top.has_const)
+                                ? walk_weighted_rfp_finish_product(
+                                      p, top.weight, top.scale, top.g_base, top.next_cursor, top.varying,
+                                      top.grad_offset, top.has_const, ctx
+                                  )
+                                : 0.0;
+                            pop_frame();
+                        }
+                    }
                 }
-                p_off += (fe - fb);
             }
-
-            out_val = (need_value || has_const)
-                ? walk_weighted_rfp_finish_product(
-                      p, weight, scale, g_base, next_cursor, varying, grad_offset, has_const, ctx
-                  )
-                : 0.0;
-            return true;
         }
 
         /// @brief Drives single-pass RFP weighted gradient contraction across the root kernel term.
