@@ -1371,120 +1371,260 @@ namespace cxxgpr
             const LeafEval& eval_leaf;
         };
 
-        /// @brief Directly evaluates a compiled `Term` subtree with minimal per-level stack frame size.
-        /// @details Recurses directly without intermediate lambda frames, passes matrices by reference and invariants
-        /// in a single context pointer, and routes all errors and leaf evaluations through `CXXGPR_NOINLINE` helpers.
+        /// @brief Shared iterative AST evaluator parameterized by a leaf evaluation callback.
+        /// @details Uses a compact inline frame stack (falling back to heap storage only beyond 144 levels) so deep
+        /// alternating kernel trees stay well within tight thread stack budgets in Debug builds while keeping zero
+        /// heap allocations on normal hot paths (including MSVC Debug).
         /// @tparam LeafEval Callable invoked as `eval_leaf(std::size_t leaf_idx, const MatrixMut<T>& dst, std::size_t
         /// depth, std::optional<GprError>& err)`.
-        /// @param[in] term Compiled AST node to evaluate.
-        /// @param[out] out Destination matrix view receiving the evaluation.
-        /// @param[in,out] scratch Reusable matrix view for sibling leaf evaluation.
-        /// @param[in] level_idx Current nesting depth inside `ctx.nested`.
+        /// @param[in] root_term Root AST node to evaluate.
+        /// @param[out] root_out Destination matrix view receiving the evaluation.
+        /// @param[in,out] root_scratch Reusable matrix view for sibling leaf evaluation.
+        /// @param[in] root_level_idx Initial nesting depth inside `ctx.nested`.
         /// @param[in] ctx Invariant evaluation context.
         /// @return True on success, false after writing `ctx.err`.
         template <typename LeafEval>
         [[nodiscard]] bool eval_term_rec(
-            const Term& term,
-            const MatrixMut<T>& out,
-            const MatrixMut<T>& scratch,
-            std::size_t level_idx,
+            const Term& root_term,
+            const MatrixMut<T>& root_out,
+            const MatrixMut<T>& root_scratch,
+            std::size_t root_level_idx,
             const TermEvalCtx<LeafEval>& ctx
         ) const
         {
-            if (const auto* leaf = std::get_if<LeafRef>(&term))
+            struct EvalTermFrame
             {
-                return ctx.eval_leaf(leaf->leaf_idx, out, level_idx, ctx.err);
-            }
-            const bool is_sum = std::holds_alternative<SumTerm>(term);
-            const auto& terms = is_sum ? std::get<SumTerm>(term).terms : std::get<ProductTerm>(term).terms;
-            if (terms.empty())
-            {
-                return fail_empty_composite(ctx.err);
-            }
-            if (!is_sum)
-            {
-                // Fold all ConstantKernel scalars out of products and evaluate varying factors first.
-                const T scale = constant_scale(terms);
-                bool has_varying = false;
-                for (const Term& child : terms)
-                {
-                    if (is_constant_term(child))
-                    {
-                        continue;
-                    }
-                    if (!has_varying)
-                    {
-                        if (!eval_term_rec(child, out, scratch, level_idx, ctx))
-                        {
-                            return false;
-                        }
-                        has_varying = true;
-                        continue;
-                    }
-                    if (std::holds_alternative<LeafRef>(child))
-                    {
-                        if (!eval_term_rec(child, scratch, out, level_idx, ctx))
-                        {
-                            return false;
-                        }
-                        mul_into(out, scratch.as_ref(), ctx.uplo);
-                    }
-                    else
-                    {
-                        if (!ensure_nested_ok(ctx.nested, level_idx, out.rows(), out.cols(), ctx.err))
-                        {
-                            return false;
-                        }
-                        const auto buf = ctx.nested.level(level_idx, out.rows(), out.cols());
-                        if (!eval_term_rec(child, buf, scratch, level_idx + 1U, ctx))
-                        {
-                            return false;
-                        }
-                        mul_into(out, buf.as_ref(), ctx.uplo);
-                    }
-                }
-                if (!has_varying)
-                {
-                    fill_region(out, scale, ctx.uplo);
-                    return true;
-                }
-                if (scale != T{1})
-                {
-                    scale_region(out, scale, ctx.uplo);
-                }
-                return true;
-            }
+                const Term* term{nullptr};
+                T* out_data{nullptr};
+                std::size_t out_stride{0U};
+                T* scratch_data{nullptr};
+                std::size_t scratch_stride{0U};
+                T* pending_rhs_data{nullptr};
+                std::size_t pending_rhs_stride{0U};
+                std::size_t level_idx{0U};
+                std::size_t child_idx{0U};
+                T scale{T{1}};
+                bool is_sum{false};
+                bool has_varying{false};
+            };
 
-            // SumTerm: evaluate first summand directly into `out`, then accumulate remaining summands.
-            if (!eval_term_rec(terms[0], out, scratch, level_idx, ctx))
+            const std::size_t rows = root_out.rows();
+            const std::size_t cols = root_out.cols();
+            constexpr std::size_t kInlineDepth = 144U;
+            std::array<EvalTermFrame, kInlineDepth> inline_frames{};
+            std::optional<std::vector<EvalTermFrame>> overflow_frames;
+            std::size_t depth = 0U;
+
+            auto push_frame = [&](const EvalTermFrame& frame)
             {
-                return false;
-            }
-            for (std::size_t k = 1U; k < terms.size(); ++k)
-            {
-                if (std::holds_alternative<LeafRef>(terms[k]))
+                if (depth < kInlineDepth)
                 {
-                    if (!eval_term_rec(terms[k], scratch, out, level_idx, ctx))
-                    {
-                        return false;
-                    }
-                    add_into(out, scratch.as_ref(), ctx.uplo);
+                    inline_frames[depth] = frame;
                 }
                 else
                 {
-                    if (!ensure_nested_ok(ctx.nested, level_idx, out.rows(), out.cols(), ctx.err))
+                    if (!overflow_frames.has_value())
+                    {
+                        overflow_frames.emplace();
+                    }
+                    overflow_frames->push_back(frame);
+                }
+                ++depth;
+            };
+            auto top_frame = [&]() noexcept -> EvalTermFrame&
+            {
+                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames->back();
+            };
+            auto pop_frame = [&]() noexcept
+            {
+                if (depth > kInlineDepth)
+                {
+                    overflow_frames->pop_back();
+                }
+                --depth;
+            };
+
+            const Term* cur_term = &root_term;
+            T* cur_out_data = root_out.data();
+            std::size_t cur_out_stride = root_out.col_stride();
+            T* cur_scratch_data = root_scratch.data();
+            std::size_t cur_scratch_stride = root_scratch.col_stride();
+            std::size_t cur_level = root_level_idx;
+
+            for (;;)
+            {
+                bool has_completed = false;
+
+                if (const auto* leaf = std::get_if<LeafRef>(cur_term))
+                {
+                    if (!ctx.eval_leaf(
+                            leaf->leaf_idx, MatrixMut<T>(cur_out_data, rows, cols, cur_out_stride), cur_level, ctx.err
+                        ))
                     {
                         return false;
                     }
-                    const auto buf = ctx.nested.level(level_idx, out.rows(), out.cols());
-                    if (!eval_term_rec(terms[k], buf, scratch, level_idx + 1U, ctx))
+                    has_completed = true;
+                }
+                else
+                {
+                    const bool is_sum = std::holds_alternative<SumTerm>(*cur_term);
+                    const auto& terms =
+                        is_sum ? std::get<SumTerm>(*cur_term).terms : std::get<ProductTerm>(*cur_term).terms;
+                    if (terms.empty())
                     {
-                        return false;
+                        return fail_empty_composite(ctx.err);
                     }
-                    add_into(out, buf.as_ref(), ctx.uplo);
+                    EvalTermFrame frame{};
+                    frame.term = cur_term;
+                    frame.out_data = cur_out_data;
+                    frame.out_stride = cur_out_stride;
+                    frame.scratch_data = cur_scratch_data;
+                    frame.scratch_stride = cur_scratch_stride;
+                    frame.level_idx = cur_level;
+                    frame.is_sum = is_sum;
+                    if (is_sum)
+                    {
+                        frame.child_idx = 1U;
+                        push_frame(frame);
+                        cur_term = &terms[0];
+                        continue;
+                    }
+                    frame.scale = constant_scale(terms);
+                    frame.child_idx = 0U;
+                    frame.has_varying = false;
+                    push_frame(frame);
+                    has_completed = true;
+                }
+
+                while (has_completed)
+                {
+                    if (depth == 0U)
+                    {
+                        return true;
+                    }
+                    EvalTermFrame& top = top_frame();
+                    const MatrixMut<T> out_mat(top.out_data, rows, cols, top.out_stride);
+                    if (top.pending_rhs_data != nullptr)
+                    {
+                        const MatrixRef<T> rhs_ref(top.pending_rhs_data, rows, cols, top.pending_rhs_stride);
+                        if (top.is_sum)
+                        {
+                            add_into(out_mat, rhs_ref, ctx.uplo);
+                        }
+                        else
+                        {
+                            mul_into(out_mat, rhs_ref, ctx.uplo);
+                        }
+                        top.pending_rhs_data = nullptr;
+                    }
+
+                    const auto& terms =
+                        top.is_sum ? std::get<SumTerm>(*top.term).terms : std::get<ProductTerm>(*top.term).terms;
+
+                    if (top.is_sum)
+                    {
+                        if (top.child_idx < terms.size())
+                        {
+                            const Term& child = terms[top.child_idx++];
+                            if (std::holds_alternative<LeafRef>(child))
+                            {
+                                top.pending_rhs_data = top.scratch_data;
+                                top.pending_rhs_stride = top.scratch_stride;
+                                cur_term = &child;
+                                cur_out_data = top.scratch_data;
+                                cur_out_stride = top.scratch_stride;
+                                cur_scratch_data = top.out_data;
+                                cur_scratch_stride = top.out_stride;
+                                cur_level = top.level_idx;
+                            }
+                            else
+                            {
+                                if (!ensure_nested_ok(ctx.nested, top.level_idx, rows, cols, ctx.err))
+                                {
+                                    return false;
+                                }
+                                const auto buf = ctx.nested.level(top.level_idx, rows, cols);
+                                top.pending_rhs_data = buf.data();
+                                top.pending_rhs_stride = buf.col_stride();
+                                cur_term = &child;
+                                cur_out_data = buf.data();
+                                cur_out_stride = buf.col_stride();
+                                cur_scratch_data = top.scratch_data;
+                                cur_scratch_stride = top.scratch_stride;
+                                cur_level = top.level_idx + 1U;
+                            }
+                            has_completed = false;
+                        }
+                        else
+                        {
+                            pop_frame();
+                        }
+                    }
+                    else
+                    {
+                        while (top.child_idx < terms.size())
+                        {
+                            const Term& child = terms[top.child_idx++];
+                            if (is_constant_term(child))
+                            {
+                                continue;
+                            }
+                            if (!top.has_varying)
+                            {
+                                top.has_varying = true;
+                                top.pending_rhs_data = nullptr;
+                                cur_term = &child;
+                                cur_out_data = top.out_data;
+                                cur_out_stride = top.out_stride;
+                                cur_scratch_data = top.scratch_data;
+                                cur_scratch_stride = top.scratch_stride;
+                                cur_level = top.level_idx;
+                            }
+                            else if (std::holds_alternative<LeafRef>(child))
+                            {
+                                top.pending_rhs_data = top.scratch_data;
+                                top.pending_rhs_stride = top.scratch_stride;
+                                cur_term = &child;
+                                cur_out_data = top.scratch_data;
+                                cur_out_stride = top.scratch_stride;
+                                cur_scratch_data = top.out_data;
+                                cur_scratch_stride = top.out_stride;
+                                cur_level = top.level_idx;
+                            }
+                            else
+                            {
+                                if (!ensure_nested_ok(ctx.nested, top.level_idx, rows, cols, ctx.err))
+                                {
+                                    return false;
+                                }
+                                const auto buf = ctx.nested.level(top.level_idx, rows, cols);
+                                top.pending_rhs_data = buf.data();
+                                top.pending_rhs_stride = buf.col_stride();
+                                cur_term = &child;
+                                cur_out_data = buf.data();
+                                cur_out_stride = buf.col_stride();
+                                cur_scratch_data = top.scratch_data;
+                                cur_scratch_stride = top.scratch_stride;
+                                cur_level = top.level_idx + 1U;
+                            }
+                            has_completed = false;
+                            break;
+                        }
+                        if (has_completed)
+                        {
+                            if (!top.has_varying)
+                            {
+                                fill_region(out_mat, top.scale, ctx.uplo);
+                            }
+                            else if (top.scale != T{1})
+                            {
+                                scale_region(out_mat, top.scale, ctx.uplo);
+                            }
+                            pop_frame();
+                        }
+                    }
                 }
             }
-            return true;
         }
 
         /// @brief Evaluates one distance leaf out-of-line so recursive frames stay free of `std::expected`.
@@ -2469,7 +2609,7 @@ namespace cxxgpr
             std::optional<GprError>& err;
         };
 
-        /// @brief Recursive body of `eval_grad_points` with minimal stack frame size.
+        /// @brief Iterative body of `eval_grad_points` with bounded stack usage on deep kernel trees.
         /// @param[in] term Compiled AST node.
         /// @param[out] d_k Output derivative matrix.
         /// @param[in] param_idx Global hyperparameter index.
@@ -2484,57 +2624,115 @@ namespace cxxgpr
             const GradPointsCtx& ctx
         ) const
         {
-            if (const auto* leaf = std::get_if<LeafRef>(&term))
+            struct PendingProduct
             {
-                return grad_leaf_points_step(
-                    *leaf, ctx.x, d_k, param_idx, ctx.uplo, ctx.nested, level_idx, ctx.cache, ctx.err
-                );
-            }
-            if (const auto* s = std::get_if<SumTerm>(&term))
+                const ProductTerm* prod{nullptr};
+                std::size_t owner{0U};
+            };
+
+            constexpr std::size_t kInlineDepth = 144U;
+            std::array<PendingProduct, kInlineDepth> inline_pending{};
+            std::optional<std::vector<PendingProduct>> overflow_pending;
+            std::size_t pending_count = 0U;
+
+            auto push_pending = [&](const ProductTerm* prod, std::size_t owner)
             {
-                // Route sum gradient directly to the child owning param_idx.
-                for (const auto& child : s->terms)
+                const PendingProduct item{prod, owner};
+                if (pending_count < kInlineDepth)
                 {
-                    if (contains_param(child, param_idx))
-                    {
-                        return eval_grad_points_rec(child, d_k, param_idx, level_idx, ctx);
-                    }
+                    inline_pending[pending_count] = item;
                 }
-                return fail_param_out_of_range(ctx.err);
-            }
-            const auto& p = std::get<ProductTerm>(term);
-            std::size_t owner = p.terms.size();
-            for (std::size_t m = 0; m < p.terms.size(); ++m)
-            {
-                if (contains_param(p.terms[m], param_idx))
+                else
                 {
-                    owner = m;
+                    if (!overflow_pending.has_value())
+                    {
+                        overflow_pending.emplace();
+                    }
+                    overflow_pending->push_back(item);
+                }
+                ++pending_count;
+            };
+            auto pop_pending = [&]() noexcept -> PendingProduct
+            {
+                --pending_count;
+                if (pending_count < kInlineDepth)
+                {
+                    return inline_pending[pending_count];
+                }
+                const PendingProduct item = overflow_pending->back();
+                overflow_pending->pop_back();
+                return item;
+            };
+
+            const Term* cur = &term;
+            for (;;)
+            {
+                if (const auto* leaf = std::get_if<LeafRef>(cur))
+                {
+                    if (!grad_leaf_points_step(
+                            *leaf, ctx.x, d_k, param_idx, ctx.uplo, ctx.nested, level_idx, ctx.cache, ctx.err
+                        ))
+                    {
+                        return false;
+                    }
                     break;
                 }
-            }
-            if (owner == p.terms.size())
-            {
-                return fail_param_out_of_range(ctx.err);
-            }
-            // Product rule: evaluate the owning factor's derivative, then scale by sibling factor values.
-            if (!eval_grad_points_rec(p.terms[owner], d_k, param_idx, level_idx, ctx))
-            {
-                return false;
-            }
-            for (std::size_t m = 0; m < p.terms.size(); ++m)
-            {
-                if (m == owner)
+                if (const auto* s = std::get_if<SumTerm>(cur))
                 {
+                    // Route sum gradient directly to the child owning param_idx.
+                    const Term* next = nullptr;
+                    for (const auto& child : s->terms)
+                    {
+                        if (contains_param(child, param_idx))
+                        {
+                            next = &child;
+                            break;
+                        }
+                    }
+                    if (next == nullptr)
+                    {
+                        return fail_param_out_of_range(ctx.err);
+                    }
+                    cur = next;
                     continue;
                 }
-                if (!eval_term_points_rec(
-                        p.terms[m], ctx.x, ctx.scratch_a, ctx.uplo, ctx.scratch_b, ctx.nested, level_idx, ctx.cache,
-                        ctx.err
-                    ))
+                const auto& p = std::get<ProductTerm>(*cur);
+                std::size_t owner = p.terms.size();
+                for (std::size_t m = 0; m < p.terms.size(); ++m)
                 {
-                    return false;
+                    if (contains_param(p.terms[m], param_idx))
+                    {
+                        owner = m;
+                        break;
+                    }
                 }
-                mul_into(d_k, ctx.scratch_a.as_ref(), ctx.uplo);
+                if (owner == p.terms.size())
+                {
+                    return fail_param_out_of_range(ctx.err);
+                }
+                push_pending(&p, owner);
+                cur = &p.terms[owner];
+            }
+
+            // Product rule: scale the owning factor's derivative by sibling factor values.
+            while (pending_count > 0U)
+            {
+                const PendingProduct item = pop_pending();
+                for (std::size_t m = 0; m < item.prod->terms.size(); ++m)
+                {
+                    if (m == item.owner)
+                    {
+                        continue;
+                    }
+                    if (!eval_term_points_rec(
+                            item.prod->terms[m], ctx.x, ctx.scratch_a, ctx.uplo, ctx.scratch_b, ctx.nested, level_idx,
+                            ctx.cache, ctx.err
+                        ))
+                    {
+                        return false;
+                    }
+                    mul_into(d_k, ctx.scratch_a.as_ref(), ctx.uplo);
+                }
             }
             return true;
         }
@@ -2906,7 +3104,7 @@ namespace cxxgpr
 
             constexpr std::size_t kInlineDepth = 144U;
             std::array<PendingProduct, kInlineDepth> inline_pending{};
-            std::vector<PendingProduct> overflow_pending;
+            std::optional<std::vector<PendingProduct>> overflow_pending;
             std::size_t pending_count = 0U;
 
             auto push_pending = [&](const ProductTerm* prod, std::size_t owner)
@@ -2918,7 +3116,11 @@ namespace cxxgpr
                 }
                 else
                 {
-                    overflow_pending.push_back(item);
+                    if (!overflow_pending.has_value())
+                    {
+                        overflow_pending.emplace();
+                    }
+                    overflow_pending->push_back(item);
                 }
                 ++pending_count;
             };
@@ -2929,8 +3131,8 @@ namespace cxxgpr
                 {
                     return inline_pending[pending_count];
                 }
-                const PendingProduct item = overflow_pending.back();
-                overflow_pending.pop_back();
+                const PendingProduct item = overflow_pending->back();
+                overflow_pending->pop_back();
                 return item;
             };
 
@@ -4157,115 +4359,236 @@ namespace cxxgpr
             const LeafEval& eval_leaf;
         };
 
-        /// @brief Recursively evaluates a kernel term tree into normal lower RFP storage.
+        /// @brief Iteratively evaluates a kernel term tree into normal lower RFP storage.
+        /// @details Uses a compact inline frame stack (falling back to heap storage only beyond 144 levels) so deep
+        /// alternating kernel trees stay well within tight thread stack budgets in Debug builds while keeping zero
+        /// heap allocations on normal hot paths (including MSVC Debug).
         /// @tparam LeafEval Callable evaluating a leaf node into `out`.
-        /// @param[in] term Current AST term node.
-        /// @param[out] out Normal lower RFP destination buffer.
-        /// @param[in,out] scratch Temporary non-aliasing RFP buffer.
-        /// @param[in] level_idx Current nested recursion depth.
+        /// @param[in] root_term Root AST term node.
+        /// @param[out] root_out Normal lower RFP destination buffer.
+        /// @param[in,out] root_scratch Temporary non-aliasing RFP buffer.
+        /// @param[in] root_level_idx Initial nested recursion depth.
         /// @param[in] ctx Shared evaluation context.
         /// @return True on success, false if `ctx.err` captured a failure.
         template <typename LeafEval>
         [[nodiscard]] bool eval_term_rfp_rec(
-            const Term& term,
-            const RfpMut<T>& out,
-            const RfpMut<T>& scratch,
-            std::size_t level_idx,
+            const Term& root_term,
+            const RfpMut<T>& root_out,
+            const RfpMut<T>& root_scratch,
+            std::size_t root_level_idx,
             const RfpEvalCtx<LeafEval>& ctx
         ) const
         {
-            if (const auto* leaf = std::get_if<LeafRef>(&term))
+            struct EvalRfpFrame
             {
-                return ctx.eval_leaf(leaf->leaf_idx, out, level_idx, ctx.err);
-            }
-            const bool is_sum = std::holds_alternative<SumTerm>(term);
-            const auto& terms = is_sum ? std::get<SumTerm>(term).terms : std::get<ProductTerm>(term).terms;
-            if (terms.empty())
+                const Term* term{nullptr};
+                T* out_data{nullptr};
+                T* scratch_data{nullptr};
+                T* pending_rhs{nullptr};
+                std::size_t level_idx{0U};
+                std::size_t child_idx{0U};
+                T scale{T{1}};
+                bool is_sum{false};
+                bool has_varying{false};
+            };
+
+            const std::size_t n = root_out.order();
+            constexpr std::size_t kInlineDepth = 144U;
+            std::array<EvalRfpFrame, kInlineDepth> inline_frames{};
+            std::optional<std::vector<EvalRfpFrame>> overflow_frames;
+            std::size_t depth = 0U;
+
+            auto push_frame = [&](const EvalRfpFrame& frame)
             {
-                return fail_empty_composite(ctx.err);
-            }
-            const std::size_t n = out.order();
-            if (!is_sum)
-            {
-                const T scale = constant_scale(terms);
-                bool has_varying = false;
-                for (const Term& child : terms)
+                if (depth < kInlineDepth)
                 {
-                    if (is_constant_term(child))
-                    {
-                        continue;
-                    }
-                    if (!has_varying)
-                    {
-                        if (!eval_term_rfp_rec(child, out, scratch, level_idx, ctx))
-                        {
-                            return false;
-                        }
-                        has_varying = true;
-                        continue;
-                    }
-                    if (std::holds_alternative<LeafRef>(child))
-                    {
-                        if (!eval_term_rfp_rec(child, scratch, out, level_idx, ctx))
-                        {
-                            return false;
-                        }
-                        detail::mul_rfp(out, scratch.as_ref());
-                    }
-                    else
-                    {
-                        if (!ensure_rfp_nested_ok(ctx.nested, level_idx, n, ctx.err))
-                        {
-                            return false;
-                        }
-                        const auto buf = ctx.nested.rfp_level(level_idx, n);
-                        if (!eval_term_rfp_rec(child, buf, scratch, level_idx + 1U, ctx))
-                        {
-                            return false;
-                        }
-                        detail::mul_rfp(out, buf.as_ref());
-                    }
-                }
-                if (!has_varying)
-                {
-                    detail::fill_rfp(out, scale);
-                    return true;
-                }
-                if (scale != T{1})
-                {
-                    detail::scale_rfp(out, scale);
-                }
-                return true;
-            }
-            if (!eval_term_rfp_rec(terms[0], out, scratch, level_idx, ctx))
-            {
-                return false;
-            }
-            for (std::size_t k = 1U; k < terms.size(); ++k)
-            {
-                if (std::holds_alternative<LeafRef>(terms[k]))
-                {
-                    if (!eval_term_rfp_rec(terms[k], scratch, out, level_idx, ctx))
-                    {
-                        return false;
-                    }
-                    detail::add_rfp(out, scratch.as_ref());
+                    inline_frames[depth] = frame;
                 }
                 else
                 {
-                    if (!ensure_rfp_nested_ok(ctx.nested, level_idx, n, ctx.err))
+                    if (!overflow_frames.has_value())
+                    {
+                        overflow_frames.emplace();
+                    }
+                    overflow_frames->push_back(frame);
+                }
+                ++depth;
+            };
+            auto top_frame = [&]() noexcept -> EvalRfpFrame&
+            {
+                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames->back();
+            };
+            auto pop_frame = [&]() noexcept
+            {
+                if (depth > kInlineDepth)
+                {
+                    overflow_frames->pop_back();
+                }
+                --depth;
+            };
+
+            const Term* cur_term = &root_term;
+            T* cur_out = root_out.data();
+            T* cur_scratch = root_scratch.data();
+            std::size_t cur_level = root_level_idx;
+
+            for (;;)
+            {
+                bool has_completed = false;
+
+                if (const auto* leaf = std::get_if<LeafRef>(cur_term))
+                {
+                    if (!ctx.eval_leaf(leaf->leaf_idx, RfpMut<T>(cur_out, n), cur_level, ctx.err))
                     {
                         return false;
                     }
-                    const auto buf = ctx.nested.rfp_level(level_idx, n);
-                    if (!eval_term_rfp_rec(terms[k], buf, scratch, level_idx + 1U, ctx))
+                    has_completed = true;
+                }
+                else
+                {
+                    const bool is_sum = std::holds_alternative<SumTerm>(*cur_term);
+                    const auto& terms =
+                        is_sum ? std::get<SumTerm>(*cur_term).terms : std::get<ProductTerm>(*cur_term).terms;
+                    if (terms.empty())
                     {
-                        return false;
+                        return fail_empty_composite(ctx.err);
                     }
-                    detail::add_rfp(out, buf.as_ref());
+                    EvalRfpFrame frame{};
+                    frame.term = cur_term;
+                    frame.out_data = cur_out;
+                    frame.scratch_data = cur_scratch;
+                    frame.level_idx = cur_level;
+                    frame.is_sum = is_sum;
+                    if (is_sum)
+                    {
+                        frame.child_idx = 1U;
+                        frame.pending_rhs = nullptr;
+                        push_frame(frame);
+                        cur_term = &terms[0];
+                        continue;
+                    }
+                    frame.scale = constant_scale(terms);
+                    frame.child_idx = 0U;
+                    frame.has_varying = false;
+                    frame.pending_rhs = nullptr;
+                    push_frame(frame);
+                    has_completed = true;
+                }
+
+                while (has_completed)
+                {
+                    if (depth == 0U)
+                    {
+                        return true;
+                    }
+                    EvalRfpFrame& top = top_frame();
+                    const RfpMut<T> out_rfp(top.out_data, n);
+                    if (top.pending_rhs != nullptr)
+                    {
+                        if (top.is_sum)
+                        {
+                            detail::add_rfp(out_rfp, RfpRef<T>(top.pending_rhs, n));
+                        }
+                        else
+                        {
+                            detail::mul_rfp(out_rfp, RfpRef<T>(top.pending_rhs, n));
+                        }
+                        top.pending_rhs = nullptr;
+                    }
+
+                    const auto& terms =
+                        top.is_sum ? std::get<SumTerm>(*top.term).terms : std::get<ProductTerm>(*top.term).terms;
+
+                    if (top.is_sum)
+                    {
+                        if (top.child_idx < terms.size())
+                        {
+                            const Term& child = terms[top.child_idx++];
+                            if (std::holds_alternative<LeafRef>(child))
+                            {
+                                top.pending_rhs = top.scratch_data;
+                                cur_term = &child;
+                                cur_out = top.scratch_data;
+                                cur_scratch = top.out_data;
+                                cur_level = top.level_idx;
+                            }
+                            else
+                            {
+                                if (!ensure_rfp_nested_ok(ctx.nested, top.level_idx, n, ctx.err))
+                                {
+                                    return false;
+                                }
+                                const auto buf = ctx.nested.rfp_level(top.level_idx, n);
+                                top.pending_rhs = buf.data();
+                                cur_term = &child;
+                                cur_out = buf.data();
+                                cur_scratch = top.scratch_data;
+                                cur_level = top.level_idx + 1U;
+                            }
+                            has_completed = false;
+                        }
+                        else
+                        {
+                            pop_frame();
+                        }
+                    }
+                    else
+                    {
+                        while (top.child_idx < terms.size())
+                        {
+                            const Term& child = terms[top.child_idx++];
+                            if (is_constant_term(child))
+                            {
+                                continue;
+                            }
+                            if (!top.has_varying)
+                            {
+                                top.has_varying = true;
+                                top.pending_rhs = nullptr;
+                                cur_term = &child;
+                                cur_out = top.out_data;
+                                cur_scratch = top.scratch_data;
+                                cur_level = top.level_idx;
+                            }
+                            else if (std::holds_alternative<LeafRef>(child))
+                            {
+                                top.pending_rhs = top.scratch_data;
+                                cur_term = &child;
+                                cur_out = top.scratch_data;
+                                cur_scratch = top.out_data;
+                                cur_level = top.level_idx;
+                            }
+                            else
+                            {
+                                if (!ensure_rfp_nested_ok(ctx.nested, top.level_idx, n, ctx.err))
+                                {
+                                    return false;
+                                }
+                                const auto buf = ctx.nested.rfp_level(top.level_idx, n);
+                                top.pending_rhs = buf.data();
+                                cur_term = &child;
+                                cur_out = buf.data();
+                                cur_scratch = top.scratch_data;
+                                cur_level = top.level_idx + 1U;
+                            }
+                            has_completed = false;
+                            break;
+                        }
+                        if (has_completed)
+                        {
+                            if (!top.has_varying)
+                            {
+                                detail::fill_rfp(out_rfp, top.scale);
+                            }
+                            else if (top.scale != T{1})
+                            {
+                                detail::scale_rfp(out_rfp, top.scale);
+                            }
+                            pop_frame();
+                        }
+                    }
                 }
             }
-            return true;
         }
 
         /// @brief Evaluates a `CustomKernel` leaf into dense nested scratch and packs lower triangle into RFP.
@@ -5203,7 +5526,7 @@ namespace cxxgpr
         {
             constexpr std::size_t kInlineDepth = 144U;
             std::array<WalkWeightedRfpFrame, kInlineDepth> inline_frames{};
-            std::vector<WalkWeightedRfpFrame> overflow_frames;
+            std::optional<std::vector<WalkWeightedRfpFrame>> overflow_frames;
             std::size_t depth = 0U;
 
             auto push_frame = [&](const WalkWeightedRfpFrame& frame)
@@ -5214,19 +5537,23 @@ namespace cxxgpr
                 }
                 else
                 {
-                    overflow_frames.push_back(frame);
+                    if (!overflow_frames.has_value())
+                    {
+                        overflow_frames.emplace();
+                    }
+                    overflow_frames->push_back(frame);
                 }
                 ++depth;
             };
             auto top_frame = [&]() noexcept -> WalkWeightedRfpFrame&
             {
-                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames.back();
+                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames->back();
             };
             auto pop_frame = [&]() noexcept
             {
                 if (depth > kInlineDepth)
                 {
-                    overflow_frames.pop_back();
+                    overflow_frames->pop_back();
                 }
                 --depth;
             };
