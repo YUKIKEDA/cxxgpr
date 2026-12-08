@@ -2291,60 +2291,140 @@ namespace cxxgpr
             std::optional<GprError>& err;
         };
 
-        /// @brief Recursive body of `eval_fill_diag` with minimal per-level stack frame size.
-        /// @param[in] term Compiled AST node.
-        /// @param[out] out Output diagonal span of length `n`.
-        /// @param[in] level_idx Current nesting depth into `ctx.scratch_vec`.
+        /// @brief Iterative body of `eval_fill_diag` with bounded stack usage on deep kernel trees.
+        /// @param[in] root_term Root compiled AST node.
+        /// @param[out] root_out Output diagonal span of length `n`.
+        /// @param[in] root_level_idx Initial nesting depth into `ctx.scratch_vec`.
         /// @param[in] ctx Invariant diagonal evaluation context.
         /// @return True on success, false after writing `ctx.err`.
         [[nodiscard]] bool eval_fill_diag_rec(
-            const Term& term, std::span<T> out, std::size_t level_idx, const FillDiagCtx& ctx
+            const Term& root_term, std::span<T> root_out, std::size_t root_level_idx, const FillDiagCtx& ctx
         ) const
         {
-            if (const auto* leaf = std::get_if<LeafRef>(&term))
+            struct DiagFrame
             {
-                return fill_diag_leaf_step(leaf->leaf_idx, ctx.x, out, ctx.err);
-            }
-            const bool is_sum = std::holds_alternative<SumTerm>(term);
-            const auto& terms = is_sum ? std::get<SumTerm>(term).terms : std::get<ProductTerm>(term).terms;
-            if (terms.empty())
+                const Term* term{nullptr};
+                T* out_data{nullptr};
+                T* pending_sub{nullptr};
+                std::size_t level_idx{0U};
+                std::size_t child_idx{0U};
+                bool is_sum{false};
+            };
+
+            const std::size_t n = root_out.size();
+            constexpr std::size_t kInlineDepth = 16U;
+            std::array<DiagFrame, kInlineDepth> inline_frames{};
+            std::optional<std::vector<DiagFrame>> overflow_frames;
+            std::size_t depth = 0U;
+
+            auto push_frame = [&](const DiagFrame& frame)
             {
-                return fail_empty_composite(ctx.err);
-            }
-            if (!eval_fill_diag_rec(terms[0], out, level_idx, ctx))
-            {
-                return false;
-            }
-            if (terms.size() == 1U)
-            {
-                return true;
-            }
-            // Slice scratch_vec by recursion depth so sibling terms never clobber outer levels.
-            const std::size_t slice_offset = level_idx * out.size();
-            if (ctx.scratch_vec.size() < slice_offset + out.size())
-            {
-                return fail_diag_scratch_too_small(ctx.err);
-            }
-            for (std::size_t k = 1; k < terms.size(); ++k)
-            {
-                const std::span<T> sub(ctx.scratch_vec.data() + slice_offset, out.size());
-                if (!eval_fill_diag_rec(terms[k], sub, level_idx + 1U, ctx))
+                if (depth < kInlineDepth)
                 {
-                    return false;
+                    inline_frames[depth] = frame;
                 }
-                for (std::size_t idx = 0; idx < out.size(); ++idx)
+                else
                 {
-                    if (is_sum)
+                    if (!overflow_frames.has_value())
                     {
-                        out[idx] += sub[idx];
+                        overflow_frames.emplace();
+                    }
+                    overflow_frames->push_back(frame);
+                }
+                ++depth;
+            };
+            auto top_frame = [&]() noexcept -> DiagFrame&
+            {
+                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames->back();
+            };
+            auto pop_frame = [&]() noexcept
+            {
+                if (depth > kInlineDepth)
+                {
+                    overflow_frames->pop_back();
+                }
+                --depth;
+            };
+
+            const Term* cur_term = &root_term;
+            T* cur_out = root_out.data();
+            std::size_t cur_level = root_level_idx;
+
+            for (;;)
+            {
+                bool has_completed = false;
+                if (const auto* leaf = std::get_if<LeafRef>(cur_term))
+                {
+                    if (!fill_diag_leaf_step(leaf->leaf_idx, ctx.x, std::span<T>(cur_out, n), ctx.err))
+                    {
+                        return false;
+                    }
+                    has_completed = true;
+                }
+                else
+                {
+                    const bool is_sum = std::holds_alternative<SumTerm>(*cur_term);
+                    const auto& terms =
+                        is_sum ? std::get<SumTerm>(*cur_term).terms : std::get<ProductTerm>(*cur_term).terms;
+                    if (terms.empty())
+                    {
+                        return fail_empty_composite(ctx.err);
+                    }
+                    DiagFrame frame{};
+                    frame.term = cur_term;
+                    frame.out_data = cur_out;
+                    frame.level_idx = cur_level;
+                    frame.child_idx = 1U;
+                    frame.is_sum = is_sum;
+                    push_frame(frame);
+                    cur_term = &terms[0];
+                    continue;
+                }
+
+                while (has_completed)
+                {
+                    if (depth == 0U)
+                    {
+                        return true;
+                    }
+                    DiagFrame& top = top_frame();
+                    if (top.pending_sub != nullptr)
+                    {
+                        for (std::size_t idx = 0U; idx < n; ++idx)
+                        {
+                            if (top.is_sum)
+                            {
+                                top.out_data[idx] += top.pending_sub[idx];
+                            }
+                            else
+                            {
+                                top.out_data[idx] *= top.pending_sub[idx];
+                            }
+                        }
+                        top.pending_sub = nullptr;
+                    }
+                    const auto& terms =
+                        top.is_sum ? std::get<SumTerm>(*top.term).terms : std::get<ProductTerm>(*top.term).terms;
+                    if (top.child_idx < terms.size())
+                    {
+                        const std::size_t slice_offset = top.level_idx * n;
+                        if (ctx.scratch_vec.size() < slice_offset + n)
+                        {
+                            return fail_diag_scratch_too_small(ctx.err);
+                        }
+                        T* sub_ptr = ctx.scratch_vec.data() + slice_offset;
+                        top.pending_sub = sub_ptr;
+                        cur_term = &terms[top.child_idx++];
+                        cur_out = sub_ptr;
+                        cur_level = top.level_idx + 1U;
+                        has_completed = false;
                     }
                     else
                     {
-                        out[idx] *= sub[idx];
+                        pop_frame();
                     }
                 }
             }
-            return true;
         }
 
         /// @brief Recursively evaluates the self-covariance diagonal $k(x_i, x_i)$ of a compiled `Term`.
@@ -3386,63 +3466,198 @@ namespace cxxgpr
 
         /// @brief Estimates peak `n x n` buffers needed for an unkept reverse contraction walk over `term`.
         /// @details Establishes the memory budget against which `compute_kept_products` caps retained factor Grams.
+        /// Iterative to keep deep kernel trees within tight Debug thread stack budgets.
         /// @param[in] term Compiled AST node.
         /// @return Peak `n x n` buffer count without factor Gram retention.
         [[nodiscard]] static std::size_t unkept_buffers_of(const Term& term) noexcept
         {
-            if (const auto* s = std::get_if<SumTerm>(&term))
+            struct Frame
             {
-                std::size_t mx = 0;
-                for (const auto& child : s->terms)
-                {
-                    mx = std::max(mx, unkept_buffers_of(child));
-                }
-                return mx;
-            }
-            if (const auto* p = std::get_if<ProductTerm>(&term))
+                const Term* node{nullptr};
+                std::size_t acc{0U};
+            };
+
+            constexpr std::size_t kInlineDepth = 16U;
+            std::array<Frame, kInlineDepth> inline_work{};
+            std::optional<std::vector<Frame>> overflow_work;
+            std::size_t count = 0U;
+            std::size_t peak = 0U;
+
+            auto push = [&](const Term* node, std::size_t acc)
             {
-                std::size_t mx = 0;
-                for (const auto& child : p->terms)
+                const Frame f{node, acc};
+                if (count < kInlineDepth)
                 {
-                    mx = std::max(mx, unkept_buffers_of(child));
+                    inline_work[count] = f;
                 }
-                return p->terms.size() + 1U + mx;
+                else
+                {
+                    if (!overflow_work.has_value())
+                    {
+                        overflow_work.emplace();
+                    }
+                    overflow_work->push_back(f);
+                }
+                ++count;
+            };
+            auto pop = [&]() noexcept -> Frame
+            {
+                --count;
+                if (count < kInlineDepth)
+                {
+                    return inline_work[count];
+                }
+                const Frame f = overflow_work->back();
+                overflow_work->pop_back();
+                return f;
+            };
+
+            try
+            {
+                push(&term, 0U);
+                while (count > 0U)
+                {
+                    const Frame cur = pop();
+                    if (const auto* s = std::get_if<SumTerm>(cur.node))
+                    {
+                        if (s->terms.empty())
+                        {
+                            peak = std::max(peak, cur.acc);
+                        }
+                        else
+                        {
+                            for (const auto& child : s->terms)
+                            {
+                                push(&child, cur.acc);
+                            }
+                        }
+                    }
+                    else if (const auto* p = std::get_if<ProductTerm>(cur.node))
+                    {
+                        const std::size_t next_acc = cur.acc + p->terms.size() + 1U;
+                        if (p->terms.empty())
+                        {
+                            peak = std::max(peak, next_acc);
+                        }
+                        else
+                        {
+                            for (const auto& child : p->terms)
+                            {
+                                push(&child, next_acc);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        peak = std::max(peak, cur.acc + 1U);
+                    }
+                }
             }
-            return 1U;
+            catch (...)
+            {
+                return std::max(peak, std::size_t{1U});
+            }
+            return peak;
         }
 
         /// @brief Computes `n x n` working buffers needed during `walk_weighted` for `term`.
         /// @details When `keeps == true`, a top-level product already has its varying factor Grams stored in
-        /// `kept_bufs`, so the walk only needs 1 effective-weight buffer plus child walk buffers.
+        /// `kept_bufs`, so the walk only needs 1 effective-weight buffer plus child walk buffers. Iterative to keep
+        /// deep kernel trees within tight Debug thread stack budgets.
         /// @param[in] term Compiled AST node.
         /// @param[in] keeps True if this node's varying factor Grams were pre-retained by `apply_keeping`.
         /// @return Peak working buffer count required while walking `term`.
         [[nodiscard]] std::size_t node_buffers_of(const Term& term, bool keeps) const noexcept
         {
-            if (const auto* s = std::get_if<SumTerm>(&term))
+            struct Frame
             {
-                std::size_t mx = 0;
-                for (const auto& child : s->terms)
-                {
-                    mx = std::max(mx, node_buffers_of(child, false));
-                }
-                return mx;
-            }
-            if (const auto* p = std::get_if<ProductTerm>(&term))
+                const Term* node{nullptr};
+                std::size_t acc{0U};
+                bool kept{false};
+            };
+
+            constexpr std::size_t kInlineDepth = 16U;
+            std::array<Frame, kInlineDepth> inline_work{};
+            std::optional<std::vector<Frame>> overflow_work;
+            std::size_t count = 0U;
+            std::size_t peak = 0U;
+
+            auto push = [&](const Term* node, std::size_t acc, bool kept)
             {
-                std::size_t mx = 0;
-                for (const auto& child : p->terms)
+                const Frame f{node, acc, kept};
+                if (count < kInlineDepth)
                 {
-                    mx = std::max(mx, node_buffers_of(child, false));
+                    inline_work[count] = f;
                 }
-                if (keeps)
+                else
                 {
-                    // Retained factor Grams live in kept_bufs; only w_eff + recursive child work buffers are needed.
-                    return 1U + mx;
+                    if (!overflow_work.has_value())
+                    {
+                        overflow_work.emplace();
+                    }
+                    overflow_work->push_back(f);
                 }
-                return varying_factors(p->terms) + 1U + mx;
+                ++count;
+            };
+            auto pop = [&]() noexcept -> Frame
+            {
+                --count;
+                if (count < kInlineDepth)
+                {
+                    return inline_work[count];
+                }
+                const Frame f = overflow_work->back();
+                overflow_work->pop_back();
+                return f;
+            };
+
+            try
+            {
+                push(&term, 0U, keeps);
+                while (count > 0U)
+                {
+                    const Frame cur = pop();
+                    if (const auto* s = std::get_if<SumTerm>(cur.node))
+                    {
+                        if (s->terms.empty())
+                        {
+                            peak = std::max(peak, cur.acc);
+                        }
+                        else
+                        {
+                            for (const auto& child : s->terms)
+                            {
+                                push(&child, cur.acc, false);
+                            }
+                        }
+                    }
+                    else if (const auto* p = std::get_if<ProductTerm>(cur.node))
+                    {
+                        const std::size_t add = cur.kept ? 1U : (varying_factors(p->terms) + 1U);
+                        const std::size_t next_acc = cur.acc + add;
+                        if (p->terms.empty())
+                        {
+                            peak = std::max(peak, next_acc);
+                        }
+                        else
+                        {
+                            for (const auto& child : p->terms)
+                            {
+                                push(&child, next_acc, false);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        peak = std::max(peak, cur.acc + 1U);
+                    }
+                }
             }
-            return 1U;
+            catch (...)
+            {
+                return std::max(peak, std::size_t{1U});
+            }
+            return peak;
         }
 
         /// @brief Counts total `n x n` factor Gram slots retained for the first `products` multi-factor top-level
@@ -4900,67 +5115,148 @@ namespace cxxgpr
             std::optional<GprError>& err;
         };
 
-        /// @brief Recursively combines precomputed leaf RFP Gram matrices according to sum/product AST nodes.
-        /// @param[in] term AST node to combine.
-        /// @param[out] out Normal lower RFP destination view.
-        /// @param[in] level_idx Current nested recursion depth.
+        /// @brief Iteratively combines precomputed leaf RFP Gram matrices according to sum/product AST nodes.
+        /// @param[in] root_term Root AST node to combine.
+        /// @param[out] root_out Normal lower RFP destination view.
+        /// @param[in] root_level_idx Initial nested recursion depth.
         /// @param[in] ctx Combination context.
         /// @return True on success, false if `ctx.err` records an error.
         [[nodiscard]] bool eval_combine_rfp_rec(
-            const Term& term, const RfpMut<T>& out, std::size_t level_idx, const CombineRfpCtx& ctx
+            const Term& root_term, const RfpMut<T>& root_out, std::size_t root_level_idx, const CombineRfpCtx& ctx
         ) const
         {
-            if (const auto* leaf = std::get_if<LeafRef>(&term))
+            struct CombineFrame
             {
-                detail::copy_rfp(out, ctx.leaf_grams[leaf->leaf_idx]);
-                return true;
-            }
-            const bool is_sum = std::holds_alternative<SumTerm>(term);
-            const auto& terms = is_sum ? std::get<SumTerm>(term).terms : std::get<ProductTerm>(term).terms;
-            if (terms.empty())
+                const Term* term{nullptr};
+                T* out_data{nullptr};
+                T* pending_rhs{nullptr};
+                std::size_t level_idx{0U};
+                std::size_t child_idx{0U};
+                bool is_sum{false};
+            };
+
+            const std::size_t n = root_out.order();
+            constexpr std::size_t kInlineDepth = 16U;
+            std::array<CombineFrame, kInlineDepth> inline_frames{};
+            std::optional<std::vector<CombineFrame>> overflow_frames;
+            std::size_t depth = 0U;
+
+            auto push_frame = [&](const CombineFrame& frame)
             {
-                return fail_empty_composite(ctx.err);
-            }
-            if (!eval_combine_rfp_rec(terms[0], out, level_idx, ctx))
-            {
-                return false;
-            }
-            const std::size_t n = out.order();
-            for (std::size_t k = 1U; k < terms.size(); ++k)
-            {
-                if (const auto* leaf = std::get_if<LeafRef>(&terms[k]))
+                if (depth < kInlineDepth)
                 {
-                    if (is_sum)
-                    {
-                        detail::add_rfp(out, ctx.leaf_grams[leaf->leaf_idx]);
-                    }
-                    else
-                    {
-                        detail::mul_rfp(out, ctx.leaf_grams[leaf->leaf_idx]);
-                    }
+                    inline_frames[depth] = frame;
                 }
                 else
                 {
-                    if (!ensure_rfp_nested_ok(ctx.nested, level_idx, n, ctx.err))
+                    if (!overflow_frames.has_value())
                     {
-                        return false;
+                        overflow_frames.emplace();
                     }
-                    const auto buf = ctx.nested.rfp_level(level_idx, n);
-                    if (!eval_combine_rfp_rec(terms[k], buf, level_idx + 1U, ctx))
+                    overflow_frames->push_back(frame);
+                }
+                ++depth;
+            };
+            auto top_frame = [&]() noexcept -> CombineFrame&
+            {
+                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames->back();
+            };
+            auto pop_frame = [&]() noexcept
+            {
+                if (depth > kInlineDepth)
+                {
+                    overflow_frames->pop_back();
+                }
+                --depth;
+            };
+
+            const Term* cur_term = &root_term;
+            T* cur_out = root_out.data();
+            std::size_t cur_level = root_level_idx;
+
+            for (;;)
+            {
+                bool has_completed = false;
+                if (const auto* leaf = std::get_if<LeafRef>(cur_term))
+                {
+                    detail::copy_rfp(RfpMut<T>(cur_out, n), ctx.leaf_grams[leaf->leaf_idx]);
+                    has_completed = true;
+                }
+                else
+                {
+                    const bool is_sum = std::holds_alternative<SumTerm>(*cur_term);
+                    const auto& terms =
+                        is_sum ? std::get<SumTerm>(*cur_term).terms : std::get<ProductTerm>(*cur_term).terms;
+                    if (terms.empty())
                     {
-                        return false;
+                        return fail_empty_composite(ctx.err);
                     }
-                    if (is_sum)
+                    CombineFrame frame{};
+                    frame.term = cur_term;
+                    frame.out_data = cur_out;
+                    frame.level_idx = cur_level;
+                    frame.child_idx = 1U;
+                    frame.is_sum = is_sum;
+                    push_frame(frame);
+                    cur_term = &terms[0];
+                    continue;
+                }
+
+                while (has_completed)
+                {
+                    if (depth == 0U)
                     {
-                        detail::add_rfp(out, buf.as_ref());
+                        return true;
                     }
-                    else
+                    CombineFrame& top = top_frame();
+                    const RfpMut<T> out_rfp(top.out_data, n);
+                    if (top.pending_rhs != nullptr)
                     {
-                        detail::mul_rfp(out, buf.as_ref());
+                        if (top.is_sum)
+                        {
+                            detail::add_rfp(out_rfp, RfpRef<T>(top.pending_rhs, n));
+                        }
+                        else
+                        {
+                            detail::mul_rfp(out_rfp, RfpRef<T>(top.pending_rhs, n));
+                        }
+                        top.pending_rhs = nullptr;
+                    }
+                    const auto& terms =
+                        top.is_sum ? std::get<SumTerm>(*top.term).terms : std::get<ProductTerm>(*top.term).terms;
+                    while (top.child_idx < terms.size())
+                    {
+                        const Term& child = terms[top.child_idx++];
+                        if (const auto* leaf = std::get_if<LeafRef>(&child))
+                        {
+                            if (top.is_sum)
+                            {
+                                detail::add_rfp(out_rfp, ctx.leaf_grams[leaf->leaf_idx]);
+                            }
+                            else
+                            {
+                                detail::mul_rfp(out_rfp, ctx.leaf_grams[leaf->leaf_idx]);
+                            }
+                            continue;
+                        }
+                        if (!ensure_rfp_nested_ok(ctx.nested, top.level_idx, n, ctx.err))
+                        {
+                            return false;
+                        }
+                        const auto buf = ctx.nested.rfp_level(top.level_idx, n);
+                        top.pending_rhs = buf.data();
+                        cur_term = &child;
+                        cur_out = buf.data();
+                        cur_level = top.level_idx + 1U;
+                        has_completed = false;
+                        break;
+                    }
+                    if (has_completed)
+                    {
+                        pop_frame();
                     }
                 }
             }
-            return true;
         }
 
         /// @brief Evaluates composite Gram matrix in RFP storage while retaining top-level product factor Grams.
