@@ -479,6 +479,33 @@ namespace cxxgpr::persist
                 out_factor_jitter = res->factor_jitter;
                 return state;
             }
+            else if constexpr (std::same_as<P, MixedPrecision<PromoteStorage>>)
+            {
+                const MatrixRef<double> x_f64_ref(x_trans.data(), n, d, n);
+                const MatrixRef<float> x_f32_ref(state.x_train.data(), n, d, n);
+                auto res = cxxgpr::detail::factor_mixed_promote_transformed(
+                    *cfg.kernel_spec, *cfg.likelihood, jitter_to_use, cfg.kernel_exp, x_f64_ref, x_f32_ref, y_trans,
+                    *state.compiled_kernel
+                );
+                if (!res.has_value())
+                {
+                    return std::unexpected(std::move(res).error());
+                }
+                state.compiled_kernel_f64 = std::move(res->compiled_kernel_f64);
+                if (!res->l_factor_f64.empty())
+                {
+                    state.x_train_f64 = std::move(x_trans);
+                }
+                state.l_owned = std::move(res->l_factor);
+                state.l_view = state.l_owned;
+                state.l_f64_owned = std::move(res->l_factor_f64);
+                state.l_f64_view = state.l_f64_owned;
+                state.alpha_owned = std::move(res->alpha);
+                state.alpha_view = state.alpha_owned;
+                state.neg_log_marginal_likelihood = res->neg_log_marginal_likelihood;
+                out_factor_jitter = res->factor_jitter;
+                return state;
+            }
             else
             {
                 auto buffers = FitBuffers<P>::create(

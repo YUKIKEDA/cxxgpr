@@ -1744,6 +1744,77 @@ namespace cxxgpr::detail
         };
     }
 
+    /// @brief Factors and refines a MixedPrecision<PromoteStorage> system from pre-transformed data.
+    /// @param[in] spec Fitted kernel specification.
+    /// @param[in] likelihood Observation noise likelihood.
+    /// @param[in] jitter Jitter policy to apply during float factorization.
+    /// @param[in] kernel_exp Exponential backend mode.
+    /// @param[in] x_f64 Transformed double-precision training features (n x d, column-major).
+    /// @param[in] x_f32 Transformed single-precision training features (n x d, column-major).
+    /// @param[in] y_f64 Transformed double-precision training targets of length n.
+    /// @param[in] kernel_f32 Compiled single-precision kernel evaluator.
+    /// @return Reconstructed factor, weights, MLL, and adopted jitter on success, or GprError on failure.
+    std::expected<MixedReevaluateFactorResult, GprError> factor_mixed_promote_transformed(
+        const KernelSpec& spec,
+        const GaussianLikelihood& likelihood,
+        const JitterPolicy& jitter,
+        KernelExp kernel_exp,
+        MatrixRef<double> x_f64,
+        MatrixRef<float> x_f32,
+        std::span<const double> y_f64,
+        const CompiledKernel<float>& kernel_f32
+    )
+    {
+        const std::size_t n = x_f64.rows();
+        if (n == 0U || x_f64.cols() == 0U || y_f64.size() != n)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        auto buffers = FitBuffers<MixedPrecision<PromoteStorage>>::create(n, FitPolicy::prefer_memory());
+        if (!buffers.has_value())
+        {
+            return std::unexpected(std::move(buffers).error());
+        }
+        std::vector<float> y_storage(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            y_storage[i] = static_cast<float>(y_f64[i]);
+        }
+        auto mll = factor_and_mll(kernel_f32, likelihood, x_f32, y_storage, jitter, *buffers, 0U);
+        if (!mll.has_value())
+        {
+            return std::unexpected(std::move(mll).error());
+        }
+        const double diag_offset = likelihood.noise_variance() + buffers->core.factor_jitter;
+        double final_mll = *mll;
+        std::vector<double> alpha_out(n, 0.0);
+        std::vector<double> l_factor_f64_out;
+        std::optional<RefinementSummary> ref_summary;
+        if (auto ref_res = run_mixed_precision_refinement<MixedPrecision<PromoteStorage>>(
+                spec, kernel_exp, kernel_f32, x_f64, x_f32, y_f64, *buffers, diag_offset, alpha_out, l_factor_f64_out,
+                ref_summary, final_mll
+            );
+            !ref_res.has_value())
+        {
+            return std::unexpected(std::move(ref_res).error());
+        }
+        std::shared_ptr<const CompiledKernel<double>> ck64;
+        if (!l_factor_f64_out.empty())
+        {
+            auto compiled64 = std::make_shared<CompiledKernel<double>>(CompiledKernel<double>::from_spec(spec));
+            compiled64->set_kernel_exp(kernel_exp);
+            ck64 = std::move(compiled64);
+        }
+        return MixedReevaluateFactorResult{
+            .compiled_kernel_f64 = std::move(ck64),
+            .l_factor = std::move(buffers->core.k_matrix),
+            .l_factor_f64 = std::move(l_factor_f64_out),
+            .alpha = std::move(alpha_out),
+            .neg_log_marginal_likelihood = final_mll,
+            .factor_jitter = buffers->core.factor_jitter,
+        };
+    }
+
     namespace
     {
 

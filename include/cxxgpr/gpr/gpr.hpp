@@ -394,6 +394,30 @@ namespace cxxgpr
             const CompiledKernel<float>& kernel_f32
         );
 
+        /// @brief Factors and refines a MixedPrecision<PromoteStorage> system from pre-transformed data.
+        /// @details Used during checkpoint reconstruction (has_factor == false) after saved fitted transforms have
+        /// already been applied, running PromoteStorage iterative refinement and retaining L_f64 on direct double
+        /// fallback.
+        /// @param[in] spec Fitted kernel specification.
+        /// @param[in] likelihood Observation noise likelihood.
+        /// @param[in] jitter Jitter policy to apply during float factorization.
+        /// @param[in] kernel_exp Exponential backend mode.
+        /// @param[in] x_f64 Transformed double-precision training features (n x d, column-major).
+        /// @param[in] x_f32 Transformed single-precision training features (n x d, column-major).
+        /// @param[in] y_f64 Transformed double-precision training targets of length n.
+        /// @param[in] kernel_f32 Compiled single-precision kernel evaluator.
+        /// @return Reconstructed factor (f32 or retained f64 fallback), weights, MLL, and adopted jitter, or GprError.
+        [[nodiscard]] std::expected<MixedReevaluateFactorResult, GprError> factor_mixed_promote_transformed(
+            const KernelSpec& spec,
+            const GaussianLikelihood& likelihood,
+            const JitterPolicy& jitter,
+            KernelExp kernel_exp,
+            MatrixRef<double> x_f64,
+            MatrixRef<float> x_f32,
+            std::span<const double> y_f64,
+            const CompiledKernel<float>& kernel_f32
+        );
+
         /// @brief Dispatches hyperparameter optimization to the concrete optimizer policy O.
         /// @details Keeps all optimizer call sites uniform while preserving static dispatch per optimizer type.
         /// @tparam O Optimizer type providing optimize(TwiceDifferentiable&, std::span<const double>).
