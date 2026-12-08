@@ -9,15 +9,21 @@
 #include "cxxgpr/core/checked.hpp"
 #include "cxxgpr/core/error.hpp"
 #include "cxxgpr/core/views.hpp"
+#include "cxxgpr/linalg/parallel.hpp"
 #include "cxxgpr/precision/policy.hpp"
 
 #include <Eigen/Core>
 
+#include <atomic>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <expected>
 #include <span>
+
+#ifdef _OPENMP
+#    include <omp.h>
+#endif
 
 #include "core/finite_simd.hpp"
 
@@ -128,6 +134,36 @@ namespace cxxgpr::linalg::detail
     {
         // Check strictly lower + diagonal entries only so upper triangle may remain uninitialized.
         const std::size_t n = mat.rows();
+#ifdef _OPENMP
+        if (n >= 512U && cxxgpr::linalg::openmp_max_threads() > 1U)
+        {
+            std::atomic<bool> all_ok{true};
+#    pragma omp parallel shared(mat, n, all_ok)
+            {
+                const auto tid = static_cast<std::size_t>(omp_get_thread_num());
+                const auto nthreads = static_cast<std::size_t>(omp_get_num_threads());
+                const std::size_t col_begin = cxxgpr::linalg::lower_block_start(n, tid, nthreads);
+                const std::size_t col_end = cxxgpr::linalg::lower_block_start(n, tid + 1U, nthreads);
+                for (std::size_t col = col_begin; col < col_end; ++col)
+                {
+                    if (!all_ok.load(std::memory_order_relaxed))
+                    {
+                        break;
+                    }
+                    if (!all_finite_contiguous(&mat(col, col), n - col))
+                    {
+                        all_ok.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+            if (!all_ok.load(std::memory_order_relaxed))
+            {
+                return std::unexpected(GprError::non_finite_input());
+            }
+            return {};
+        }
+#endif
         for (std::size_t col = 0; col < n; ++col)
         {
             if (!all_finite_contiguous(&mat(col, col), n - col))

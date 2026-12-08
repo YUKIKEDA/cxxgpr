@@ -194,9 +194,11 @@ namespace cxxgpr::detail
     /// @param[in] bs Panel width (at most `k_blas3_kc`).
     /// @param[in] r_begin Inclusive starting row owned by the caller.
     /// @param[in] r_end Exclusive ending row owned by the caller.
+    /// @param[out] packed_a Caller-provided packed-A scratch buffer (`>= k_blas3_pack_a_cap<T>` elements).
+    /// @param[out] packed_b Caller-provided packed-B scratch buffer (`>= k_blas3_pack_b_cap` elements).
     template <SimdBlasScalar T>
     void solve_panel_rows_packed(
-        MatrixMut<T> a, std::size_t k, std::size_t bs, std::size_t r_begin, std::size_t r_end
+        MatrixMut<T> a, std::size_t k, std::size_t bs, std::size_t r_begin, std::size_t r_end, T* packed_a, T* packed_b
     ) noexcept;
 
     /// @brief Solves `L[row_start:n, row_start:n] * X[row_start:n, col_begin:col_end] = B` in place via cache-packed

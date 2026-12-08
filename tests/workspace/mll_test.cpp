@@ -8,6 +8,8 @@
 /// bitwise determinism across OpenMP thread counts.
 
 #include "cxxgpr/core/build_info.hpp"
+#include "cxxgpr/linalg/cholesky.hpp"
+#include "cxxgpr/linalg/dense.hpp"
 #include "cxxgpr/workspace/workspace.hpp"
 
 #include <gtest/gtest.h>
@@ -18,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
 #include <vector>
 
 #include "allocation_audit.hpp"
@@ -1059,6 +1062,87 @@ namespace
             {
                 EXPECT_NEAR(grad_reused[p], -0.5 * direct_kgrads[p], 1e-12) << "param " << p;
             }
+        }
+    }
+
+    /// @brief Verifies speculative zero-backup jitter recovery, hysteresis streak, and reset with zero allocations.
+    /// @details Triggers unjittered Cholesky failure at duplicate points in float/double precision while
+    /// factor_jitter == 0.0, confirms bitwise parity against direct cholesky_lower_with_jitter(), exercises the
+    /// backup-first streak when factor_jitter > 0.0, and checks reset back to 0.0 under well-conditioned noise.
+    TEST(WorkspaceMllTest, AdaptiveJitterSkipBackupAndHysteresisParity)
+    {
+        // Spec: DES-06, REQ-11, DES-20
+        constexpr std::size_t n = 10U;
+        std::vector<float> x_f{0.0F, 0.0F, 0.2F, 0.4F, 0.6F, 0.8F, 1.0F, 1.2F, 1.4F, 1.6F};
+        std::vector<float> y_f{0.5F, 0.5F, 0.4F, 0.1F, -0.2F, -0.4F, -0.3F, 0.0F, 0.3F, 0.5F};
+        const cxxgpr::MatrixRef<float> x_ref(x_f.data(), n, 1U, n);
+
+        const auto compiled = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(1.0).value()).compile<float>();
+        const auto tiny_bounds = cxxgpr::Interval::create(1e-24, 1e4).value();
+        const auto lik_singular = cxxgpr::GaussianLikelihood::create(1e-18, tiny_bounds).value();
+        const auto lik_well = cxxgpr::GaussianLikelihood::create(0.1).value();
+        // Start adaptive jitter at 1e-9 so j = 0 AND first retry (1e-9 rounds out in float 1.0F + 1e-9F) both fail,
+        // forcing multi-step ladder recovery before succeeding.
+        const auto jitter = cxxgpr::JitterPolicy::adaptive(1e-9, 10.0, 6U, 1e-2).value();
+
+        // Build direct reference via explicit cholesky_lower_with_jitter on exact K + noise * I.
+        std::vector<float> k_ref_buf(n * n, 0.0F);
+        std::vector<float> backup_ref_buf(n * n, 0.0F);
+        auto nested_ref = compiled.make_nested_buffers(n, n);
+        cxxgpr::MatrixMut<float> k_ref_mut(k_ref_buf.data(), n, n, n);
+        cxxgpr::MatrixMut<float> backup_ref_mut(backup_ref_buf.data(), n, n, n);
+        ASSERT_TRUE(
+            compiled.apply_points(x_ref, k_ref_mut, cxxgpr::Triangle::Lower, backup_ref_mut, nested_ref).has_value()
+        );
+        ASSERT_TRUE(
+            cxxgpr::linalg::add_to_diag(k_ref_mut, static_cast<float>(lik_singular.noise_variance())).has_value()
+        );
+        const auto ref_jit =
+            cxxgpr::linalg::cholesky_lower_with_jitter(k_ref_mut, backup_ref_mut, jitter, cxxgpr::CholeskyStage::Fit);
+        ASSERT_TRUE(ref_jit.has_value());
+        ASSERT_GT(*ref_jit, 1e-9);
+        const auto ref_ld = cxxgpr::linalg::log_det_from_l(cxxgpr::MatrixRef<float>(k_ref_buf.data(), n, n, n));
+        ASSERT_TRUE(ref_ld.has_value());
+        std::vector<float> ref_alpha(y_f);
+        ASSERT_TRUE(
+            cxxgpr::linalg::solve_llt_in_place(
+                cxxgpr::MatrixRef<float>(k_ref_buf.data(), n, n, n), std::span<float>(ref_alpha)
+            )
+                .has_value()
+        );
+        const auto ref_dot = cxxgpr::linalg::dot<float>(y_f, ref_alpha);
+        ASSERT_TRUE(ref_dot.has_value());
+        const double ref_mll = 0.5 * (*ref_dot + *ref_ld + (static_cast<double>(n) * std::log(2.0 * std::numbers::pi)));
+
+        auto bufs = cxxgpr::FitBuffers<cxxgpr::SinglePrecision>::create(
+            n, cxxgpr::DistanceCachePolicy::Uncached, cxxgpr::CholeskyBuffer::Retain
+        );
+        ASSERT_TRUE(bufs.has_value());
+        ASSERT_DOUBLE_EQ(bufs->core.factor_jitter, 0.0);
+
+        // 1. factor_jitter == 0.0 -> speculative j = 0 fails -> rebuild + multi-step retries succeed.
+        const auto mll1 = cxxgpr::factor_and_mll(compiled, lik_singular, x_ref, y_f, jitter, *bufs);
+        ASSERT_TRUE(mll1.has_value());
+        EXPECT_DOUBLE_EQ(bufs->core.factor_jitter, *ref_jit);
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(*mll1), std::bit_cast<std::uint64_t>(ref_mll));
+
+        // 2. factor_jitter > 0.0 -> backup-first hysteresis streak must allocate zero heap memory and match bitwise.
+        {
+            const cxxgpr::test_support::NoAllocationScope audit(cxxgpr::test_support::AuditMode::CppAndEigen);
+            const auto mll2 = cxxgpr::factor_and_mll(compiled, lik_singular, x_ref, y_f, jitter, *bufs);
+            ASSERT_TRUE(mll2.has_value());
+            EXPECT_EQ(audit.delta_allocations(), 0U);
+            EXPECT_DOUBLE_EQ(bufs->core.factor_jitter, *ref_jit);
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(*mll2), std::bit_cast<std::uint64_t>(ref_mll));
+        }
+
+        // 3. Well-conditioned evaluation must reset factor_jitter back to 0.0 with zero heap allocations.
+        {
+            const cxxgpr::test_support::NoAllocationScope audit(cxxgpr::test_support::AuditMode::CppAndEigen);
+            const auto mll3 = cxxgpr::factor_and_mll(compiled, lik_well, x_ref, y_f, jitter, *bufs);
+            ASSERT_TRUE(mll3.has_value());
+            EXPECT_EQ(audit.delta_allocations(), 0U);
+            EXPECT_DOUBLE_EQ(bufs->core.factor_jitter, 0.0);
         }
     }
 

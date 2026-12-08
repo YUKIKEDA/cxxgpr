@@ -11,11 +11,17 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
+#include <cstdint>
 #include <limits>
 #include <span>
 #include <vector>
 
 #include "allocation_audit.hpp"
+
+#ifdef _OPENMP
+#    include <omp.h>
+#endif
 
 namespace
 {
@@ -150,6 +156,73 @@ namespace
             cxxgpr::linalg::add_to_diag(MatrixMut<double>(rect.data(), 2, 2), nan_val).error().code(),
             GprErrorCode::NonFiniteInput
         );
+    }
+
+    /// @brief Verifies parallel copy_lower_triangle() preserves upper entries, thread determinism, and zero allocs.
+    /// @details Exercises n = 520 (>= 512 OpenMP threshold) across 1 and 4 threads, checks self-alias no-op handling,
+    /// and confirms zero heap allocations.
+    TEST(DenseLinalgTest, ParallelCopyLowerTrianglePreservesUpperAndDeterminism)
+    {
+        // Spec: DES-03, DES-20, REQ-11
+        constexpr std::size_t n = 520U;
+        std::vector<double> src(n * n, -99.0);
+        for (std::size_t col = 0U; col < n; ++col)
+        {
+            for (std::size_t row = col; row < n; ++row)
+            {
+                src[(col * n) + row] = static_cast<double>((row * 7U) + col) * 0.125;
+            }
+        }
+
+        auto run_copy = [&](int num_threads)
+        {
+            std::vector<double> dst(n * n, -7.0);
+#ifdef _OPENMP
+            const int saved = omp_get_max_threads();
+            omp_set_num_threads(num_threads);
+#else
+            (void)num_threads;
+#endif
+            const NoAllocationScope audit(AuditMode::CppAndEigen);
+            const auto res = cxxgpr::linalg::copy_lower_triangle(
+                MatrixRef<double>(src.data(), n, n), MatrixMut<double>(dst.data(), n, n)
+            );
+            EXPECT_EQ(audit.delta_allocations(), 0U);
+#ifdef _OPENMP
+            omp_set_num_threads(saved);
+#endif
+            EXPECT_TRUE(res.has_value());
+            return dst;
+        };
+
+        const auto dst1 = run_copy(1);
+        auto dst4 = run_copy(4);
+
+        for (std::size_t col = 0U; col < n; ++col)
+        {
+            for (std::size_t row = 0U; row < col; ++row)
+            {
+                EXPECT_DOUBLE_EQ(dst1[(col * n) + row], -7.0);
+                EXPECT_DOUBLE_EQ(dst4[(col * n) + row], -7.0);
+            }
+            for (std::size_t row = col; row < n; ++row)
+            {
+                const std::size_t idx = (col * n) + row;
+                EXPECT_EQ(std::bit_cast<std::uint64_t>(dst1[idx]), std::bit_cast<std::uint64_t>(src[idx]));
+                EXPECT_EQ(std::bit_cast<std::uint64_t>(dst4[idx]), std::bit_cast<std::uint64_t>(src[idx]));
+            }
+        }
+
+        const NoAllocationScope self_audit(AuditMode::CppAndEigen);
+        ASSERT_TRUE(
+            cxxgpr::linalg::copy_lower_triangle(
+                MatrixRef<double>(dst4.data(), n, n), MatrixMut<double>(dst4.data(), n, n)
+            )
+                .has_value()
+        );
+        EXPECT_EQ(self_audit.delta_allocations(), 0U);
+        EXPECT_DOUBLE_EQ(dst4[0], src[0]);
+        EXPECT_DOUBLE_EQ(dst4[(n * n) - 1U], src[(n * n) - 1U]);
     }
 
 }  // namespace

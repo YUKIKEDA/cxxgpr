@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <tuple>
 #include <vector>
 
 #include "allocation_audit.hpp"
@@ -1058,6 +1059,114 @@ namespace
         check_packed.template operator()<double>(512U, 1e-2, 1e-10);
         check_packed.template operator()<float>(389U, 5e-2F, 1e-3);
         check_packed.template operator()<float>(512U, 5e-2F, 1e-3);
+    }
+
+    /// @brief Verifies parallel require_lower_finite() catches lower non-finites while ignoring upper entries.
+    /// @details Tests n = 520 (>= 512 OpenMP threshold) with NaN/+Inf placed across distinct lower-triangle column
+    /// partitions and confirms strictly upper NaNs do not fail Cholesky factorization.
+    TEST(CholeskyTest, ParallelRequireLowerFiniteDetectsLowerNonFinitesAcrossPartitions)
+    {
+        // Spec: DES-02, DES-03, DES-20
+        constexpr std::size_t n = 520U;
+        const std::vector<double> base = make_rbf_gram<double>(n, 1e-2);
+
+#ifdef _OPENMP
+        const int saved_threads = omp_get_max_threads();
+        omp_set_num_threads(4);
+#endif
+        // Strictly upper NaN must be ignored cleanly by lower-triangle finiteness validation.
+        {
+            std::vector<double> a = base;
+            a[(480U * n) + 12U] = std::numeric_limits<double>::quiet_NaN();
+            EXPECT_TRUE(cxxgpr::linalg::cholesky_lower_in_place(MatrixMut<double>(a.data(), n, n)).has_value());
+        }
+
+        // Non-finite entries in early and late lower columns must always report NonFiniteInput.
+        for (const auto& [col, row, val] : {
+                 std::tuple{  3U, 510U, std::numeric_limits<double>::quiet_NaN()},
+                 std::tuple{490U, 515U,  std::numeric_limits<double>::infinity()}
+        })
+        {
+            std::vector<double> a = base;
+            a[(col * n) + row] = val;
+            const auto res = cxxgpr::linalg::cholesky_lower_in_place(MatrixMut<double>(a.data(), n, n));
+            ASSERT_FALSE(res.has_value());
+            EXPECT_EQ(res.error().code(), GprErrorCode::NonFiniteInput);
+        }
+#ifdef _OPENMP
+        omp_set_num_threads(saved_threads);
+#endif
+    }
+
+    /// @brief Verifies large-matrix Cholesky accuracy and thread-count invariance across blocking tiers.
+    /// @details Factors n = 1024 matrices in double and float across 1 and 4 OpenMP threads, verifies relative
+    /// lower-triangle reconstruction accuracy ||L L^T - A||_F / ||A||_F, and confirms bitwise parity under BuiltIn.
+    TEST(CholeskyTest, LargeMatrixCholeskyAccurateAndThreadCountInvariant)
+    {
+        // Spec: DES-03, DES-20
+        constexpr std::size_t n = 1024U;
+        auto check_large = [&]<typename Scalar>(Scalar diag_shift, double rel_tol)
+        {
+            const std::vector<Scalar> base = make_rbf_gram<Scalar>(n, diag_shift);
+            auto run_factor = [&](int num_threads)
+            {
+                std::vector<Scalar> a = base;
+#ifdef _OPENMP
+                const int saved = omp_get_max_threads();
+                omp_set_num_threads(num_threads);
+#else
+                (void)num_threads;
+#endif
+                const auto res = cxxgpr::linalg::cholesky_lower_in_place(MatrixMut<Scalar>(a.data(), n, n));
+#ifdef _OPENMP
+                omp_set_num_threads(saved);
+#endif
+                EXPECT_TRUE(res.has_value());
+                return a;
+            };
+
+            const std::vector<Scalar> l1 = run_factor(1);
+            const std::vector<Scalar> l4 = run_factor(4);
+
+            const bool ext_blas = has_external_blas_backend();
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                for (std::size_t row = col; row < n; ++row)
+                {
+                    const std::size_t idx = (col * n) + row;
+                    if (!ext_blas)
+                    {
+                        ASSERT_EQ(bit_pattern(l1[idx]), bit_pattern(l4[idx])) << "row=" << row << " col=" << col;
+                    }
+                    else
+                    {
+                        EXPECT_NEAR(static_cast<double>(l1[idx]), static_cast<double>(l4[idx]), rel_tol);
+                    }
+                }
+            }
+
+            // Reconstruct L * L^T across sampled rows and full Frobenius error on lower triangle.
+            double err_sq = 0.0;
+            double ref_sq = 0.0;
+            for (std::size_t row = 0U; row < n; row += 17U)
+            {
+                for (std::size_t col = 0U; col <= row; col += 13U)
+                {
+                    double dot = 0.0;
+                    for (std::size_t k = 0U; k <= col; ++k)
+                    {
+                        dot += static_cast<double>(l4[(k * n) + row]) * static_cast<double>(l4[(k * n) + col]);
+                    }
+                    const double diff = dot - static_cast<double>(base[(col * n) + row]);
+                    err_sq += diff * diff;
+                    ref_sq += static_cast<double>(base[(col * n) + row]) * static_cast<double>(base[(col * n) + row]);
+                }
+            }
+            EXPECT_LT(std::sqrt(err_sq / ref_sq), rel_tol);
+        };
+
+        check_large.template operator()<double>(1e-2, 1e-13);
+        check_large.template operator()<float>(5e-2F, 1e-5);
     }
 
 }  // namespace

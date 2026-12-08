@@ -234,7 +234,7 @@ namespace cxxgpr
                 {
                     return std::unexpected(std::move(pr).error());
                 }
-                auto mll = factor_from_assembled_k_and_mll();
+                auto mll = factor_from_assembled_k_and_mll([this]() { return rebuild_k_from_leaf_cache(); });
                 if (mll.has_value())
                 {
                     record(params, *mll);
@@ -271,7 +271,7 @@ namespace cxxgpr
                 {
                     return std::unexpected(std::move(inc).error());
                 }
-                auto mll = factor_from_assembled_k_and_mll();
+                auto mll = factor_from_assembled_k_and_mll([this]() { return rebuild_k_from_leaf_cache(); });
                 if (mll.has_value())
                 {
                     record(params, *mll);
@@ -788,9 +788,23 @@ namespace cxxgpr
                 return {};
             }
 
+            /// @brief Recombines clean `K` from cached per-leaf distance Grams on rare unjittered Cholesky failure.
+            /// @return Empty expected on success, or `GprError` on tree combination failure.
+            [[nodiscard]] std::expected<void, GprError> rebuild_k_from_leaf_cache()
+            {
+                auto& core = buffers_.core;
+                return detail::distance_combine_from_leaf_grams(
+                    kernel_, std::span<const MatrixRef<Storage>>(leaf_gram_views_), core.k_mut(), Triangle::Lower,
+                    core.exp_mut(), core.nested
+                );
+            }
+
             /// @brief Adds observation noise, factors L with jitter, solves alpha, and returns negative MLL.
+            /// @tparam RebuildKFn Callable reassembling clean `K` into `k_mut()` if unjittered Cholesky fails.
+            /// @param[in] rebuild_k Zero-allocation callable restoring `K` on rare jitter escalation.
             /// @return Negative log marginal likelihood on success, or Cholesky/solve error.
-            [[nodiscard]] std::expected<double, GprError> factor_from_assembled_k_and_mll()
+            template <typename RebuildKFn>
+            [[nodiscard]] std::expected<double, GprError> factor_from_assembled_k_and_mll(RebuildKFn&& rebuild_k)
             {
                 auto& core = buffers_.core;
                 const std::size_t n = core.order();
@@ -799,20 +813,29 @@ namespace cxxgpr
                 {
                     return std::unexpected(std::move(dg).error());
                 }
-                auto jit =
-                    linalg::cholesky_lower_with_jitter(core.k_mut(), core.exp_mut(), jitter_, CholeskyStage::Fit);
+                auto rebuild_a = [&]() -> std::expected<void, GprError>
+                {
+                    if (auto ok = rebuild_k(); !ok.has_value())
+                    {
+                        return ok;
+                    }
+                    return linalg::add_to_diag(core.k_mut(), noise);
+                };
+                auto jit = linalg::detail::factor_with_jitter_hysteresis(
+                    core.k_mut(), core.exp_mut(), core.factor_jitter, jitter_, CholeskyStage::Fit, rebuild_a
+                );
                 if (!jit.has_value())
                 {
                     return std::unexpected(std::move(jit).error());
                 }
-                core.factor_jitter = *jit;
                 std::ranges::copy(y_, core.rhs.begin());
                 if (auto solve = linalg::solve_llt_in_place(core.k_ref(), std::span<Storage>(core.rhs));
                     !solve.has_value())
                 {
                     return std::unexpected(std::move(solve).error());
                 }
-                auto logdet = linalg::log_det_from_l(core.k_ref());
+                auto logdet =
+                    linalg::detail::log_det_from_l(core.k_ref(), linalg::detail::FactorValidation::AlreadyValidated);
                 if (!logdet.has_value())
                 {
                     return std::unexpected(std::move(logdet).error());
@@ -849,24 +872,23 @@ namespace cxxgpr
                         return std::unexpected(std::move(ok).error());
                     }
                 }
-                core.clear_ard_s2_ready();
-                std::expected<void, GprError> ap;
-                if (capture_ard_s2 && !core.ard_s2_ready.empty())
+                auto assemble_k = [&]() -> std::expected<void, GprError>
                 {
-                    ap = detail::distance_apply_capturing_s2(
-                        kernel_, store_, x_, core.k_mut(), Triangle::Lower, core.exp_mut(), core.nested,
-                        std::span<Storage>(core.ard_s2_storage), std::span<std::uint8_t>(core.ard_s2_ready)
-                    );
-                }
-                else
-                {
-                    ap = kernel_.apply(store_, x_, core.k_mut(), Triangle::Lower, core.exp_mut(), core.nested);
-                }
-                if (!ap.has_value())
+                    core.clear_ard_s2_ready();
+                    if (capture_ard_s2 && !core.ard_s2_ready.empty())
+                    {
+                        return detail::distance_apply_capturing_s2(
+                            kernel_, store_, x_, core.k_mut(), Triangle::Lower, core.exp_mut(), core.nested,
+                            std::span<Storage>(core.ard_s2_storage), std::span<std::uint8_t>(core.ard_s2_ready)
+                        );
+                    }
+                    return kernel_.apply(store_, x_, core.k_mut(), Triangle::Lower, core.exp_mut(), core.nested);
+                };
+                if (auto ap = assemble_k(); !ap.has_value())
                 {
                     return std::unexpected(std::move(ap).error());
                 }
-                return factor_from_assembled_k_and_mll();
+                return factor_from_assembled_k_and_mll(assemble_k);
             }
 
             /// @brief Builds the lower triangle of W = alpha alpha^T - A^-1 from the live factor.

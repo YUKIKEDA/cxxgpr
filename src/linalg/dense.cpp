@@ -7,6 +7,7 @@
 #include "cxxgpr/linalg/dense.hpp"
 
 #include "cxxgpr/core/checked.hpp"
+#include "cxxgpr/linalg/parallel.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -72,10 +73,25 @@ namespace cxxgpr::linalg
             return std::unexpected(GprError::length_mismatch("source and destination matrix sizes"));
         }
         // Sweep column by column from the diagonal downward so upper triangles remain untouched.
-        const std::size_t n = src.rows();
-        for (std::size_t col = 0; col < n; ++col)
+        if (src.data() == dst.data() && src.col_stride() == dst.col_stride())
         {
-            std::copy_n(&src(col, col), n - col, &dst(col, col));
+            return {};
+        }
+        const std::size_t n = src.rows();
+        auto copy_range = [src, dst, n](std::size_t col_begin, std::size_t col_end) mutable noexcept
+        {
+            for (std::size_t col = col_begin; col < col_end; ++col)
+            {
+                std::copy_n(&src(col, col), n - col, &dst(col, col));
+            }
+        };
+        if (n >= 512U && openmp_max_threads() > 1U)
+        {
+            parallel_for_lower_blocks(n, 0U, copy_range);
+        }
+        else
+        {
+            copy_range(0U, n);
         }
         return {};
     }

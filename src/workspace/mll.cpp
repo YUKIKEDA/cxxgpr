@@ -371,42 +371,46 @@ namespace cxxgpr
             ard_s2_ready = std::span<std::uint8_t>(buffers.core.ard_s2_ready);
         }
 
-        // Assemble lower triangle of K while saving factor Grams for keep_products product terms.
-        std::expected<void, GprError> eval_res;
-        if (*dist_ptr != nullptr && ((*dist_ptr)->has_dist() || (*dist_ptr)->has_ard()))
+        // Assemble A = K + sigma_n^2 * I while saving factor Grams for keep_products product terms.
+        auto assemble_a = [&]() -> std::expected<void, GprError>
         {
-            eval_res = kernel.apply_cached_keeping(
-                x, **dist_ptr, buffers.core.k_mut(), Triangle::Lower, buffers.core.exp_mut(), buffers.core.nested,
-                buffers.core.weighted, keep_products, ard_s2_buf, ard_s2_ready
-            );
-        }
-        else
+            buffers.core.clear_ard_s2_ready();
+            std::expected<void, GprError> eval_res;
+            if (*dist_ptr != nullptr && ((*dist_ptr)->has_dist() || (*dist_ptr)->has_ard()))
+            {
+                eval_res = kernel.apply_cached_keeping(
+                    x, **dist_ptr, buffers.core.k_mut(), Triangle::Lower, buffers.core.exp_mut(), buffers.core.nested,
+                    buffers.core.weighted, keep_products, ard_s2_buf, ard_s2_ready
+                );
+            }
+            else
+            {
+                eval_res = kernel.apply_keeping(
+                    x, buffers.core.k_mut(), Triangle::Lower, buffers.core.exp_mut(), buffers.core.nested,
+                    buffers.core.weighted, keep_products, ard_s2_buf, ard_s2_ready
+                );
+            }
+            if (!eval_res.has_value())
+            {
+                return eval_res;
+            }
+            return linalg::add_to_diag(buffers.core.k_mut(), static_cast<Storage>(likelihood.noise_variance()));
+        };
+
+        if (auto ok = assemble_a(); !ok.has_value())
         {
-            eval_res = kernel.apply_keeping(
-                x, buffers.core.k_mut(), Triangle::Lower, buffers.core.exp_mut(), buffers.core.nested,
-                buffers.core.weighted, keep_products, ard_s2_buf, ard_s2_ready
-            );
-        }
-        if (!eval_res.has_value())
-        {
-            return std::unexpected(std::move(eval_res).error());
+            return std::unexpected(std::move(ok).error());
         }
 
-        // Form noisy Gram system A = K + sigma_n^2 * I and factor A = L * L^T with jitter retries.
-        if (auto diag_ok = linalg::add_to_diag(buffers.core.k_mut(), static_cast<Storage>(likelihood.noise_variance()));
-            !diag_ok.has_value())
-        {
-            return std::unexpected(std::move(diag_ok).error());
-        }
-
-        auto jit_res = linalg::cholesky_lower_with_jitter(
-            buffers.core.k_mut(), buffers.core.exp_mut(), jitter, CholeskyStage::Fit
+        // Factor A = L * L^T, skipping speculative backup copies when previous factor jitter is zero.
+        auto jit_res = linalg::detail::factor_with_jitter_hysteresis(
+            buffers.core.k_mut(), buffers.core.exp_mut(), buffers.core.factor_jitter, jitter, CholeskyStage::Fit,
+            assemble_a
         );
         if (!jit_res.has_value())
         {
             return std::unexpected(std::move(jit_res).error());
         }
-        buffers.core.factor_jitter = *jit_res;
 
         // Solve (L * L^T) * alpha = y in buffers.core.rhs and compute 0.5 * (y^T * alpha + log|A| + n * log(2*pi)).
         std::ranges::copy(y, buffers.core.rhs.begin());
@@ -421,7 +425,8 @@ namespace cxxgpr
         {
             return std::unexpected(std::move(dot_res).error());
         }
-        auto logdet_res = linalg::log_det_from_l(buffers.core.k_ref());
+        auto logdet_res =
+            linalg::detail::log_det_from_l(buffers.core.k_ref(), linalg::detail::FactorValidation::AlreadyValidated);
         if (!logdet_res.has_value())
         {
             return std::unexpected(std::move(logdet_res).error());

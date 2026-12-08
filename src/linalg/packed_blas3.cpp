@@ -1285,9 +1285,11 @@ namespace cxxgpr::detail
     /// @param[in] bs Panel width (at most `k_blas3_kc`).
     /// @param[in] r_begin Inclusive starting row owned by the caller.
     /// @param[in] r_end Exclusive ending row owned by the caller.
+    /// @param[out] packed_a Caller-provided packed-A scratch buffer (`>= k_blas3_pack_a_cap<T>` elements).
+    /// @param[out] packed_b Caller-provided packed-B scratch buffer (`>= k_blas3_pack_b_cap` elements).
     template <SimdBlasScalar T>
     void solve_panel_rows_packed(
-        MatrixMut<T> a, std::size_t k, std::size_t bs, std::size_t r_begin, std::size_t r_end
+        MatrixMut<T> a, std::size_t k, std::size_t bs, std::size_t r_begin, std::size_t r_end, T* packed_a, T* packed_b
     ) noexcept
     {
         if (bs == 0U || r_begin >= r_end)
@@ -1295,17 +1297,15 @@ namespace cxxgpr::detail
             return;
         }
         constexpr std::size_t sub_w = 16U;
-        static_assert(k_blas3_kc <= sub_w + k_blas3_nc);
-        alignas(64) std::array<T, k_blas3_mc * k_blas3_kc> tile_buf{};
-        alignas(64) std::array<T, k_blas3_pack_a_cap<T>> packed_a{};
-        alignas(64) std::array<T, k_blas3_pack_b_cap> packed_b{};
+        constexpr std::size_t panel_strip_m = 48U;
+        alignas(64) std::array<T, panel_strip_m * k_blas3_kc> tile_buf{};
         std::array<const T*, sub_w> p_ptrs{};
         std::array<T, sub_w> coeffs{};
 
         // Copy each row strip into contiguous stack scratch to avoid power-of-2 L1D cache-set conflicts.
-        for (std::size_t rb = r_begin; rb < r_end; rb += k_blas3_mc)
+        for (std::size_t rb = r_begin; rb < r_end; rb += panel_strip_m)
         {
-            const std::size_t rm = std::min(k_blas3_mc, r_end - rb);
+            const std::size_t rm = std::min(panel_strip_m, r_end - rb);
             copy_block_strided(&a(rb, k), a.col_stride(), tile_buf.data(), rm, rm, bs);
 
             for (std::size_t cb = 0U; cb < bs; cb += sub_w)
@@ -1331,12 +1331,13 @@ namespace cxxgpr::detail
                 const std::size_t next_cb = cb + cw;
                 if (next_cb < bs)
                 {
-                    const std::size_t trail = bs - next_cb;
-                    pack_panel_a_colmajor(tile_buf.data() + (cb * rm), rm, rm, cw, packed_a.data());
-                    pack_panel_b_colmajor_t(&a(k + next_cb, k + cb), a.col_stride(), cw, trail, packed_b.data());
-                    gemm_packed_sub(
-                        rm, trail, cw, packed_a.data(), packed_b.data(), tile_buf.data() + (next_cb * rm), rm
-                    );
+                    pack_panel_a_colmajor(tile_buf.data() + (cb * rm), rm, rm, cw, packed_a);
+                    for (std::size_t tb = next_cb; tb < bs; tb += k_blas3_nc)
+                    {
+                        const std::size_t tw = std::min(k_blas3_nc, bs - tb);
+                        pack_panel_b_colmajor_t(&a(k + tb, k + cb), a.col_stride(), cw, tw, packed_b);
+                        gemm_packed_sub(rm, tw, cw, packed_a, packed_b, tile_buf.data() + (tb * rm), rm);
+                    }
                 }
             }
 
@@ -1502,10 +1503,10 @@ namespace cxxgpr::detail
     ) noexcept;
 
     template void solve_panel_rows_packed<double>(
-        MatrixMut<double>, std::size_t, std::size_t, std::size_t, std::size_t
+        MatrixMut<double>, std::size_t, std::size_t, std::size_t, std::size_t, double*, double*
     ) noexcept;
     template void solve_panel_rows_packed<float>(
-        MatrixMut<float>, std::size_t, std::size_t, std::size_t, std::size_t
+        MatrixMut<float>, std::size_t, std::size_t, std::size_t, std::size_t, float*, float*
     ) noexcept;
 
     template void solve_lower_block_packed<double>(

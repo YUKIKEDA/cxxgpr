@@ -158,32 +158,114 @@ namespace cxxgpr::linalg
             }
         }
 
-        /// @brief Factors lower triangle of A in place into L via external BLAS/LAPACKE and verifies finite positive
-        /// pivots.
+        /// @brief Factors lower triangle of A in place into L and checks positive finite pivots without allocating.
         /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
         /// @param[in,out] a Square mutable matrix view populated in its lower triangle on entry and overwritten with L.
-        /// @param[in] stage Factorization stage recorded in CholeskyFailed errors.
-        /// @return Empty expected on success, or GprError::cholesky_failed when non-SPD or non-finite pivots occur.
-        template <KernelScalarConcept T>
-        [[nodiscard]] std::expected<void, GprError> run_blas_cholesky_in_place(MatrixMut<T> a, CholeskyStage stage)
+        /// @return True on SPD success with finite positive pivots, false on Cholesky failure.
+        template <KernelScalarConcept T> [[nodiscard]] bool try_blas_cholesky_in_place(MatrixMut<T> a) noexcept
         {
             const std::size_t n = a.rows();
             if (cxxgpr::detail::blas_cholesky_lower(n, a.data(), a.col_stride()) != 0U)
             {
-                return std::unexpected(GprError::cholesky_failed(0.0, n, stage));
+                return false;
             }
             for (std::size_t i = 0; i < n; ++i)
             {
                 const T diag = a(i, i);
                 if (!std::isfinite(diag) || diag <= T{0})
                 {
-                    return std::unexpected(GprError::cholesky_failed(0.0, n, stage));
+                    return false;
                 }
             }
-            return {};
+            return true;
+        }
+
+        /// @brief Validates target and backup square matrix views and checks lower-triangle finiteness on `a`.
+        /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+        /// @param[in] a Square target matrix view to factor.
+        /// @param[in] backup Square backup matrix view of matching order.
+        /// @return Empty expected on success, or `GprError` on invalid geometry or non-finite entries.
+        template <KernelScalarConcept T>
+        [[nodiscard]] std::expected<void, GprError> validate_jitter_views(MatrixMut<T> a, MatrixMut<T> backup)
+        {
+            if (const auto check = detail::validate_matrix_view(a, true); !check.has_value())
+            {
+                return check;
+            }
+            if (const auto check = detail::validate_matrix_view(backup, true); !check.has_value())
+            {
+                return check;
+            }
+            if (a.rows() != backup.rows())
+            {
+                return std::unexpected(GprError::length_mismatch("backup matrix dimension must match target matrix"));
+            }
+            return detail::require_lower_finite(detail::as_ref(a));
+        }
+
+        /// @brief Restores `a` from `backup` before each candidate step in `schedule` and retries Cholesky.
+        /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+        /// @param[in,out] a Square matrix view overwritten on each attempt.
+        /// @param[in] backup Saved lower triangle of clean `A`.
+        /// @param[in] first_step First candidate jitter to try from `backup`.
+        /// @param[in,out] schedule Remaining escalating jitter schedule.
+        /// @param[in] initial_last_j Last jitter attempted prior to entering this loop.
+        /// @param[in] stage Factorization call site recorded in `CholeskyFailed` diagnostics.
+        /// @return Accepted positive jitter on success, or `GprError` on failure.
+        template <KernelScalarConcept T>
+        [[nodiscard]] std::expected<double, GprError> run_jitter_retry_ladder(
+            MatrixMut<T> a,
+            MatrixMut<T> backup,
+            std::optional<double> first_step,
+            JitterSchedule& schedule,
+            double initial_last_j,
+            CholeskyStage stage
+        )
+        {
+            const std::size_t n = a.rows();
+            double last_j = initial_last_j;
+            for (std::optional<double> next_j = first_step; next_j.has_value(); next_j = schedule.next())
+            {
+                const double j = *next_j;
+                last_j = j;
+                if (const auto restore = copy_lower_triangle(detail::as_ref(backup), a); !restore.has_value())
+                {
+                    return std::unexpected(restore.error());
+                }
+                if (const auto add = add_to_diag(a, static_cast<T>(j)); !add.has_value())
+                {
+                    return std::unexpected(add.error());
+                }
+                if (try_blas_cholesky_in_place(a))
+                {
+                    return j;
+                }
+            }
+            return std::unexpected(GprError::cholesky_failed(last_j, n, stage));
         }
 
     }  // namespace
+
+    /// @brief Attempts in-place lower Cholesky factorization without allocating a `CholeskyFailed` error message.
+    /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @param[in,out] a Square mutable matrix view containing the lower triangle of A on entry and L on success.
+    /// @return `true` if factorization succeeded, `false` if non-SPD, or `GprError` on invalid view or non-finite
+    /// input.
+    template <KernelScalarConcept T> std::expected<bool, GprError> detail::try_cholesky_lower_in_place(MatrixMut<T> a)
+    {
+        if (const auto check = detail::validate_matrix_view(a, true); !check.has_value())
+        {
+            return std::unexpected(check.error());
+        }
+        if (const auto fin = detail::require_lower_finite(detail::as_ref(a)); !fin.has_value())
+        {
+            return std::unexpected(fin.error());
+        }
+        return try_blas_cholesky_in_place(a);
+    }
+
+    template std::expected<bool, GprError> detail::try_cholesky_lower_in_place<float>(MatrixMut<float>);
+    template std::expected<bool, GprError> detail::try_cholesky_lower_in_place<double>(MatrixMut<double>);
 
     /// @brief Factors a symmetric positive-definite matrix A in place into its lower Cholesky factor L.
     /// @details Validates square matrix geometry and lower-triangle finiteness before invoking in-place Cholesky
@@ -200,15 +282,16 @@ namespace cxxgpr::linalg
     template <KernelScalarConcept T>
     std::expected<void, GprError> cholesky_lower_in_place(MatrixMut<T> a, CholeskyStage stage)
     {
-        if (const auto check = detail::validate_matrix_view(a, true); !check.has_value())
+        const auto ok = detail::try_cholesky_lower_in_place(a);
+        if (!ok.has_value())
         {
-            return check;
+            return std::unexpected(ok.error());
         }
-        if (const auto fin = detail::require_lower_finite(detail::as_ref(a)); !fin.has_value())
+        if (!*ok)
         {
-            return fin;
+            return std::unexpected(GprError::cholesky_failed(0.0, a.rows(), stage));
         }
-        return run_blas_cholesky_in_place(a, stage);
+        return {};
     }
 
     /// @brief Factors A in place trying j = 0 first and escalating via policy using a caller-provided backup buffer.
@@ -231,25 +314,12 @@ namespace cxxgpr::linalg
     )
     {
         // Validate target view, backup view, dimension match, and lower-triangle finiteness.
-        if (const auto check = detail::validate_matrix_view(a, true); !check.has_value())
+        if (const auto check = validate_jitter_views(a, backup); !check.has_value())
         {
             return std::unexpected(check.error());
-        }
-        if (const auto check = detail::validate_matrix_view(backup, true); !check.has_value())
-        {
-            return std::unexpected(check.error());
-        }
-        if (a.rows() != backup.rows())
-        {
-            return std::unexpected(GprError::length_mismatch("backup matrix dimension must match target matrix"));
-        }
-        if (const auto fin = detail::require_lower_finite(detail::as_ref(a)); !fin.has_value())
-        {
-            return std::unexpected(fin.error());
         }
 
         // Skip backing up the lower triangle when no jitter retry steps are configured (e.g., Fixed(0.0)).
-        const std::size_t n = a.rows();
         JitterSchedule schedule = policy.retry_schedule();
         const std::optional<double> first_retry = schedule.next();
         if (first_retry.has_value())
@@ -260,44 +330,70 @@ namespace cxxgpr::linalg
             }
         }
 
-        // Attempt unjittered factorization (j = 0) first; propagate non-Cholesky failures immediately.
-        const auto first = run_blas_cholesky_in_place(a, stage);
-        if (first.has_value())
+        // Attempt unjittered factorization (j = 0) first; propagate non-Cholesky failures cleanly.
+        if (try_blas_cholesky_in_place(a))
         {
             return 0.0;
         }
-        if (first.error().code() != GprErrorCode::CholeskyFailed)
-        {
-            return std::unexpected(first.error());
-        }
 
         // Retry with escalating jitter, restoring the uncorrupted lower triangle before each attempt.
-        double last_j = 0.0;
-        for (std::optional<double> next_j = first_retry; next_j.has_value(); next_j = schedule.next())
+        return run_jitter_retry_ladder(a, backup, first_retry, schedule, 0.0, stage);
+    }
+
+    /// @brief Factors A across escalating jitter retries, skipping the unjittered j = 0 attempt.
+    /// @details Validates views and lower-triangle finiteness, backs up A only when a second retry step exists,
+    /// attempts the first retry step directly on A, and delegates remaining retries to the backup-restoring ladder.
+    /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @param[in,out] a Reassembled square matrix view A overwritten in place with L.
+    /// @param[out] backup Preallocated n x n square mutable matrix view used when multiple retries exist.
+    /// @param[in] policy Diagonal jitter escalation policy evaluated from the first retry step onward.
+    /// @param[in] stage Factorization call site recorded in CholeskyFailed diagnostics.
+    /// @return Accepted positive diagonal jitter, or GprError on invalid inputs or retry exhaustion.
+    template <KernelScalarConcept T>
+    std::expected<double, GprError> detail::cholesky_lower_with_jitter_retries_only(
+        MatrixMut<T> a, MatrixMut<T> backup, const JitterPolicy& policy, CholeskyStage stage
+    )
+    {
+        if (const auto check = validate_jitter_views(a, backup); !check.has_value())
         {
-            const double j = *next_j;
-            last_j = j;
-            if (const auto restore = copy_lower_triangle(detail::as_ref(backup), a); !restore.has_value())
+            return std::unexpected(check.error());
+        }
+
+        JitterSchedule schedule = policy.retry_schedule();
+        const std::optional<double> first_retry = schedule.next();
+        if (!first_retry.has_value())
+        {
+            return std::unexpected(GprError::cholesky_failed(0.0, a.rows(), stage));
+        }
+
+        const std::optional<double> second_retry = schedule.next();
+        if (second_retry.has_value())
+        {
+            if (const auto cp = copy_lower_triangle(detail::as_ref(a), backup); !cp.has_value())
             {
-                return std::unexpected(restore.error());
-            }
-            if (const auto add = add_to_diag(a, static_cast<T>(j)); !add.has_value())
-            {
-                return std::unexpected(add.error());
-            }
-            const auto attempt = run_blas_cholesky_in_place(a, stage);
-            if (attempt.has_value())
-            {
-                return j;
-            }
-            if (attempt.error().code() != GprErrorCode::CholeskyFailed)
-            {
-                return std::unexpected(attempt.error());
+                return std::unexpected(cp.error());
             }
         }
 
-        return std::unexpected(GprError::cholesky_failed(last_j, n, stage));
+        const double j0 = *first_retry;
+        if (const auto add = add_to_diag(a, static_cast<T>(j0)); !add.has_value())
+        {
+            return std::unexpected(add.error());
+        }
+        if (try_blas_cholesky_in_place(a))
+        {
+            return j0;
+        }
+
+        return run_jitter_retry_ladder(a, backup, second_retry, schedule, j0, stage);
     }
+
+    template std::expected<double, GprError> detail::cholesky_lower_with_jitter_retries_only<float>(
+        MatrixMut<float>, MatrixMut<float>, const JitterPolicy&, CholeskyStage
+    );
+    template std::expected<double, GprError> detail::cholesky_lower_with_jitter_retries_only<double>(
+        MatrixMut<double>, MatrixMut<double>, const JitterPolicy&, CholeskyStage
+    );
 
     /// @brief Factors A in place trying j = 0 first and escalating via policy with an internal backup buffer.
     /// @details Allocates an n x n temporary backup buffer after validating a and delegates to the backup overload.
@@ -556,6 +652,64 @@ namespace cxxgpr::linalg
         return {};
     }
 
+    /// @brief Computes log|A| = sum_{i=0}^{n-1} 2 * log(L_ii) with optional lower-triangle validation skip.
+    /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @param[in] l Square read-only lower Cholesky factor matrix view with strictly positive finite diagonal.
+    /// @param[in] validation Whether full lower-triangle finiteness checking is required or already guaranteed.
+    /// @return Log-determinant of A = L * L^T in double precision, or GprError on invalid factor.
+    template <KernelScalarConcept T>
+    std::expected<double, GprError> detail::log_det_from_l(MatrixRef<T> l, FactorValidation validation)
+    {
+        if (validation == FactorValidation::Check)
+        {
+            if (const auto check = validate_lower_factor(l); !check.has_value())
+            {
+                return std::unexpected(check.error());
+            }
+        }
+        else if (const auto check = detail::validate_matrix_view(l, true); !check.has_value())
+        {
+            return std::unexpected(check.error());
+        }
+
+        // Accumulate 2 * log(L_ii) with Neumaier compensation, ordering subtraction by larger magnitude.
+        const std::size_t n = l.rows();
+        double sum = 0.0;
+        double comp = 0.0;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const T diag = l(i, i);
+            if (validation == FactorValidation::AlreadyValidated)
+            {
+                if (!std::isfinite(diag))
+                {
+                    return std::unexpected(GprError::non_finite_input());
+                }
+                if (diag <= T{0})
+                {
+                    return std::unexpected(GprError::non_positive_definite_matrix());
+                }
+            }
+            const double term = 2.0 * std::log(static_cast<double>(diag));
+            const double t = sum + term;
+            if (std::abs(sum) >= std::abs(term))
+            {
+                comp += (sum - t) + term;
+            }
+            else
+            {
+                comp += (term - t) + sum;
+            }
+            sum = t;
+        }
+        return sum + comp;
+    }
+
+    template std::expected<double, GprError> detail::log_det_from_l<float>(MatrixRef<float>, detail::FactorValidation);
+    template std::expected<double, GprError> detail::log_det_from_l<double>(
+        MatrixRef<double>, detail::FactorValidation
+    );
+
     /// @brief Computes log|A| = sum_{i=0}^{n-1} 2 * log(L_ii) using Neumaier compensated summation.
     /// @details Validates L and sums 2 * log(L_ii) in double precision using Neumaier error compensation to mitigate
     /// rounding loss across varying magnitudes.
@@ -569,29 +723,7 @@ namespace cxxgpr::linalg
     /// @retval GprErrorCode::NonPositiveDefiniteMatrix When any diagonal entry of l is <= 0.
     template <KernelScalarConcept T> std::expected<double, GprError> log_det_from_l(MatrixRef<T> l)
     {
-        if (const auto check = validate_lower_factor(l); !check.has_value())
-        {
-            return std::unexpected(check.error());
-        }
-        // Accumulate 2 * log(L_ii) with Neumaier compensation, ordering subtraction by larger magnitude.
-        const std::size_t n = l.rows();
-        double sum = 0.0;
-        double comp = 0.0;
-        for (std::size_t i = 0; i < n; ++i)
-        {
-            const double term = 2.0 * std::log(static_cast<double>(l(i, i)));
-            const double t = sum + term;
-            if (std::abs(sum) >= std::abs(term))
-            {
-                comp += (sum - t) + term;
-            }
-            else
-            {
-                comp += (term - t) + sum;
-            }
-            sum = t;
-        }
-        return sum + comp;
+        return detail::log_det_from_l(l, detail::FactorValidation::Check);
     }
 
     /// @brief Computes 0.5 * log|A| from a lower Cholesky factor L using Neumaier compensated summation.
