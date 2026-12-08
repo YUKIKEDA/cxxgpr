@@ -969,6 +969,10 @@ namespace cxxgpr::linalg::rfp
         {
             return std::unexpected(GprError::length_mismatch("vector lengths must match RFP order"));
         }
+        if (x.data() == y.data())
+        {
+            return std::unexpected(GprError::invalid_config("rfp_symv input x and output y must not alias"));
+        }
         if (!std::isfinite(alpha) || !std::isfinite(beta))
         {
             return std::unexpected(GprError::non_finite_input());
