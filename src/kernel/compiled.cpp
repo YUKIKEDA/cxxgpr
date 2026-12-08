@@ -1372,7 +1372,7 @@ namespace cxxgpr
         };
 
         /// @brief Shared iterative AST evaluator parameterized by a leaf evaluation callback.
-        /// @details Uses a compact inline frame stack (falling back to heap storage only beyond 144 levels) so deep
+        /// @details Uses a compact inline frame stack (falling back to heap storage only beyond 16 levels) so deep
         /// alternating kernel trees stay well within tight thread stack budgets in Debug builds while keeping zero
         /// heap allocations on normal hot paths (including MSVC Debug).
         /// @tparam LeafEval Callable invoked as `eval_leaf(std::size_t leaf_idx, const MatrixMut<T>& dst, std::size_t
@@ -1410,7 +1410,7 @@ namespace cxxgpr
 
             const std::size_t rows = root_out.rows();
             const std::size_t cols = root_out.cols();
-            constexpr std::size_t kInlineDepth = 144U;
+            constexpr std::size_t kInlineDepth = 16U;
             std::array<EvalTermFrame, kInlineDepth> inline_frames{};
             std::optional<std::vector<EvalTermFrame>> overflow_frames;
             std::size_t depth = 0U;
@@ -2630,7 +2630,7 @@ namespace cxxgpr
                 std::size_t owner{0U};
             };
 
-            constexpr std::size_t kInlineDepth = 144U;
+            constexpr std::size_t kInlineDepth = 16U;
             std::array<PendingProduct, kInlineDepth> inline_pending{};
             std::optional<std::vector<PendingProduct>> overflow_pending;
             std::size_t pending_count = 0U;
@@ -3102,7 +3102,7 @@ namespace cxxgpr
                 std::size_t owner{0U};
             };
 
-            constexpr std::size_t kInlineDepth = 144U;
+            constexpr std::size_t kInlineDepth = 16U;
             std::array<PendingProduct, kInlineDepth> inline_pending{};
             std::optional<std::vector<PendingProduct>> overflow_pending;
             std::size_t pending_count = 0U;
@@ -4360,7 +4360,7 @@ namespace cxxgpr
         };
 
         /// @brief Iteratively evaluates a kernel term tree into normal lower RFP storage.
-        /// @details Uses a compact inline frame stack (falling back to heap storage only beyond 144 levels) so deep
+        /// @details Uses a compact inline frame stack (falling back to heap storage only beyond 16 levels) so deep
         /// alternating kernel trees stay well within tight thread stack budgets in Debug builds while keeping zero
         /// heap allocations on normal hot paths (including MSVC Debug).
         /// @tparam LeafEval Callable evaluating a leaf node into `out`.
@@ -4393,7 +4393,7 @@ namespace cxxgpr
             };
 
             const std::size_t n = root_out.order();
-            constexpr std::size_t kInlineDepth = 144U;
+            constexpr std::size_t kInlineDepth = 16U;
             std::array<EvalRfpFrame, kInlineDepth> inline_frames{};
             std::optional<std::vector<EvalRfpFrame>> overflow_frames;
             std::size_t depth = 0U;
@@ -5503,7 +5503,7 @@ namespace cxxgpr
         };
 
         /// @brief Iteratively propagates RFP adjoint weights down an AST term to accumulate parameter gradients.
-        /// @details Uses a compact inline frame stack (falling back to heap storage only beyond 144 levels) so deep
+        /// @details Uses a compact inline frame stack (falling back to heap storage only beyond 16 levels) so deep
         /// alternating kernel trees stay within tight thread stack budgets even in unoptimized Debug builds while
         /// preserving zero heap allocations on normal hot paths.
         /// @param[in] root_term Root AST term.
@@ -5524,7 +5524,7 @@ namespace cxxgpr
             double& out_val
         ) const
         {
-            constexpr std::size_t kInlineDepth = 144U;
+            constexpr std::size_t kInlineDepth = 16U;
             std::array<WalkWeightedRfpFrame, kInlineDepth> inline_frames{};
             std::optional<std::vector<WalkWeightedRfpFrame>> overflow_frames;
             std::size_t depth = 0U;
