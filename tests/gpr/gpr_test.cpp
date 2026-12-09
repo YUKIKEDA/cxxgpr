@@ -2486,4 +2486,138 @@ namespace
         }
     }
 
+    /// @brief Verifies Gpr memory estimation rejects zero dimensions and size_t overflow.
+    TEST(GprEstimateMemoryTest, RejectsInvalidShapesAndOverflow)
+    {
+        const auto kernel = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(1.0).value());
+        const cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs> model(kernel);
+
+        const auto fit_zero_n = model.estimate_fit_memory(0U, 3U);
+        ASSERT_FALSE(fit_zero_n.has_value());
+        EXPECT_EQ(fit_zero_n.error().code(), cxxgpr::GprErrorCode::EmptyInput);
+
+        const auto fit_zero_d = model.estimate_fit_memory(16U, 0U);
+        ASSERT_FALSE(fit_zero_d.has_value());
+        EXPECT_EQ(fit_zero_d.error().code(), cxxgpr::GprErrorCode::EmptyInput);
+
+        const auto factor_zero_n = model.estimate_factor_memory(0U, 3U);
+        ASSERT_FALSE(factor_zero_n.has_value());
+        EXPECT_EQ(factor_zero_n.error().code(), cxxgpr::GprErrorCode::EmptyInput);
+
+        const auto factor_zero_d = model.estimate_factor_memory(16U, 0U);
+        ASSERT_FALSE(factor_zero_d.has_value());
+        EXPECT_EQ(factor_zero_d.error().code(), cxxgpr::GprErrorCode::EmptyInput);
+
+        constexpr std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+        const auto overflow = model.estimate_fit_memory(max_sz, 2U);
+        ASSERT_FALSE(overflow.has_value());
+        EXPECT_EQ(overflow.error().code(), cxxgpr::GprErrorCode::SizeOverflow);
+    }
+
+    /// @brief Verifies Gpr memory estimates reflect precision, optimizer, and speed/memory policies.
+    TEST(GprEstimateMemoryTest, PoliciesAndOptimizersReflectMemoryTradeoffs)
+    {
+        constexpr std::size_t n = 128U;
+        constexpr std::size_t d = 4U;
+        const std::vector<double> ls(d, 1.0);
+        const auto ard_rbf = cxxgpr::RbfArdKernel::create(ls);
+        ASSERT_TRUE(ard_rbf.has_value());
+        const auto kernel =
+            cxxgpr::KernelSpec(cxxgpr::ConstantKernel::create(1.0).value()) * cxxgpr::KernelSpec(*ard_rbf);
+
+        const auto f64_lbfgs =
+            cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs, cxxgpr::DoublePrecision>(kernel).estimate_fit_memory(n, d);
+        const auto f32_lbfgs =
+            cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs, cxxgpr::SinglePrecision>(kernel).estimate_fit_memory(n, d);
+        const auto mp_promote =
+            cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>(kernel)
+                .estimate_fit_memory(n, d);
+        const auto mp_reeval =
+            cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(kernel)
+                .estimate_fit_memory(n, d);
+
+        ASSERT_TRUE(f64_lbfgs.has_value());
+        ASSERT_TRUE(f32_lbfgs.has_value());
+        ASSERT_TRUE(mp_promote.has_value());
+        ASSERT_TRUE(mp_reeval.has_value());
+
+        EXPECT_EQ(f64_lbfgs->fallback_peak_bytes, f64_lbfgs->peak_bytes);
+        EXPECT_EQ(f32_lbfgs->fallback_peak_bytes, f32_lbfgs->peak_bytes);
+        EXPECT_EQ(f64_lbfgs->refinement_bytes, 0U);
+        EXPECT_EQ(f32_lbfgs->refinement_bytes, 0U);
+        EXPECT_GT(f64_lbfgs->peak_bytes, f32_lbfgs->peak_bytes);
+        EXPECT_GT(f64_lbfgs->fitted_bytes, f32_lbfgs->fitted_bytes);
+        EXPECT_GE(f64_lbfgs->peak_bytes, f64_lbfgs->fitted_bytes);
+        EXPECT_GE(f32_lbfgs->peak_bytes, f32_lbfgs->fitted_bytes);
+
+        EXPECT_GT(mp_promote->refinement_bytes, 0U);
+        EXPECT_GT(mp_reeval->refinement_bytes, 0U);
+        EXPECT_GE(mp_promote->fallback_peak_bytes, mp_promote->peak_bytes);
+        EXPECT_GE(mp_reeval->fallback_peak_bytes, mp_reeval->peak_bytes);
+        EXPECT_GE(mp_promote->peak_bytes, mp_promote->fitted_bytes);
+        EXPECT_GE(mp_reeval->peak_bytes, mp_reeval->fitted_bytes);
+
+        const auto f64_factor =
+            cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs, cxxgpr::DoublePrecision>(kernel).estimate_factor_memory(n, d);
+        const auto f64_tr =
+            cxxgpr::Gpr<cxxgpr::optimizer::TrustRegion, cxxgpr::DoublePrecision>(kernel).estimate_fit_memory(n, d);
+        const auto f64_fsa =
+            cxxgpr::Gpr<cxxgpr::optimizer::FastSimulatedAnnealing, cxxgpr::DoublePrecision>(kernel).estimate_fit_memory(
+                n, d
+            );
+
+        ASSERT_TRUE(f64_factor.has_value());
+        ASSERT_TRUE(f64_tr.has_value());
+        ASSERT_TRUE(f64_fsa.has_value());
+
+        EXPECT_LE(f64_factor->optimizer_scratch_bytes, f64_lbfgs->optimizer_scratch_bytes);
+        EXPECT_EQ(f64_factor->leaf_cache_bytes, 0U);
+        EXPECT_LE(f64_factor->peak_bytes, f64_lbfgs->peak_bytes);
+        EXPECT_GT(f64_lbfgs->leaf_cache_bytes, 0U);
+        EXPECT_GT(f64_fsa->leaf_cache_bytes, 0U);
+        EXPECT_GT(f64_tr->optimizer_scratch_bytes, f64_lbfgs->optimizer_scratch_bytes);
+
+        const auto speed_est = cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs, cxxgpr::DoublePrecision>(kernel)
+                                   .with_prefer_speed()
+                                   .estimate_fit_memory(n, d);
+        const auto mem_est = cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs, cxxgpr::DoublePrecision>(kernel)
+                                 .with_prefer_memory()
+                                 .estimate_fit_memory(n, d);
+        ASSERT_TRUE(speed_est.has_value());
+        ASSERT_TRUE(mem_est.has_value());
+        EXPECT_GT(speed_est->distance_cache_bytes, 0U);
+        EXPECT_EQ(mem_est->distance_cache_bytes, 0U);
+        EXPECT_LE(mem_est->peak_bytes, speed_est->peak_bytes);
+    }
+
+    /// @brief Verifies Gpr factor memory estimate bounds the actual single-allocation peak.
+    TEST(GprEstimateMemoryTest, BoundedByActualSingleAllocationPeak)
+    {
+        constexpr std::size_t n = 48U;
+        constexpr std::size_t d = 3U;
+        std::vector<double> x(n * d);
+        std::vector<double> y(n);
+        for (std::size_t i = 0U; i < n; ++i)
+        {
+            for (std::size_t j = 0U; j < d; ++j)
+            {
+                x[(j * n) + i] = 0.05 * static_cast<double>(i + (j * 3U));
+            }
+            y[i] = std::sin(x[i]) + (0.1 * static_cast<double>(i % 5U));
+        }
+        const cxxgpr::MatrixRef<double> x_ref(x.data(), n, d, n);
+        const auto kernel = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(1.0).value());
+        const auto model = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(kernel);
+
+        const auto est = model.estimate_factor_memory(n, d);
+        ASSERT_TRUE(est.has_value());
+        EXPECT_GT(est->peak_bytes, 0U);
+        EXPECT_GT(est->fitted_bytes, 0U);
+
+        cxxgpr::test_support::AllocationBytesScope scope;
+        const auto fitted = model.factor(x_ref, y);
+        ASSERT_TRUE(fitted.has_value());
+        EXPECT_LE(scope.max_single_allocation_bytes(), est->peak_bytes);
+    }
+
 }  // namespace
