@@ -1410,14 +1410,14 @@ namespace cxxgpr
 
             const std::size_t rows = root_out.rows();
             const std::size_t cols = root_out.cols();
-            constexpr std::size_t kInlineDepth = 16U;
-            std::array<EvalTermFrame, kInlineDepth> inline_frames{};
+            constexpr std::size_t k_inline_depth = 16U;
+            std::array<EvalTermFrame, k_inline_depth> inline_frames{};
             std::optional<std::vector<EvalTermFrame>> overflow_frames;
             std::size_t depth = 0U;
 
             auto push_frame = [&](const EvalTermFrame& frame)
             {
-                if (depth < kInlineDepth)
+                if (depth < k_inline_depth)
                 {
                     inline_frames[depth] = frame;
                 }
@@ -1433,11 +1433,11 @@ namespace cxxgpr
             };
             auto top_frame = [&]() noexcept -> EvalTermFrame&
             {
-                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames->back();
+                return (depth <= k_inline_depth) ? inline_frames[depth - 1U] : overflow_frames->back();
             };
             auto pop_frame = [&]() noexcept
             {
-                if (depth > kInlineDepth)
+                if (depth > k_inline_depth)
                 {
                     overflow_frames->pop_back();
                 }
@@ -2312,14 +2312,14 @@ namespace cxxgpr
             };
 
             const std::size_t n = root_out.size();
-            constexpr std::size_t kInlineDepth = 16U;
-            std::array<DiagFrame, kInlineDepth> inline_frames{};
+            constexpr std::size_t k_inline_depth = 16U;
+            std::array<DiagFrame, k_inline_depth> inline_frames{};
             std::optional<std::vector<DiagFrame>> overflow_frames;
             std::size_t depth = 0U;
 
             auto push_frame = [&](const DiagFrame& frame)
             {
-                if (depth < kInlineDepth)
+                if (depth < k_inline_depth)
                 {
                     inline_frames[depth] = frame;
                 }
@@ -2335,11 +2335,11 @@ namespace cxxgpr
             };
             auto top_frame = [&]() noexcept -> DiagFrame&
             {
-                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames->back();
+                return (depth <= k_inline_depth) ? inline_frames[depth - 1U] : overflow_frames->back();
             };
             auto pop_frame = [&]() noexcept
             {
-                if (depth > kInlineDepth)
+                if (depth > k_inline_depth)
                 {
                     overflow_frames->pop_back();
                 }
@@ -2710,15 +2710,15 @@ namespace cxxgpr
                 std::size_t owner{0U};
             };
 
-            constexpr std::size_t kInlineDepth = 16U;
-            std::array<PendingProduct, kInlineDepth> inline_pending{};
+            constexpr std::size_t k_inline_depth = 16U;
+            std::array<PendingProduct, k_inline_depth> inline_pending{};
             std::optional<std::vector<PendingProduct>> overflow_pending;
             std::size_t pending_count = 0U;
 
             auto push_pending = [&](const ProductTerm* prod, std::size_t owner)
             {
                 const PendingProduct item{prod, owner};
-                if (pending_count < kInlineDepth)
+                if (pending_count < k_inline_depth)
                 {
                     inline_pending[pending_count] = item;
                 }
@@ -2735,7 +2735,7 @@ namespace cxxgpr
             auto pop_pending = [&]() noexcept -> PendingProduct
             {
                 --pending_count;
-                if (pending_count < kInlineDepth)
+                if (pending_count < k_inline_depth)
                 {
                     return inline_pending[pending_count];
                 }
@@ -3182,15 +3182,15 @@ namespace cxxgpr
                 std::size_t owner{0U};
             };
 
-            constexpr std::size_t kInlineDepth = 16U;
-            std::array<PendingProduct, kInlineDepth> inline_pending{};
+            constexpr std::size_t k_inline_depth = 16U;
+            std::array<PendingProduct, k_inline_depth> inline_pending{};
             std::optional<std::vector<PendingProduct>> overflow_pending;
             std::size_t pending_count = 0U;
 
             auto push_pending = [&](const ProductTerm* prod, std::size_t owner)
             {
                 const PendingProduct item{prod, owner};
-                if (pending_count < kInlineDepth)
+                if (pending_count < k_inline_depth)
                 {
                     inline_pending[pending_count] = item;
                 }
@@ -3207,7 +3207,7 @@ namespace cxxgpr
             auto pop_pending = [&]() noexcept -> PendingProduct
             {
                 --pending_count;
-                if (pending_count < kInlineDepth)
+                if (pending_count < k_inline_depth)
                 {
                     return inline_pending[pending_count];
                 }
@@ -3477,8 +3477,8 @@ namespace cxxgpr
                 std::size_t acc{0U};
             };
 
-            constexpr std::size_t kInlineDepth = 16U;
-            std::array<Frame, kInlineDepth> inline_work{};
+            constexpr std::size_t k_inline_depth = 16U;
+            std::array<Frame, k_inline_depth> inline_work{};
             std::optional<std::vector<Frame>> overflow_work;
             std::size_t count = 0U;
             std::size_t peak = 0U;
@@ -3486,7 +3486,7 @@ namespace cxxgpr
             auto push = [&](const Term* node, std::size_t acc)
             {
                 const Frame f{node, acc};
-                if (count < kInlineDepth)
+                if (count < k_inline_depth)
                 {
                     inline_work[count] = f;
                 }
@@ -3500,24 +3500,22 @@ namespace cxxgpr
                 }
                 ++count;
             };
-            auto pop = [&]() noexcept -> Frame
-            {
-                --count;
-                if (count < kInlineDepth)
-                {
-                    return inline_work[count];
-                }
-                const Frame f = overflow_work->back();
-                overflow_work->pop_back();
-                return f;
-            };
-
             try
             {
                 push(&term, 0U);
                 while (count > 0U)
                 {
-                    const Frame cur = pop();
+                    --count;
+                    Frame cur{};
+                    if (count < k_inline_depth)
+                    {
+                        cur = inline_work[count];
+                    }
+                    else if (overflow_work.has_value())
+                    {
+                        cur = overflow_work->back();
+                        overflow_work->pop_back();
+                    }
                     if (const auto* s = std::get_if<SumTerm>(cur.node))
                     {
                         if (s->terms.empty())
@@ -3576,8 +3574,8 @@ namespace cxxgpr
                 bool kept{false};
             };
 
-            constexpr std::size_t kInlineDepth = 16U;
-            std::array<Frame, kInlineDepth> inline_work{};
+            constexpr std::size_t k_inline_depth = 16U;
+            std::array<Frame, k_inline_depth> inline_work{};
             std::optional<std::vector<Frame>> overflow_work;
             std::size_t count = 0U;
             std::size_t peak = 0U;
@@ -3585,7 +3583,7 @@ namespace cxxgpr
             auto push = [&](const Term* node, std::size_t acc, bool kept)
             {
                 const Frame f{node, acc, kept};
-                if (count < kInlineDepth)
+                if (count < k_inline_depth)
                 {
                     inline_work[count] = f;
                 }
@@ -3599,24 +3597,22 @@ namespace cxxgpr
                 }
                 ++count;
             };
-            auto pop = [&]() noexcept -> Frame
-            {
-                --count;
-                if (count < kInlineDepth)
-                {
-                    return inline_work[count];
-                }
-                const Frame f = overflow_work->back();
-                overflow_work->pop_back();
-                return f;
-            };
-
             try
             {
                 push(&term, 0U, keeps);
                 while (count > 0U)
                 {
-                    const Frame cur = pop();
+                    --count;
+                    Frame cur{};
+                    if (count < k_inline_depth)
+                    {
+                        cur = inline_work[count];
+                    }
+                    else if (overflow_work.has_value())
+                    {
+                        cur = overflow_work->back();
+                        overflow_work->pop_back();
+                    }
                     if (const auto* s = std::get_if<SumTerm>(cur.node))
                     {
                         if (s->terms.empty())
@@ -4608,14 +4604,14 @@ namespace cxxgpr
             };
 
             const std::size_t n = root_out.order();
-            constexpr std::size_t kInlineDepth = 16U;
-            std::array<EvalRfpFrame, kInlineDepth> inline_frames{};
+            constexpr std::size_t k_inline_depth = 16U;
+            std::array<EvalRfpFrame, k_inline_depth> inline_frames{};
             std::optional<std::vector<EvalRfpFrame>> overflow_frames;
             std::size_t depth = 0U;
 
             auto push_frame = [&](const EvalRfpFrame& frame)
             {
-                if (depth < kInlineDepth)
+                if (depth < k_inline_depth)
                 {
                     inline_frames[depth] = frame;
                 }
@@ -4631,11 +4627,11 @@ namespace cxxgpr
             };
             auto top_frame = [&]() noexcept -> EvalRfpFrame&
             {
-                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames->back();
+                return (depth <= k_inline_depth) ? inline_frames[depth - 1U] : overflow_frames->back();
             };
             auto pop_frame = [&]() noexcept
             {
-                if (depth > kInlineDepth)
+                if (depth > k_inline_depth)
                 {
                     overflow_frames->pop_back();
                 }
@@ -5136,14 +5132,14 @@ namespace cxxgpr
             };
 
             const std::size_t n = root_out.order();
-            constexpr std::size_t kInlineDepth = 16U;
-            std::array<CombineFrame, kInlineDepth> inline_frames{};
+            constexpr std::size_t k_inline_depth = 16U;
+            std::array<CombineFrame, k_inline_depth> inline_frames{};
             std::optional<std::vector<CombineFrame>> overflow_frames;
             std::size_t depth = 0U;
 
             auto push_frame = [&](const CombineFrame& frame)
             {
-                if (depth < kInlineDepth)
+                if (depth < k_inline_depth)
                 {
                     inline_frames[depth] = frame;
                 }
@@ -5159,11 +5155,11 @@ namespace cxxgpr
             };
             auto top_frame = [&]() noexcept -> CombineFrame&
             {
-                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames->back();
+                return (depth <= k_inline_depth) ? inline_frames[depth - 1U] : overflow_frames->back();
             };
             auto pop_frame = [&]() noexcept
             {
-                if (depth > kInlineDepth)
+                if (depth > k_inline_depth)
                 {
                     overflow_frames->pop_back();
                 }
@@ -5327,7 +5323,7 @@ namespace cxxgpr
                                 std::optional<GprError> nested_err;
                                 if (!ensure_rfp_nested_ok(nested, 0U, n, nested_err))
                                 {
-                                    return std::unexpected(std::move(*nested_err));
+                                    return std::unexpected(nested_err.value_or(GprError::workspace_too_small()));
                                 }
                                 tmp = nested.rfp_level(0U, n);
                                 sub_level = 1U;
@@ -5373,7 +5369,7 @@ namespace cxxgpr
                         std::optional<GprError> nested_err;
                         if (!ensure_rfp_nested_ok(nested, 0U, n, nested_err))
                         {
-                            return std::unexpected(std::move(*nested_err));
+                            return std::unexpected(nested_err.value_or(GprError::workspace_too_small()));
                         }
                         auto nbuf = nested.rfp_level(0U, n);
                         if (auto res =
@@ -5771,7 +5767,7 @@ namespace cxxgpr
             /// @brief Pointer to the AST node represented by this frame.
             const Term* term{nullptr};
             /// @brief Incoming symmetric RFP adjoint matrix for this node.
-            RfpRef<T> weight{};
+            RfpRef<T> weight;
             /// @brief Base offset into `ctx.out_grads`.
             std::size_t grad_offset{0U};
             /// @brief Base adjoint buffer slot in `ctx.weighted_bufs`.
@@ -5820,14 +5816,14 @@ namespace cxxgpr
             double& out_val
         ) const
         {
-            constexpr std::size_t kInlineDepth = 16U;
-            std::array<WalkWeightedRfpFrame, kInlineDepth> inline_frames{};
+            constexpr std::size_t k_inline_depth = 16U;
+            std::array<WalkWeightedRfpFrame, k_inline_depth> inline_frames{};
             std::optional<std::vector<WalkWeightedRfpFrame>> overflow_frames;
             std::size_t depth = 0U;
 
             auto push_frame = [&](const WalkWeightedRfpFrame& frame)
             {
-                if (depth < kInlineDepth)
+                if (depth < k_inline_depth)
                 {
                     inline_frames[depth] = frame;
                 }
@@ -5843,11 +5839,11 @@ namespace cxxgpr
             };
             auto top_frame = [&]() noexcept -> WalkWeightedRfpFrame&
             {
-                return (depth <= kInlineDepth) ? inline_frames[depth - 1U] : overflow_frames->back();
+                return (depth <= k_inline_depth) ? inline_frames[depth - 1U] : overflow_frames->back();
             };
             auto pop_frame = [&]() noexcept
             {
-                if (depth > kInlineDepth)
+                if (depth > k_inline_depth)
                 {
                     overflow_frames->pop_back();
                 }
