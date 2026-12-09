@@ -54,6 +54,7 @@
 | `y_transform` | 変換 | はい | — | 学習済みの目的変数変換 |
 | `distance` | オブジェクト | 供給距離のモデルのみ | — | モードと距離スロット。下記を参照 |
 | `save_id` | 文字列（小文字 16 進 32 桁） | いいえ | なし（ペアリング検査なし） | `model.safetensors` の `cxxgpr.save_id` と対になる内容ハッシュ識別子 |
+| `optimizer` | オブジェクト | いいえ | なし（`has_optimizer() == false`） | 学習時の最適化器設定（組込み 5 種または `custom`） |
 
 書き込み側は、`precision` が `"mixed"` でない限り `residual` を出力しない。`precision` と `residual` の組が、モデルの `PersistPrecisionKind` を決める。
 
@@ -96,6 +97,21 @@
 | `"custom"` | `{"persist_id": <文字列>, "state": <JSON>}` |
 
 モデルの対数パラメータベクトルでの並び順は、葉を深さ優先・左から右にたどった順で、各葉の中ではこの表に示した順である。どの構造（カーネル、パイプライン、列ごとの変換）でも、入れ子の深さは 128 段を超えてはならない。
+
+### 最適化器
+
+`optimizer` は任意（旧チェックポイントとの互換性のため欠落を許容）で、存在する場合は最適化器の種類を表すキーを 1 つだけ持つ JSON オブジェクトである。
+
+| ノード | 本体 |
+|---|---|
+| `"lbfgs"` | `{"max_iterations": <整数>, "tolerance": <数値>, "history_size": <整数>, "restarts": {"count": <整数>, "seed": <整数>}}` |
+| `"nelder_mead"` | `{"max_iterations": <整数>, "tolerance": <数値>, "restarts": {"count": <整数>, "seed": <整数>}}` |
+| `"trust_region"` | `{"max_iterations": <整数>, "tolerance": <数値>, "initial_radius": <数値>, "max_radius": <数値>, "restarts": {"count": <整数>, "seed": <整数>}}` |
+| `"fsa"` | `{"max_iterations": <整数>, "initial_temperature": <数値>, "cooling_rate": <数値>, "seed": <整数>, "boundary_policy": "clamp" \| "reflect", "restarts": {"count": <整数>, "seed": <整数>}}` |
+| `"fixed"` | `{}` |
+| `"custom"` | `{"persist_id": <文字列>, "state": <JSON>}` |
+
+`custom` 最適化器は `load` 時にファクトリ解決を行わないため、推論専用のプロセスはカスタム最適化器を登録せずに読み込める。
 
 ### 尤度とジッタ
 

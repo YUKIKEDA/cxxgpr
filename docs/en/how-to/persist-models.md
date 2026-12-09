@@ -82,6 +82,11 @@ A `LoadedGpr` reports what the file contained:
 | `jitter` | the restored `JitterPolicy` |
 | `kernel_exp` | the `KernelExp` mode |
 | `distance_cache_policy` | the `DistanceCachePolicy` |
+| `has_optimizer`, `optimizer_kind`, `optimizer_config_json` | Presence, kind, and compact JSON of the saved optimizer configuration |
+| `custom_optimizer_persist_id`, `custom_optimizer_state_json` | Identifier and state string of a saved custom optimizer |
+| `restore_optimizer<O>`, `into_fitted_saved<O, P>` | Restore the saved built-in optimizer or extract a typed model using it |
+
+`optimizer_kind()` returns a `PersistOptimizerKind` value (`Lbfgs`, `NelderMead`, `TrustRegion`, `FastSimulatedAnnealing`, `Fixed`, or `PersistOptimizerKind::Custom`). Custom optimizers opt into persistence by satisfying `PersistableOptimizerConcept` (providing `persist_id()` and `persist_state_json()`); saving a model fitted with a custom optimizer that does not satisfy `PersistableOptimizerConcept` fails with `PersistErrorKind::NotPersistable` before writing to disk.
 
 ### Predict from a loaded model
 

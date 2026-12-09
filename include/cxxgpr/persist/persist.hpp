@@ -18,6 +18,7 @@
 #include "cxxgpr/kernel/exp.hpp"
 #include "cxxgpr/kernel/spec.hpp"
 #include "cxxgpr/linalg/jitter.hpp"
+#include "cxxgpr/optimizer/optimizer.hpp"
 #include "cxxgpr/precision/policy.hpp"
 #include "cxxgpr/transform/input.hpp"
 #include "cxxgpr/transform/target.hpp"
@@ -49,8 +50,34 @@ namespace cxxgpr::persist
     /// @brief Persistence directory format version implemented by this release.
     inline constexpr std::uint32_t FORMAT_VERSION = 1U;
 
-    /// @brief Reserved persist_id prefix prohibited for user-defined kernels and transforms.
+    /// @brief Reserved persist_id prefix prohibited for user-defined kernels, transforms, and optimizers.
     inline constexpr std::string_view RESERVED_PREFIX = "cxxgpr.";
+
+    /// @brief Discriminator identifying the optimizer kind stored in a persisted config.json.
+    enum class PersistOptimizerKind : std::uint8_t
+    {
+        /// @brief Built-in L-BFGS optimizer (optimizer::Lbfgs).
+        Lbfgs,
+        /// @brief Built-in Nelder-Mead simplex optimizer (optimizer::NelderMead).
+        NelderMead,
+        /// @brief Built-in Steihaug-Toint trust-region optimizer (optimizer::TrustRegion).
+        TrustRegion,
+        /// @brief Built-in Fast Simulated Annealing optimizer (optimizer::FastSimulatedAnnealing).
+        FastSimulatedAnnealing,
+        /// @brief Built-in Fixed no-op optimizer (optimizer::Fixed).
+        Fixed,
+        /// @brief Caller-defined custom optimizer identified by persist_id and JSON state.
+        Custom,
+    };
+
+    /// @brief Concept satisfied by caller-defined optimizers that opt into checkpoint persistence.
+    /// @details Mirrors the persist_id() and persist_state_json() contract used by custom kernels and transforms.
+    /// @tparam O Candidate optimizer type.
+    template <typename O>
+    concept PersistableOptimizerConcept = requires(const O& opt) {
+        { opt.persist_id() } -> std::convertible_to<std::string_view>;
+        { opt.persist_state_json() } -> std::same_as<std::expected<std::string, GprError>>;
+    };
 
     /// @brief Factory callback reconstructing a CustomKernel from its serialized JSON state string.
     using CustomKernelFactory = std::function<std::expected<CustomKernel, GprError>(std::string_view state_json)>;
@@ -199,6 +226,139 @@ namespace cxxgpr::persist
         std::unordered_map<std::string, FittedTargetFactory> fitted_targets_;
     };
 
+    /// @brief Internal persistence helpers for optimizer descriptors.
+    namespace detail
+    {
+
+        /// @brief Serialized identifier and state payload of a caller-defined custom optimizer.
+        struct CustomOptimizerDesc
+        {
+            /// @brief Validated extension identifier stored in config.json.
+            std::string persist_id;
+            /// @brief Serialized JSON state string returned by persist_state_json() or decoded from config.json.
+            std::string state_json;
+        };
+
+        /// @brief Type-safe variant describing either a built-in optimizer configuration or a custom optimizer.
+        using OptimizerVariant = std::variant<
+            optimizer::Lbfgs,
+            optimizer::NelderMead,
+            optimizer::TrustRegion,
+            optimizer::FastSimulatedAnnealing,
+            optimizer::Fixed,
+            CustomOptimizerDesc>;
+
+        /// @brief Maps an OptimizerVariant to its public PersistOptimizerKind discriminator.
+        /// @param[in] opt Persisted optimizer descriptor.
+        /// @return Corresponding PersistOptimizerKind tag.
+        [[nodiscard]] inline PersistOptimizerKind optimizer_kind_of(const OptimizerVariant& opt) noexcept
+        {
+            if (std::holds_alternative<optimizer::Lbfgs>(opt))
+            {
+                return PersistOptimizerKind::Lbfgs;
+            }
+            if (std::holds_alternative<optimizer::NelderMead>(opt))
+            {
+                return PersistOptimizerKind::NelderMead;
+            }
+            if (std::holds_alternative<optimizer::TrustRegion>(opt))
+            {
+                return PersistOptimizerKind::TrustRegion;
+            }
+            if (std::holds_alternative<optimizer::FastSimulatedAnnealing>(opt))
+            {
+                return PersistOptimizerKind::FastSimulatedAnnealing;
+            }
+            if (std::holds_alternative<optimizer::Fixed>(opt))
+            {
+                return PersistOptimizerKind::Fixed;
+            }
+            return PersistOptimizerKind::Custom;
+        }
+
+        /// @brief Concept matching one of the five built-in cxxgpr optimizer types.
+        /// @tparam O Candidate optimizer type.
+        template <typename O>
+        concept BuiltinOptimizerConcept = std::same_as<O, optimizer::Lbfgs> || std::same_as<O, optimizer::NelderMead>
+            || std::same_as<O, optimizer::TrustRegion> || std::same_as<O, optimizer::FastSimulatedAnnealing>
+            || std::same_as<O, optimizer::Fixed>;
+
+        /// @brief Builds an OptimizerVariant from a concrete built-in or persistable custom optimizer.
+        /// @tparam O Concrete optimizer type held by the fitted model.
+        /// @param[in] optimizer Optimizer instance to describe for persistence.
+        /// @return OptimizerVariant on success, or PersistFailed when a custom optimizer is not persistable.
+        /// @retval GprErrorCode::PersistFailed When a custom optimizer lacks a valid persist_id or state serializer.
+        template <typename O>
+        [[nodiscard]] std::expected<OptimizerVariant, GprError> make_optimizer_save_desc(const O& optimizer)
+        {
+            if constexpr (BuiltinOptimizerConcept<O>)
+            {
+                return OptimizerVariant(optimizer);
+            }
+            else if constexpr (PersistableOptimizerConcept<O>)
+            {
+                const std::string_view pid = optimizer.persist_id();
+                if (pid.empty())
+                {
+                    return std::unexpected(
+                        GprError::persist_failed(
+                            PersistErrorKind::NotPersistable, "custom optimizer does not support persistence"
+                        )
+                    );
+                }
+                if (auto valid = validate_persist_id(pid); !valid.has_value())
+                {
+                    return std::unexpected(std::move(valid).error());
+                }
+                auto state = optimizer.persist_state_json();
+                if (!state.has_value())
+                {
+                    return std::unexpected(std::move(state).error());
+                }
+                return OptimizerVariant(
+                    CustomOptimizerDesc{.persist_id = std::string(pid), .state_json = std::move(*state)}
+                );
+            }
+            else
+            {
+                return std::unexpected(
+                    GprError::persist_failed(
+                        PersistErrorKind::NotPersistable, "custom optimizer does not support persistence"
+                    )
+                );
+            }
+        }
+
+        /// @brief Extracts a built-in optimizer of type O from a persisted OptimizerVariant pointer.
+        /// @tparam O Requested built-in optimizer type.
+        /// @param[in] opt Pointer to stored OptimizerVariant, or null if absent.
+        /// @return Restored optimizer O, or PersistFailed(WrongModel) when absent or mismatched.
+        /// @retval GprErrorCode::PersistFailed When no optimizer was saved or the saved kind does not match O.
+        template <BuiltinOptimizerConcept O>
+        [[nodiscard]] std::expected<O, GprError> restore_builtin_optimizer(const OptimizerVariant* opt)
+        {
+            if (opt == nullptr)
+            {
+                return std::unexpected(
+                    GprError::persist_failed(
+                        PersistErrorKind::WrongModel, "checkpoint does not contain a persisted optimizer configuration"
+                    )
+                );
+            }
+            const auto* matched = std::get_if<O>(opt);
+            if (matched == nullptr)
+            {
+                return std::unexpected(
+                    GprError::persist_failed(
+                        PersistErrorKind::WrongModel, "requested optimizer type does not match persisted optimizer"
+                    )
+                );
+            }
+            return *matched;
+        }
+
+    }  // namespace detail
+
     /// @brief Type-erased Exact GPR model loaded from disk (Double/Single/MixedPromote/MixedReevaluate),
     /// supporting zero-copy read-only mmap for F64 Cholesky factors and precision-agnostic prediction.
     /// @details Holds immutable checkpoint state via std::shared_ptr<const Impl> so copies share mapped
@@ -283,6 +443,35 @@ namespace cxxgpr::persist
         /// @brief Returns the restored distance cache policy.
         /// @return DistanceCachePolicy configured in the checkpoint.
         [[nodiscard]] DistanceCachePolicy distance_cache_policy() const noexcept;
+
+        /// @brief Returns true if the checkpoint recorded an optimizer configuration in config.json.
+        /// @return True when an optimizer section was present; false for legacy checkpoints without one.
+        [[nodiscard]] bool has_optimizer() const noexcept;
+
+        /// @brief Returns the persisted optimizer kind when present in config.json.
+        /// @return PersistOptimizerKind tag, or std::nullopt if no optimizer was stored.
+        [[nodiscard]] std::optional<PersistOptimizerKind> optimizer_kind() const noexcept;
+
+        /// @brief Returns the compact JSON serialization of the persisted optimizer section for logging/auditing.
+        /// @return View of the JSON text for any persisted optimizer kind, or std::nullopt when absent.
+        [[nodiscard]] std::optional<std::string_view> optimizer_config_json() const noexcept;
+
+        /// @brief Returns the persist_id of a persisted custom optimizer.
+        /// @return Identifier view when optimizer_kind() == PersistOptimizerKind::Custom, or std::nullopt otherwise.
+        [[nodiscard]] std::optional<std::string_view> custom_optimizer_persist_id() const noexcept;
+
+        /// @brief Returns the serialized state string of a persisted custom optimizer.
+        /// @return State string view when optimizer_kind() == PersistOptimizerKind::Custom, or std::nullopt otherwise.
+        [[nodiscard]] std::optional<std::string_view> custom_optimizer_state_json() const noexcept;
+
+        /// @brief Restores a built-in optimizer configuration recorded in config.json.
+        /// @tparam O Built-in optimizer type expected in the checkpoint.
+        /// @return Restored optimizer O, or PersistFailed(WrongModel) if absent or of a different kind.
+        /// @retval GprErrorCode::PersistFailed When no optimizer was persisted or its kind does not match O.
+        template <detail::BuiltinOptimizerConcept O> [[nodiscard]] std::expected<O, GprError> restore_optimizer() const
+        {
+            return detail::restore_builtin_optimizer<O>(saved_optimizer());
+        }
 
         /// @brief Computes posterior mean and diagonal variance promoted to double precision.
         /// @details Validates xs, applies the restored input transform, evaluates posterior moments under
@@ -588,7 +777,27 @@ namespace cxxgpr::persist
         template <typename O = optimizer::Lbfgs, PrecisionPolicyConcept P = DoublePrecision>
         [[nodiscard]] std::expected<FittedGpr<O, P, KernelSpec>, GprError> into_fitted(O optimizer = O{}) const;
 
+        /// @brief Extracts a typed FittedGpr<O, P, KernelSpec> using the built-in optimizer stored in config.json.
+        /// @details Restores optimizer O from the persisted optimizer configuration before delegating to into_fitted().
+        /// @tparam O Built-in optimizer type matching the checkpoint's persisted optimizer.
+        /// @tparam P Precision policy type matching precision_kind().
+        /// @return Typed FittedGpr with the restored optimizer, or PersistFailed(WrongModel) on mismatch.
+        /// @retval GprErrorCode::PersistFailed When precision or persisted optimizer does not match <O, P>.
+        template <detail::BuiltinOptimizerConcept O = optimizer::Lbfgs, PrecisionPolicyConcept P = DoublePrecision>
+        [[nodiscard]] std::expected<FittedGpr<O, P, KernelSpec>, GprError> into_fitted_saved() const
+        {
+            auto opt = restore_optimizer<O>();
+            if (!opt.has_value())
+            {
+                return std::unexpected(std::move(opt).error());
+            }
+            return into_fitted<O, P>(std::move(*opt));
+        }
+
     private:
+        /// @brief Returns a non-owning pointer to the persisted optimizer descriptor, or null when absent.
+        /// @return Pointer to stored OptimizerVariant or nullptr.
+        [[nodiscard]] const detail::OptimizerVariant* saved_optimizer() const noexcept;
         /// @brief Opaque pimpl holding checkpoint configuration, mapped safetensors, and typed state.
         struct Impl;
 
@@ -695,6 +904,8 @@ namespace cxxgpr::persist
             std::span<const double> alpha_f64;
             /// @brief Single-precision prediction weight vector alpha span (empty unless Refine == float).
             std::span<const float> alpha_f32;
+            /// @brief Optional optimizer descriptor serialized under top-level "optimizer" in config.json.
+            const OptimizerVariant* optimizer{nullptr};
         };
 
         /// @brief Validates inputs and writes config.json and model.safetensors atomically into dir.
@@ -728,6 +939,11 @@ namespace cxxgpr::persist
         const FittedGpr<O, P, K>& model, const std::filesystem::path& dir, const PersistRegistry& registry = {}
     )
     {
+        auto opt_desc = detail::make_optimizer_save_desc(model.optimizer());
+        if (!opt_desc.has_value())
+        {
+            return std::unexpected(std::move(opt_desc).error());
+        }
         const detail::SaveInput input{
             .n_train = model.n_train(),
             .n_features = model.n_features(),
@@ -749,6 +965,7 @@ namespace cxxgpr::persist
             .l_f32 = {},
             .alpha_f64 = {},
             .alpha_f32 = {},
+            .optimizer = &*opt_desc,
         };
         return detail::save_model_impl(input, dir, registry);
     }
@@ -769,6 +986,11 @@ namespace cxxgpr::persist
         const FittedGpr<O, P, K>& model, const std::filesystem::path& dir, const PersistRegistry& registry = {}
     )
     {
+        auto opt_desc = detail::make_optimizer_save_desc(model.optimizer());
+        if (!opt_desc.has_value())
+        {
+            return std::unexpected(std::move(opt_desc).error());
+        }
         const std::size_t n = model.n_train();
         // Bind the RFP Cholesky factor span (F64 when DoublePrecision or MixedPrecision fallback retained L_f64).
         std::span<const double> l_f64;
@@ -817,6 +1039,7 @@ namespace cxxgpr::persist
             .l_f32 = l_f32,
             .alpha_f64 = alpha_f64,
             .alpha_f32 = alpha_f32,
+            .optimizer = &*opt_desc,
         };
         return detail::save_model_impl(input, dir, registry);
     }
@@ -965,6 +1188,8 @@ namespace cxxgpr::persist
             std::span<const double> alpha_f64;
             /// @brief Weights in float (empty unless float refinement with a factor).
             std::span<const float> alpha_f32;
+            /// @brief Optional optimizer descriptor serialized under top-level "optimizer" in config.json.
+            const OptimizerVariant* optimizer{nullptr};
         };
 
         /// @brief Validates and atomically writes the checkpoint of a supplied-distance model.
@@ -1001,6 +1226,11 @@ namespace cxxgpr::persist
                         "supplied-distance model trained without retained distances cannot be saved"
                     )
                 );
+            }
+            auto opt_desc = make_optimizer_save_desc(model.optimizer());
+            if (!opt_desc.has_value())
+            {
+                return std::unexpected(std::move(opt_desc).error());
             }
             const auto& payload = *DistanceModelAccess::payload(model);
             std::span<const double> l_f64;
@@ -1051,6 +1281,7 @@ namespace cxxgpr::persist
                 .l_f32 = l_f32,
                 .alpha_f64 = alpha_f64,
                 .alpha_f32 = alpha_f32,
+                .optimizer = &*opt_desc,
             };
             return save_distance_model_impl(input, dir, registry);
         }
@@ -1174,6 +1405,35 @@ namespace cxxgpr::persist
         /// @brief Returns the exponential mode.
         /// @return Kernel exponential mode.
         [[nodiscard]] KernelExp kernel_exp() const;
+
+        /// @brief Returns true if the checkpoint recorded an optimizer configuration in config.json.
+        /// @return True when an optimizer section was present; false for legacy checkpoints without one.
+        [[nodiscard]] bool has_optimizer() const noexcept;
+
+        /// @brief Returns the persisted optimizer kind when present in config.json.
+        /// @return PersistOptimizerKind tag, or std::nullopt if no optimizer was stored.
+        [[nodiscard]] std::optional<PersistOptimizerKind> optimizer_kind() const noexcept;
+
+        /// @brief Returns the compact JSON serialization of the persisted optimizer section for logging/auditing.
+        /// @return View of the JSON text for any persisted optimizer kind, or std::nullopt when absent.
+        [[nodiscard]] std::optional<std::string_view> optimizer_config_json() const noexcept;
+
+        /// @brief Returns the persist_id of a persisted custom optimizer.
+        /// @return Identifier view when optimizer_kind() == PersistOptimizerKind::Custom, or std::nullopt otherwise.
+        [[nodiscard]] std::optional<std::string_view> custom_optimizer_persist_id() const noexcept;
+
+        /// @brief Returns the serialized state string of a persisted custom optimizer.
+        /// @return State string view when optimizer_kind() == PersistOptimizerKind::Custom, or std::nullopt otherwise.
+        [[nodiscard]] std::optional<std::string_view> custom_optimizer_state_json() const noexcept;
+
+        /// @brief Restores a built-in optimizer configuration recorded in config.json.
+        /// @tparam O Built-in optimizer type expected in the checkpoint.
+        /// @return Restored optimizer O, or PersistFailed(WrongModel) if absent or of a different kind.
+        /// @retval GprErrorCode::PersistFailed When no optimizer was persisted or its kind does not match O.
+        template <detail::BuiltinOptimizerConcept O> [[nodiscard]] std::expected<O, GprError> restore_optimizer() const
+        {
+            return detail::restore_builtin_optimizer<O>(saved_optimizer());
+        }
 
         /// @brief Predicts the mean and variance at the queries of a DistanceOnly model.
         /// @param[in] cross Training-to-query tables bound to the slots of kernel().
@@ -1323,7 +1583,26 @@ namespace cxxgpr::persist
             );
         }
 
+        /// @brief Extracts a typed FittedDistanceGpr using the built-in optimizer stored in config.json.
+        /// @tparam O Built-in optimizer type matching the checkpoint's persisted optimizer.
+        /// @tparam P Precision policy matching precision_kind().
+        /// @return Typed FittedDistanceGpr with the restored optimizer, or PersistFailed(WrongModel) on mismatch.
+        /// @retval GprErrorCode::PersistFailed When precision or persisted optimizer does not match <O, P>.
+        template <detail::BuiltinOptimizerConcept O = optimizer::Lbfgs, PrecisionPolicyConcept P = DoublePrecision>
+        [[nodiscard]] std::expected<FittedDistanceGpr<O, P, C>, GprError> into_fitted_saved() const
+        {
+            auto opt = restore_optimizer<O>();
+            if (!opt.has_value())
+            {
+                return std::unexpected(std::move(opt).error());
+            }
+            return into_fitted<O, P>(std::move(*opt));
+        }
+
     private:
+        /// @brief Returns a non-owning pointer to the persisted optimizer descriptor, or null when absent.
+        /// @return Pointer to stored OptimizerVariant or nullptr.
+        [[nodiscard]] const detail::OptimizerVariant* saved_optimizer() const noexcept;
         /// @brief Pimpl state holding the fitted model of the stored precision.
         struct Impl;
 

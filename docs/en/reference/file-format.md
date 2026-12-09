@@ -54,6 +54,7 @@ The file is a single JSON object. The writer emits it with two-space indentation
 | `y_transform` | transform | yes | — | fitted target transform |
 | `distance` | object | only for a supplied-distance model | — | the mode and the distance slots, see below |
 | `save_id` | string (32 lowercase hex digits) | no | absent (no pairing check) | content-hash pairing identifier matching `cxxgpr.save_id` in `model.safetensors` |
+| `optimizer` | object | no | absent (`has_optimizer() == false`) | Training optimizer configuration (5 built-ins or `custom`) |
 
 The writer omits `residual` unless `precision` is `"mixed"`. The `precision` and `residual` pair identifies the model's `PersistPrecisionKind`:
 
@@ -96,6 +97,21 @@ A kernel is a JSON object with a single key naming the node type.
 | `"custom"` | `{"persist_id": <string>, "state": <JSON>}` |
 
 The order of the parameters in the model's log-parameter vector is the depth-first, left-to-right order of the leaves, with each leaf's parameters in the order shown. The nesting depth of any structure (kernel, pipeline, columnwise) must not exceed 128 levels.
+
+### Optimizer
+
+`optimizer` is optional (omitted in legacy checkpoints). When present, it is a single-key JSON object identifying the optimizer kind.
+
+| Node | Body |
+|---|---|
+| `"lbfgs"` | `{"max_iterations": <int>, "tolerance": <num>, "history_size": <int>, "restarts": {"count": <int>, "seed": <int>}}` |
+| `"nelder_mead"` | `{"max_iterations": <int>, "tolerance": <num>, "restarts": {"count": <int>, "seed": <int>}}` |
+| `"trust_region"` | `{"max_iterations": <int>, "tolerance": <num>, "initial_radius": <num>, "max_radius": <num>, "restarts": {"count": <int>, "seed": <int>}}` |
+| `"fsa"` | `{"max_iterations": <int>, "initial_temperature": <num>, "cooling_rate": <num>, "seed": <int>, "boundary_policy": "clamp" \| "reflect", "restarts": {"count": <int>, "seed": <int>}}` |
+| `"fixed"` | `{}` |
+| `"custom"` | `{"persist_id": <string>, "state": <JSON>}` |
+
+`custom` optimizers are not resolved through a factory during `load`, so inference-only callers can load and predict without registering custom optimizers.
 
 ### Likelihood and jitter
 

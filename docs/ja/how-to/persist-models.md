@@ -82,6 +82,11 @@ save() (refactorized on load): has_factor = false, max |mean difference| = 0
 | `jitter` | 復元された `JitterPolicy` |
 | `kernel_exp` | `KernelExp` のモード |
 | `distance_cache_policy` | `DistanceCachePolicy` |
+| `has_optimizer`、`optimizer_kind`、`optimizer_config_json` | 保存された最適化器の有無、種類、ログ・監査用の JSON 表現 |
+| `custom_optimizer_persist_id`、`custom_optimizer_state_json` | 自作最適化器の識別子と状態文字列 |
+| `restore_optimizer<O>`、`into_fitted_saved<O, P>` | 保存された組込み最適化器の復元、およびその最適化器での型付き復元 |
+
+`optimizer_kind()` は `PersistOptimizerKind`（`Lbfgs`、`NelderMead`、`TrustRegion`、`FastSimulatedAnnealing`、`Fixed`、または `PersistOptimizerKind::Custom`）を返します。自作の最適化器を永続化したい場合は `PersistableOptimizerConcept`（`persist_id()` と `persist_state_json()`）を満たすように実装してください。`PersistableOptimizerConcept` を満たさない自作最適化器で学習したモデルの保存は、ディスクに書き込む前に `PersistErrorKind::NotPersistable` で失敗します。
 
 ### 読み込んだモデルで予測する
 

@@ -344,6 +344,10 @@ namespace cxxgpr::persist
         bool has_mmap_factor{false};
         /// @brief Accepted diagonal jitter reported by the checkpoint.
         double factor_jitter{0.0};
+        /// @brief Optional optimizer configuration restored from config.json.
+        std::optional<detail::OptimizerVariant> optimizer;
+        /// @brief Compact JSON text of the persisted optimizer section for inspection/logging.
+        std::optional<std::string> optimizer_config_json;
     };
 
     namespace
@@ -734,7 +738,9 @@ namespace cxxgpr::persist
             .kind = cfg->precision_kind,
             .has_factor = cfg->has_factor,
             .has_mmap_factor = has_mmap_factor,
-            .factor_jitter = cfg->factor_jitter
+            .factor_jitter = cfg->factor_jitter,
+            .optimizer = std::move(cfg->optimizer),
+            .optimizer_config_json = std::move(cfg->optimizer_config_json),
         });
         return LoadedDistanceGpr(std::move(impl));
     }
@@ -867,6 +873,85 @@ namespace cxxgpr::persist
     template <DistanceModeConcept C> KernelExp LoadedDistanceGpr<C>::kernel_exp() const
     {
         return std::visit([](const auto& m) { return detail::DistanceModelAccess::kernel_exp(m); }, impl_->model);
+    }
+
+    /// @brief Returns true if the checkpoint recorded an optimizer configuration in config.json.
+    /// @tparam C Distance mode.
+    /// @return True when an optimizer section was present.
+    template <DistanceModeConcept C> bool LoadedDistanceGpr<C>::has_optimizer() const noexcept
+    {
+        return impl_->optimizer.has_value();
+    }
+
+    /// @brief Returns the persisted optimizer kind when present in config.json.
+    /// @tparam C Distance mode.
+    /// @return PersistOptimizerKind tag, or std::nullopt when absent.
+    template <DistanceModeConcept C>
+    std::optional<PersistOptimizerKind> LoadedDistanceGpr<C>::optimizer_kind() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        return detail::optimizer_kind_of(*impl_->optimizer);
+    }
+
+    /// @brief Returns the compact JSON serialization of the persisted optimizer section.
+    /// @tparam C Distance mode.
+    /// @return JSON text view, or std::nullopt when absent.
+    template <DistanceModeConcept C>
+    std::optional<std::string_view> LoadedDistanceGpr<C>::optimizer_config_json() const noexcept
+    {
+        if (!impl_->optimizer_config_json.has_value())
+        {
+            return std::nullopt;
+        }
+        return std::string_view(*impl_->optimizer_config_json);
+    }
+
+    /// @brief Returns the persist_id of a persisted custom optimizer.
+    /// @tparam C Distance mode.
+    /// @return Identifier view when custom, or std::nullopt otherwise.
+    template <DistanceModeConcept C>
+    std::optional<std::string_view> LoadedDistanceGpr<C>::custom_optimizer_persist_id() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto* custom = std::get_if<detail::CustomOptimizerDesc>(&*impl_->optimizer);
+        if (custom == nullptr)
+        {
+            return std::nullopt;
+        }
+        return std::string_view(custom->persist_id);
+    }
+
+    /// @brief Returns the serialized state string of a persisted custom optimizer.
+    /// @tparam C Distance mode.
+    /// @return State string view when custom, or std::nullopt otherwise.
+    template <DistanceModeConcept C>
+    std::optional<std::string_view> LoadedDistanceGpr<C>::custom_optimizer_state_json() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto* custom = std::get_if<detail::CustomOptimizerDesc>(&*impl_->optimizer);
+        if (custom == nullptr)
+        {
+            return std::nullopt;
+        }
+        return std::string_view(custom->state_json);
+    }
+
+    /// @brief Returns a pointer to the persisted optimizer descriptor, or nullptr when absent.
+    /// @tparam C Distance mode.
+    /// @return Non-owning pointer to OptimizerVariant or nullptr.
+    template <DistanceModeConcept C>
+    const detail::OptimizerVariant* LoadedDistanceGpr<C>::saved_optimizer() const noexcept
+    {
+        return impl_->optimizer.has_value() ? &*impl_->optimizer : nullptr;
     }
 
     /// @brief Predicts the mean and variance at the queries of a DistanceOnly model.

@@ -2113,4 +2113,45 @@ namespace
         }
     }
 
+    /// @brief Verifies supplied-distance optimizer persistence, restore_optimizer(), and into_fitted_saved().
+    TEST(DistancePersistTest, OptimizerRoundTripAndIntoFittedSaved)
+    {
+        const TempDir tmp("dist_opt_roundtrip");
+        const auto f = make_fixture(8U, 4U);
+        const auto k = only_kernel();
+        const Binder train(f, 0, k.slots());
+
+        const auto opt = cxxgpr::optimizer::TrustRegion{}
+                             .with_max_iterations(40U)
+                             .with_tolerance(1e-7)
+                             .with_initial_radius(0.75)
+                             .with_max_radius(8.0)
+                             .with_restarts(2U, 11U);
+        const auto fitted = cxxgpr::DistanceGpr<cxxgpr::optimizer::TrustRegion>(k, opt).factor(train.source(), f.y);
+        ASSERT_TRUE(fitted.has_value()) << fitted.error().message();
+        EXPECT_EQ(fitted->optimizer(), opt);
+
+        const auto dir = tmp.path / "tr_dist";
+        ASSERT_TRUE(cxxgpr::persist::save_with_factor(*fitted, dir).has_value());
+
+        const auto loaded = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::DistanceOnly>::load(dir);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+        EXPECT_TRUE(loaded->has_optimizer());
+        EXPECT_EQ(loaded->optimizer_kind(), cxxgpr::persist::PersistOptimizerKind::TrustRegion);
+        EXPECT_TRUE(loaded->optimizer_config_json().has_value());
+
+        const auto restored = loaded->restore_optimizer<cxxgpr::optimizer::TrustRegion>();
+        ASSERT_TRUE(restored.has_value()) << restored.error().message();
+        EXPECT_EQ(*restored, opt);
+
+        const auto typed = loaded->into_fitted_saved<cxxgpr::optimizer::TrustRegion, cxxgpr::DoublePrecision>();
+        ASSERT_TRUE(typed.has_value()) << typed.error().message();
+        EXPECT_EQ(typed->optimizer(), opt);
+
+        const auto mismatch = loaded->into_fitted_saved<cxxgpr::optimizer::Lbfgs, cxxgpr::DoublePrecision>();
+        ASSERT_FALSE(mismatch.has_value());
+        EXPECT_EQ(mismatch.error().code(), cxxgpr::GprErrorCode::PersistFailed);
+        EXPECT_EQ(mismatch.error().persist_error_kind(), cxxgpr::PersistErrorKind::WrongModel);
+    }
+
 }  // namespace

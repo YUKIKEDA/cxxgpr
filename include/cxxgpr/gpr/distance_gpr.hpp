@@ -900,6 +900,10 @@ namespace cxxgpr
             return payload_->refinement_summary;
         }
 
+        /// @brief Returns the optimizer configuration retained for refit() and into_trainer().
+        /// @return Constant reference to the optimizer instance.
+        [[nodiscard]] const O& optimizer() const noexcept { return optimizer_; }
+
         /// @brief Returns the optimizer trajectory summary of the training run.
         /// @return Optimizer result.
         [[nodiscard]] const optimizer::OptimizerResult& optimizer_result() const noexcept

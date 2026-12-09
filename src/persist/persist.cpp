@@ -1121,6 +1121,10 @@ namespace cxxgpr::persist
         std::optional<LoadedTypedState<MixedPrecision<PromoteStorage>>> mixed_promote_state;
         /// @brief Active typed state when precision_kind == MixedReevaluate.
         std::optional<LoadedTypedState<MixedPrecision<ReevaluateKernel>>> mixed_reeval_state;
+        /// @brief Optional optimizer configuration restored from config.json.
+        std::optional<detail::OptimizerVariant> optimizer;
+        /// @brief Compact JSON text of the persisted optimizer section for inspection/logging.
+        std::optional<std::string> optimizer_config_json;
     };
 
     /// @brief Destroys LoadedGpr out-of-line where LoadedGpr::Impl is complete.
@@ -1243,6 +1247,8 @@ namespace cxxgpr::persist
             .single_state = std::nullopt,
             .mixed_promote_state = std::nullopt,
             .mixed_reeval_state = std::nullopt,
+            .optimizer = std::move(cfg->optimizer),
+            .optimizer_config_json = std::move(cfg->optimizer_config_json),
         });
 
         detail::ParsedConfig cfg_view{
@@ -1264,6 +1270,8 @@ namespace cxxgpr::persist
             .distance_kernel = std::nullopt,
             .distance_with_points = false,
             .save_id = std::nullopt,
+            .optimizer = std::nullopt,
+            .optimizer_config_json = std::nullopt,
         };
 
         // Construct only the precision-typed state matching precision_kind.
@@ -1397,6 +1405,74 @@ namespace cxxgpr::persist
     DistanceCachePolicy LoadedGpr::distance_cache_policy() const noexcept
     {
         return impl_->distance_cache;
+    }
+
+    /// @brief Returns true if the checkpoint recorded an optimizer configuration in config.json.
+    /// @return True when an optimizer section was present.
+    bool LoadedGpr::has_optimizer() const noexcept
+    {
+        return impl_->optimizer.has_value();
+    }
+
+    /// @brief Returns the persisted optimizer kind when present in config.json.
+    /// @return PersistOptimizerKind tag, or std::nullopt when absent.
+    std::optional<PersistOptimizerKind> LoadedGpr::optimizer_kind() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        return detail::optimizer_kind_of(*impl_->optimizer);
+    }
+
+    /// @brief Returns the compact JSON serialization of the persisted optimizer section.
+    /// @return JSON text view, or std::nullopt when absent.
+    std::optional<std::string_view> LoadedGpr::optimizer_config_json() const noexcept
+    {
+        if (!impl_->optimizer_config_json.has_value())
+        {
+            return std::nullopt;
+        }
+        return std::string_view(*impl_->optimizer_config_json);
+    }
+
+    /// @brief Returns the persist_id of a persisted custom optimizer.
+    /// @return Identifier view when custom, or std::nullopt otherwise.
+    std::optional<std::string_view> LoadedGpr::custom_optimizer_persist_id() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto* custom = std::get_if<detail::CustomOptimizerDesc>(&*impl_->optimizer);
+        if (custom == nullptr)
+        {
+            return std::nullopt;
+        }
+        return std::string_view(custom->persist_id);
+    }
+
+    /// @brief Returns the serialized state string of a persisted custom optimizer.
+    /// @return State string view when custom, or std::nullopt otherwise.
+    std::optional<std::string_view> LoadedGpr::custom_optimizer_state_json() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto* custom = std::get_if<detail::CustomOptimizerDesc>(&*impl_->optimizer);
+        if (custom == nullptr)
+        {
+            return std::nullopt;
+        }
+        return std::string_view(custom->state_json);
+    }
+
+    /// @brief Returns a pointer to the persisted optimizer descriptor, or nullptr when absent.
+    /// @return Non-owning pointer to OptimizerVariant or nullptr.
+    const detail::OptimizerVariant* LoadedGpr::saved_optimizer() const noexcept
+    {
+        return impl_->optimizer.has_value() ? &*impl_->optimizer : nullptr;
     }
 
     /// @brief Computes double-promoted posterior mean and variance into out.

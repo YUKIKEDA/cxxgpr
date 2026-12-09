@@ -81,6 +81,10 @@ namespace cxxgpr::persist::detail
         bool distance_with_points{false};
         /// @brief Optional pairing identifier read from top-level `save_id`.
         std::optional<std::string> save_id;
+        /// @brief Optional optimizer configuration parsed from top-level `optimizer`.
+        std::optional<OptimizerVariant> optimizer;
+        /// @brief Compact JSON text of the persisted `optimizer` section for logging and inspection.
+        std::optional<std::string> optimizer_config_json;
     };
 
     /// @brief Reports whether text is valid UTF-8, that is, whether it can be written as a JSON string.
