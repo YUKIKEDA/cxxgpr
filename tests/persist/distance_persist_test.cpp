@@ -2154,4 +2154,37 @@ namespace
         EXPECT_EQ(mismatch.error().persist_error_kind(), cxxgpr::PersistErrorKind::WrongModel);
     }
 
+    /// @brief Verifies type-erased LoadedDistanceGpr::refit() and save_with_factor(LoadedDistanceGpr).
+    TEST(DistancePersistTest, LoadedDistanceRefitAndSaveRoundTrip)
+    {
+        const TempDir tmp("dist_loaded_refit");
+        const auto f = make_fixture(8U, 4U);
+        const auto k = only_kernel();
+        const Binder train(f, 0, k.slots());
+
+        const auto opt = cxxgpr::optimizer::Lbfgs{}.with_max_iterations(15U);
+        const auto fitted = cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs>(k, opt).fit(train.source(), f.y);
+        ASSERT_TRUE(fitted.has_value()) << fitted.error().message();
+
+        const auto dir1 = tmp.path / "v1";
+        ASSERT_TRUE(cxxgpr::persist::save_with_factor(*fitted, dir1).has_value());
+
+        const auto loaded = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::DistanceOnly>::load(dir1);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+
+        const Binder train_loaded(f, 0, loaded->kernel().slots());
+        const auto refitted = loaded->refit(train_loaded.source(), f.y);
+        ASSERT_TRUE(refitted.has_value()) << refitted.error().message();
+        EXPECT_EQ(refitted->n(), f.n);
+        EXPECT_EQ(refitted->optimizer_kind(), cxxgpr::persist::PersistOptimizerKind::Lbfgs);
+
+        const auto dir2 = tmp.path / "v2";
+        ASSERT_TRUE(cxxgpr::persist::save_with_factor(*refitted, dir2).has_value());
+        const auto reloaded = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::DistanceOnly>::load(dir2);
+        ASSERT_TRUE(reloaded.has_value()) << reloaded.error().message();
+        const auto restored_opt = reloaded->restore_optimizer<cxxgpr::optimizer::Lbfgs>();
+        ASSERT_TRUE(restored_opt.has_value());
+        EXPECT_EQ(*restored_opt, opt);
+    }
+
 }  // namespace

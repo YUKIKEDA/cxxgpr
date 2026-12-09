@@ -98,6 +98,24 @@ namespace cxxgpr::persist
     using FittedTargetFactory = std::function<
         std::expected<std::unique_ptr<transform::FittedTargetTransform>, GprError>(std::string_view state_json)>;
 
+    /// @brief Type-erased runtime handle for a custom optimizer reconstructed via PersistRegistry.
+    struct CustomOptimizerHandle
+    {
+        /// @brief Optimization callback invoked against the MLL objective during LoadedGpr::refit().
+        std::function<std::expected<optimizer::OptimizerResult, GprError>(
+            optimizer::TwiceDifferentiable&, std::span<const double>
+        )>
+            optimize;
+        /// @brief True when the optimizer uses incremental coordinate-change updates.
+        bool uses_change_indices{false};
+        /// @brief True when the optimizer evaluates only objective values without gradients or Hessians.
+        bool value_only{false};
+    };
+
+    /// @brief Factory callback reconstructing a CustomOptimizerHandle from its serialized JSON state.
+    using CustomOptimizerFactory =
+        std::function<std::expected<CustomOptimizerHandle, GprError>(std::string_view state_json)>;
+
     /// @brief Validates a user-supplied persist_id against the empty, reserved prefix, and encoding rules.
     /// @details Rejects empty strings, identifiers beginning with RESERVED_PREFIX ("cxxgpr."), and identifiers
     /// that are not valid UTF-8 (config.json is UTF-8 JSON, so such an identifier could not be written into it).
@@ -164,6 +182,16 @@ namespace cxxgpr::persist
             std::string persist_id, FittedTargetFactory factory
         );
 
+        /// @brief Registers a custom optimizer factory under persist_id for type-erased LoadedGpr::refit().
+        /// @details Rejects invalid or already registered identifiers before inserting into optimizers_.
+        /// @param[in] persist_id Unique user extension identifier outside the reserved prefix.
+        /// @param[in] factory Deserialization callback returning a CustomOptimizerHandle from JSON state.
+        /// @return Empty expected on success, or PersistFailed(InvalidPersistId) on validation/duplicate failure.
+        /// @retval GprErrorCode::PersistFailed When persist_id is invalid or already registered.
+        [[nodiscard]] std::expected<void, GprError> register_optimizer(
+            std::string persist_id, CustomOptimizerFactory factory
+        );
+
         /// @brief Looks up and invokes a registered custom kernel factory by persist_id.
         /// @details Returns PersistFailed(UnregisteredId) if no matching kernel factory is registered.
         /// @param[in] persist_id Identifier read from persisted config.json.
@@ -213,6 +241,16 @@ namespace cxxgpr::persist
             std::string_view persist_id, std::string_view state_json
         ) const;
 
+        /// @brief Looks up and invokes a registered custom optimizer factory by persist_id.
+        /// @details Returns PersistFailed(UnregisteredId) if no matching optimizer factory is registered.
+        /// @param[in] persist_id Identifier read from persisted config.json.
+        /// @param[in] state_json Serialized JSON state string passed to the factory.
+        /// @return Reconstructed CustomOptimizerHandle or GprError on missing registration or factory failure.
+        /// @retval GprErrorCode::PersistFailed When persist_id is unregistered or factory validation fails.
+        [[nodiscard]] std::expected<CustomOptimizerHandle, GprError> create_optimizer(
+            std::string_view persist_id, std::string_view state_json
+        ) const;
+
     private:
         /// @brief Registered custom kernel leaf factories keyed by persist_id.
         std::unordered_map<std::string, CustomKernelFactory> kernels_;
@@ -224,6 +262,8 @@ namespace cxxgpr::persist
         std::unordered_map<std::string, UnfittedTargetFactory> unfitted_targets_;
         /// @brief Registered custom fitted target transform factories keyed by persist_id.
         std::unordered_map<std::string, FittedTargetFactory> fitted_targets_;
+        /// @brief Registered custom optimizer factories keyed by persist_id.
+        std::unordered_map<std::string, CustomOptimizerFactory> optimizers_;
     };
 
     /// @brief Internal persistence helpers for optimizer descriptors.
@@ -764,6 +804,42 @@ namespace cxxgpr::persist
         /// @retval GprErrorCode::NonFiniteKernelValue When inverse target transform encounters non-finite outputs.
         [[nodiscard]] std::expected<Prediction<double>, GprError> loo_predict(const PredictOptions& options = {}) const;
 
+        /// @brief Refits this model on new training data using the persisted precision policy and optimizer.
+        /// @details Resolves the persisted optimizer lazily (built-in optimizers directly, or custom optimizers via
+        /// registry), warm-starts from the current hyperparameters, and returns a new LoadedGpr leaving *this
+        /// unchanged on both success and failure.
+        /// @param[in] x Column-major training feature matrix (n x d).
+        /// @param[in] y Training target vector (length n).
+        /// @param[in] registry Registry supplying factories for custom optimizers when optimizer_kind() == Custom.
+        /// @return Newly fitted LoadedGpr, or GprError on validation, missing/unregistered optimizer, or fit failure.
+        /// @retval GprErrorCode::PersistFailed When no optimizer was stored or a custom optimizer is unregistered.
+        [[nodiscard]] std::expected<LoadedGpr, GprError> refit(
+            MatrixRef<double> x, std::span<const double> y, const PersistRegistry& registry = {}
+        ) const;
+
+        /// @brief Refits this model on a raw column-major double span using the persisted precision and optimizer.
+        /// @param[in] x Contiguous column-major training data of length n_rows * n_cols.
+        /// @param[in] n_rows Number of training samples n.
+        /// @param[in] n_cols Number of features d.
+        /// @param[in] y Training target vector (length n_rows).
+        /// @param[in] registry Registry supplying factories for custom optimizers when optimizer_kind() == Custom.
+        /// @return Newly fitted LoadedGpr, or GprError on failure.
+        [[nodiscard]] std::expected<LoadedGpr, GprError> refit(
+            std::span<const double> x,
+            std::size_t n_rows,
+            std::size_t n_cols,
+            std::span<const double> y,
+            const PersistRegistry& registry = {}
+        ) const
+        {
+            auto view = cxxgpr::detail::matrix_view_from_span(x, n_rows, n_cols);
+            if (!view.has_value())
+            {
+                return std::unexpected(std::move(view).error());
+            }
+            return refit(*view, y, registry);
+        }
+
         /// @brief Extracts a typed FittedGpr<O, P, KernelSpec> using Retain policy when P matches
         /// precision_kind(); returns PersistFailed(WrongModel) on precision mismatch.
         /// @details Copies restored tensors into an independent FittedPayload<P> paired with cloned
@@ -818,6 +894,25 @@ namespace cxxgpr::persist
 
         /// @brief Shared immutable checkpoint state loaded from disk.
         std::shared_ptr<const Impl> impl_;
+
+        /// @cond CXXGPR_DETAIL
+        /// @brief Grants save(const LoadedGpr&) access to internal checkpoint state.
+        /// @param[in] model Loaded model to persist.
+        /// @param[in] dir Target directory.
+        /// @param[in] registry Custom extension registry.
+        /// @return Empty expected on success, or GprError.
+        friend std::expected<void, GprError> save(
+            const LoadedGpr& model, const std::filesystem::path& dir, const PersistRegistry& registry
+        );
+        /// @brief Grants save_with_factor(const LoadedGpr&) access to internal checkpoint state.
+        /// @param[in] model Loaded model to persist.
+        /// @param[in] dir Target directory.
+        /// @param[in] registry Custom extension registry.
+        /// @return Empty expected on success, or GprError.
+        friend std::expected<void, GprError> save_with_factor(
+            const LoadedGpr& model, const std::filesystem::path& dir, const PersistRegistry& registry
+        );
+        /// @endcond
     };
 
     /// @cond CXXGPR_OUT_OF_CLASS_DEFINITION
@@ -1043,6 +1138,24 @@ namespace cxxgpr::persist
         };
         return detail::save_model_impl(input, dir, registry);
     }
+
+    /// @brief Atomically persists a type-erased LoadedGpr without factor tensors (has_factor = false).
+    /// @param[in] model Loaded or refitted LoadedGpr to persist.
+    /// @param[in] dir Target checkpoint directory path.
+    /// @param[in] registry Optional custom extension registry.
+    /// @return Empty expected on success, or GprError on serialization or I/O failure.
+    [[nodiscard]] std::expected<void, GprError> save(
+        const LoadedGpr& model, const std::filesystem::path& dir, const PersistRegistry& registry = {}
+    );
+
+    /// @brief Atomically persists a type-erased LoadedGpr including its factor L and weights alpha.
+    /// @param[in] model Loaded or refitted LoadedGpr to persist.
+    /// @param[in] dir Target checkpoint directory path.
+    /// @param[in] registry Optional custom extension registry.
+    /// @return Empty expected on success, or GprError on serialization or I/O failure.
+    [[nodiscard]] std::expected<void, GprError> save_with_factor(
+        const LoadedGpr& model, const std::filesystem::path& dir, const PersistRegistry& registry = {}
+    );
 
     /// @brief Library-internal helpers of the supplied-distance persistence.
     namespace detail
@@ -1559,6 +1672,33 @@ namespace cxxgpr::persist
         /// @return Leave-one-out prediction in double, or GprError.
         [[nodiscard]] std::expected<Prediction<double>, GprError> loo_predict(const PredictOptions& options = {}) const;
 
+        /// @brief Refits a DistanceOnly model on new training distance tables using the persisted optimizer.
+        /// @details Resolves the persisted optimizer lazily and leaves *this unchanged on both success and failure.
+        /// @param[in] train Square training distance tables bound to the slots of kernel().
+        /// @param[in] y New training targets.
+        /// @param[in] registry Registry supplying factories for custom optimizers when optimizer_kind() == Custom.
+        /// @return Newly fitted LoadedDistanceGpr, or GprError on failure.
+        [[nodiscard]] std::expected<LoadedDistanceGpr, GprError> refit(
+            const DistanceSource& train, std::span<const double> y, const PersistRegistry& registry = {}
+        ) const
+            requires std::same_as<C, DistanceOnly>;
+
+        /// @brief Refits a WithPoints model on new training distance tables and coordinates using the persisted
+        /// optimizer.
+        /// @details Resolves the persisted optimizer lazily and leaves *this unchanged on both success and failure.
+        /// @param[in] train Square training distance tables bound to the slots of kernel().
+        /// @param[in] x New training coordinates (n x d).
+        /// @param[in] y New training targets.
+        /// @param[in] registry Registry supplying factories for custom optimizers when optimizer_kind() == Custom.
+        /// @return Newly fitted LoadedDistanceGpr, or GprError on failure.
+        [[nodiscard]] std::expected<LoadedDistanceGpr, GprError> refit(
+            const DistanceSource& train,
+            MatrixRef<double> x,
+            std::span<const double> y,
+            const PersistRegistry& registry = {}
+        ) const
+            requires std::same_as<C, WithPoints>;
+
         /// @brief Extracts a typed FittedDistanceGpr that shares the restored state.
         /// @tparam O Optimizer type kept for refit and into_trainer.
         /// @tparam P Precision policy; must match precision_kind().
@@ -1626,7 +1766,52 @@ namespace cxxgpr::persist
 
         /// @brief Owning pointer to the restored state.
         std::unique_ptr<Impl> impl_;
+
+        /// @cond CXXGPR_DETAIL
+        /// @brief Grants save(const LoadedDistanceGpr&) access to internal checkpoint state.
+        /// @tparam M Distance mode.
+        /// @param[in] model Loaded model to persist.
+        /// @param[in] dir Target directory.
+        /// @param[in] registry Custom extension registry.
+        /// @return Empty expected on success, or GprError.
+        template <DistanceModeConcept M>
+        friend std::expected<void, GprError> save(
+            const LoadedDistanceGpr<M>& model, const std::filesystem::path& dir, const PersistRegistry& registry
+        );
+        /// @brief Grants save_with_factor(const LoadedDistanceGpr&) access to internal checkpoint state.
+        /// @tparam M Distance mode.
+        /// @param[in] model Loaded model to persist.
+        /// @param[in] dir Target directory.
+        /// @param[in] registry Custom extension registry.
+        /// @return Empty expected on success, or GprError.
+        template <DistanceModeConcept M>
+        friend std::expected<void, GprError> save_with_factor(
+            const LoadedDistanceGpr<M>& model, const std::filesystem::path& dir, const PersistRegistry& registry
+        );
+        /// @endcond
     };
+
+    /// @brief Saves a type-erased LoadedDistanceGpr without its factor.
+    /// @tparam C Distance mode.
+    /// @param[in] model Loaded or refitted supplied-distance model.
+    /// @param[in] dir Destination directory.
+    /// @param[in] registry Optional custom extension registry.
+    /// @return Empty expected on success, or GprError.
+    template <DistanceModeConcept C>
+    [[nodiscard]] std::expected<void, GprError> save(
+        const LoadedDistanceGpr<C>& model, const std::filesystem::path& dir, const PersistRegistry& registry = {}
+    );
+
+    /// @brief Saves a type-erased LoadedDistanceGpr together with its factor and weights.
+    /// @tparam C Distance mode.
+    /// @param[in] model Loaded or refitted supplied-distance model.
+    /// @param[in] dir Destination directory.
+    /// @param[in] registry Optional custom extension registry.
+    /// @return Empty expected on success, or GprError.
+    template <DistanceModeConcept C>
+    [[nodiscard]] std::expected<void, GprError> save_with_factor(
+        const LoadedDistanceGpr<C>& model, const std::filesystem::path& dir, const PersistRegistry& registry = {}
+    );
 
 }  // namespace cxxgpr::persist
 

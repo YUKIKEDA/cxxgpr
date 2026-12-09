@@ -3754,4 +3754,101 @@ namespace
         }
     }
 
+    /// @brief Verifies type-erased LoadedGpr::refit() and save_with_factor(LoadedGpr) for built-in and custom
+    /// optimizers.
+    TEST(PersistTest, LoadedGprRefitAndSaveRoundTrip)
+    {
+        const TempDirGuard tmp("loaded_refit");
+        const std::vector<double> x1{0.0, 1.0, 2.0, 3.0};
+        const std::vector<double> y1{0.1, 0.8, 0.3, -0.2};
+        const std::vector<double> x2{0.0, 0.5, 1.5, 2.5, 3.5};
+        const std::vector<double> y2{0.2, 0.7, 0.5, -0.1, -0.4};
+        const auto spec = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(1.0).value());
+
+        // Built-in Lbfgs automated pipeline: load -> refit -> save_with_factor -> load.
+        {
+            const auto opt = cxxgpr::optimizer::Lbfgs{}.with_max_iterations(25U).with_restarts(1U, 7U);
+            const auto fit = cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs>(spec, opt).fit(x1, 4U, 1U, y1);
+            ASSERT_TRUE(fit.has_value()) << fit.error().message();
+            const auto dir1 = tmp.path / "v1";
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*fit, dir1).has_value());
+
+            const auto loaded = cxxgpr::persist::LoadedGpr::load(dir1);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+
+            const auto refitted = loaded->refit(x2, 5U, 1U, y2);
+            ASSERT_TRUE(refitted.has_value()) << refitted.error().message();
+            EXPECT_EQ(refitted->n(), 5U);
+            EXPECT_EQ(loaded->n(), 4U);
+            EXPECT_EQ(refitted->optimizer_kind(), cxxgpr::persist::PersistOptimizerKind::Lbfgs);
+
+            const auto dir2 = tmp.path / "v2";
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*refitted, dir2).has_value());
+            const auto reloaded = cxxgpr::persist::LoadedGpr::load(dir2);
+            ASSERT_TRUE(reloaded.has_value()) << reloaded.error().message();
+            EXPECT_EQ(reloaded->n(), 5U);
+            const auto restored_opt = reloaded->restore_optimizer<cxxgpr::optimizer::Lbfgs>();
+            ASSERT_TRUE(restored_opt.has_value());
+            EXPECT_EQ(*restored_opt, opt);
+        }
+
+        // Custom optimizer lazy resolution: load succeeds without registry, refit requires registered factory.
+        {
+            const auto fit =
+                cxxgpr::Gpr<PersistableCustomOptimizer>(spec, PersistableCustomOptimizer{.step_budget = 9U})
+                    .factor(x1, 4U, 1U, y1);
+            ASSERT_TRUE(fit.has_value());
+            const auto dir = tmp.path / "custom_refit";
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*fit, dir).has_value());
+
+            const auto loaded = cxxgpr::persist::LoadedGpr::load(dir);
+            ASSERT_TRUE(loaded.has_value());
+
+            const auto missing = loaded->refit(x2, 5U, 1U, y2);
+            ASSERT_FALSE(missing.has_value());
+            EXPECT_EQ(missing.error().code(), cxxgpr::GprErrorCode::PersistFailed);
+            EXPECT_EQ(missing.error().persist_error_kind(), cxxgpr::PersistErrorKind::UnregisteredId);
+
+            cxxgpr::persist::PersistRegistry reg;
+            bool called = false;
+            ASSERT_TRUE(
+                reg.register_optimizer(
+                       "test.custom_opt",
+                       [&called](std::string_view state_json)
+                           -> std::expected<cxxgpr::persist::CustomOptimizerHandle, cxxgpr::GprError>
+            {
+                if (state_json != R"({"step_budget":9})")
+                {
+                    return std::unexpected(
+                        cxxgpr::GprError::persist_failed(
+                            cxxgpr::PersistErrorKind::Config, "unexpected custom optimizer state"
+                        )
+                    );
+                }
+                return cxxgpr::persist::CustomOptimizerHandle{
+                    .optimize = [&called](
+                                    cxxgpr::optimizer::TwiceDifferentiable& /*obj*/, std::span<const double> init
+                                ) -> std::expected<cxxgpr::optimizer::OptimizerResult, cxxgpr::GprError>
+                {
+                    called = true;
+                    return cxxgpr::optimizer::OptimizerResult{
+                        .params = std::vector<double>(init.begin(), init.end()),
+                        .value = 0.0,
+                        .iterations = 1U,
+                        .converged = true
+                    };
+                },
+                };
+            }
+                ).has_value()
+            );
+
+            const auto refitted = loaded->refit(x2, 5U, 1U, y2, reg);
+            ASSERT_TRUE(refitted.has_value()) << refitted.error().message();
+            EXPECT_TRUE(called);
+            EXPECT_EQ(refitted->n(), 5U);
+            EXPECT_EQ(refitted->custom_optimizer_persist_id(), "test.custom_opt");
+        }
+    }
+
 }  // namespace
