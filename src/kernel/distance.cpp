@@ -2771,20 +2771,20 @@ namespace cxxgpr
         struct ScalarSquareView
         {
             /// @brief Contiguous dense matrix view matching storage scalar `T`.
-            MatrixRef<T> dense{};
+            MatrixRef<T> dense;
             /// @brief Packed lower-triangular scalar distance buffer matching storage scalar `T`.
-            std::span<const T> packed{};
+            std::span<const T> packed;
             /// @brief Borrowed double matrix view narrowed on the fly when `T` is float.
-            MatrixRef<double> f64{};
+            MatrixRef<double> f64;
         };
 
         /// @brief Non-owning view descriptor for one scalar slot of a rectangular cross distance store.
         struct ScalarCrossView
         {
             /// @brief Contiguous dense matrix view matching storage scalar `T`.
-            MatrixRef<T> view{};
+            MatrixRef<T> view;
             /// @brief Borrowed double matrix view narrowed on the fly when `T` is float.
-            MatrixRef<double> f64{};
+            MatrixRef<double> f64;
         };
 
         /// @brief Resolves one scalar slot of a square store as dense, packed lower span, or borrowed double view.
@@ -2798,18 +2798,22 @@ namespace cxxgpr
             const auto& impl = *store.impl_;
             if (slot_at < impl.scalar_borrowed.size() && impl.scalar_borrowed[slot_at].data() != nullptr)
             {
-                return ScalarSquareView{.dense = impl.scalar_borrowed[slot_at]};
+                return ScalarSquareView{.dense = impl.scalar_borrowed[slot_at], .packed = {}, .f64 = {}};
             }
             if (slot_at < impl.scalar_borrowed_f64.size() && impl.scalar_borrowed_f64[slot_at].data() != nullptr)
             {
-                return ScalarSquareView{.f64 = impl.scalar_borrowed_f64[slot_at]};
+                return ScalarSquareView{.dense = {}, .packed = {}, .f64 = impl.scalar_borrowed_f64[slot_at]};
             }
             if (slot_at < impl.scalar_is_packed.size() && impl.scalar_is_packed[slot_at] != 0U)
             {
-                return ScalarSquareView{.packed = std::span<const T>(impl.scalar_tables[slot_at])};
+                return ScalarSquareView{
+                    .dense = {}, .packed = std::span<const T>(impl.scalar_tables[slot_at]), .f64 = {}
+                };
             }
             return ScalarSquareView{
-                .dense = MatrixRef<T>(impl.scalar_tables[slot_at].data(), store.rows(), store.cols())
+                .dense = MatrixRef<T>(impl.scalar_tables[slot_at].data(), store.rows(), store.cols()),
+                .packed = {},
+                .f64 = {}
             };
         }
 
@@ -2825,14 +2829,14 @@ namespace cxxgpr
             const auto& impl = *store.impl_;
             if (slot_at < impl.scalar_borrowed.size() && impl.scalar_borrowed[slot_at].data() != nullptr)
             {
-                return ScalarCrossView{.view = impl.scalar_borrowed[slot_at]};
+                return ScalarCrossView{.view = impl.scalar_borrowed[slot_at], .f64 = {}};
             }
             if (slot_at < impl.scalar_borrowed_f64.size() && impl.scalar_borrowed_f64[slot_at].data() != nullptr)
             {
-                return ScalarCrossView{.f64 = impl.scalar_borrowed_f64[slot_at]};
+                return ScalarCrossView{.view = {}, .f64 = impl.scalar_borrowed_f64[slot_at]};
             }
             return ScalarCrossView{
-                .view = MatrixRef<T>(impl.scalar_tables[slot_at].data(), store.rows(), store.cols())
+                .view = MatrixRef<T>(impl.scalar_tables[slot_at].data(), store.rows(), store.cols()), .f64 = {}
             };
         }
 

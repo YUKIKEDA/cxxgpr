@@ -385,11 +385,11 @@ namespace cxxgpr::detail
         template <KernelScalarConcept T> struct SquareDistView
         {
             /// @brief Dense column-major square view when `packed` and `dense_f64` are empty.
-            MatrixRef<T> dense{};
+            MatrixRef<T> dense;
             /// @brief Packed lower-triangular scalar span when non-empty.
-            std::span<const T> packed{};
+            std::span<const T> packed;
             /// @brief Borrowed double column-major square view narrowed on the fly when non-empty.
-            MatrixRef<double> dense_f64{};
+            MatrixRef<double> dense_f64;
             /// @brief Square matrix order `n`.
             std::size_t n{0U};
 
@@ -1055,7 +1055,7 @@ namespace cxxgpr::detail
         void write_square_dist(MatrixRef<T> dist, MatrixMut<T> out, Triangle uplo, ElemFn&& elem_fn)
         {
             write_square_dist(
-                SquareDistView<T>{.dense = dist, .packed = {}, .n = dist.rows()}, out, uplo,
+                SquareDistView<T>{.dense = dist, .packed = {}, .dense_f64 = {}, .n = dist.rows()}, out, uplo,
                 std::forward<ElemFn>(elem_fn)
             );
         }
@@ -1371,7 +1371,8 @@ namespace cxxgpr::detail
                     return v;
                 }
                 return eval_leaf_dist_view(
-                    leaf, SquareDistView<T>{.dense_f64 = dist_f64, .n = dist_f64.rows()}, out, uplo, exp_mode
+                    leaf, SquareDistView<T>{.dense = {}, .packed = {}, .dense_f64 = dist_f64, .n = dist_f64.rows()},
+                    out, uplo, exp_mode
                 );
             }
             if (auto v = validate_square_dist(dist, out, uplo, validate_entries); !v.has_value())
@@ -1379,7 +1380,8 @@ namespace cxxgpr::detail
                 return v;
             }
             return eval_leaf_dist_view(
-                leaf, SquareDistView<T>{.dense = dist, .packed = {}, .n = dist.rows()}, out, uplo, exp_mode
+                leaf, SquareDistView<T>{.dense = dist, .packed = {}, .dense_f64 = {}, .n = dist.rows()}, out, uplo,
+                exp_mode
             );
         }
 
@@ -1409,7 +1411,8 @@ namespace cxxgpr::detail
                 return v;
             }
             return eval_leaf_dist_view(
-                leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .n = n}, out, uplo, exp_mode
+                leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .dense_f64 = {}, .n = n}, out, uplo,
+                exp_mode
             );
         }
 
@@ -2759,7 +2762,8 @@ namespace cxxgpr::detail
                 return v;
             }
             return leaf_grad_dist_view(
-                leaf, SquareDistView<T>{.dense_f64 = dist_f64, .n = dist_f64.rows()}, d_k, param_idx, uplo, exp_mode
+                leaf, SquareDistView<T>{.dense = {}, .packed = {}, .dense_f64 = dist_f64, .n = dist_f64.rows()}, d_k,
+                param_idx, uplo, exp_mode
             );
         }
         if (auto v = validate_square_dist(dist, d_k, uplo); !v.has_value())
@@ -2767,7 +2771,8 @@ namespace cxxgpr::detail
             return v;
         }
         return leaf_grad_dist_view(
-            leaf, SquareDistView<T>{.dense = dist, .packed = {}, .n = dist.rows()}, d_k, param_idx, uplo, exp_mode
+            leaf, SquareDistView<T>{.dense = dist, .packed = {}, .dense_f64 = {}, .n = dist.rows()}, d_k, param_idx,
+            uplo, exp_mode
         );
     }
 
@@ -2797,7 +2802,8 @@ namespace cxxgpr::detail
             return v;
         }
         return leaf_grad_dist_view(
-            leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .n = n}, d_k, param_idx, uplo, exp_mode
+            leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .dense_f64 = {}, .n = n}, d_k, param_idx, uplo,
+            exp_mode
         );
     }
 
@@ -3173,7 +3179,8 @@ namespace cxxgpr::detail
                 return v;
             }
             return leaf_hess_dist_view(
-                leaf, SquareDistView<T>{.dense_f64 = dist_f64, .n = dist_f64.rows()}, d2_k, i, j, uplo, exp_mode
+                leaf, SquareDistView<T>{.dense = {}, .packed = {}, .dense_f64 = dist_f64, .n = dist_f64.rows()}, d2_k,
+                i, j, uplo, exp_mode
             );
         }
         if (auto v = validate_square_dist(dist, d2_k, uplo); !v.has_value())
@@ -3181,7 +3188,8 @@ namespace cxxgpr::detail
             return v;
         }
         return leaf_hess_dist_view(
-            leaf, SquareDistView<T>{.dense = dist, .packed = {}, .n = dist.rows()}, d2_k, i, j, uplo, exp_mode
+            leaf, SquareDistView<T>{.dense = dist, .packed = {}, .dense_f64 = {}, .n = dist.rows()}, d2_k, i, j, uplo,
+            exp_mode
         );
     }
 
@@ -3213,7 +3221,8 @@ namespace cxxgpr::detail
             return v;
         }
         return leaf_hess_dist_view(
-            leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .n = n}, d2_k, i, j, uplo, exp_mode
+            leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .dense_f64 = {}, .n = n}, d2_k, i, j, uplo,
+            exp_mode
         );
     }
 
@@ -3638,11 +3647,11 @@ namespace cxxgpr::detail
         template <KernelScalarConcept T> struct ArdSquareView
         {
             /// @brief Packed lower-triangular `(dx_d)^2` buffer when non-empty.
-            std::span<const T> packed{};
+            std::span<const T> packed;
             /// @brief Borrowed per-dimension column-major `(n, n)` views when non-empty.
-            std::span<const MatrixRef<T>> borrowed{};
+            std::span<const MatrixRef<T>> borrowed;
             /// @brief Borrowed double per-dimension `(n, n)` views narrowed on the fly when non-empty.
-            std::span<const MatrixRef<double>> borrowed_f64{};
+            std::span<const MatrixRef<double>> borrowed_f64;
             /// @brief Square matrix order `n`.
             std::size_t n{0U};
             /// @brief Lower-triangle entry count per dimension `n * (n + 1) / 2`.
@@ -5077,7 +5086,9 @@ namespace cxxgpr::detail
         }
         if (std::holds_alternative<RbfArdKernel>(leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For RBF-ARD: dk/d(log ell_p) = (dx_p^2 / ell_p^2) * exp'(-0.5 * s^2).
             return with_ard_inv_ell2<T>(
                 ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
@@ -5097,7 +5108,9 @@ namespace cxxgpr::detail
         }
         if (const auto* mat = std::get_if<MaternArdKernel>(&leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For Matern-ARD: dk/d(log ell_p) = g1(u) * (2*nu * dx_p^2 / ell_p^2) / u^2, with limit 0 at u <= 0.
             const T c = matern_scale_sq<T>(mat->nu());
             const MaternNu nu = mat->nu();
@@ -5124,7 +5137,9 @@ namespace cxxgpr::detail
         }
         if (const auto* rq = std::get_if<RationalQuadraticArdKernel>(&leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For RQ-ARD: indices < ls.size() differentiate wrt log(ell_p); index == ls.size() differentiates alpha.
             const T alpha = static_cast<T>(rq->alpha());
             const std::size_t alpha_idx = ls.size();
@@ -5207,7 +5222,9 @@ namespace cxxgpr::detail
         }
         if (std::holds_alternative<RbfArdKernel>(leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For RBF-ARD: s_i^2 * s_j^2 * d2 - 2 * delta_ij * s_i^2 * d1.
             return with_ard_inv_ell2<T>(
                 ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
@@ -5234,7 +5251,9 @@ namespace cxxgpr::detail
         }
         if (const auto* mat = std::get_if<MaternArdKernel>(&leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For Matern-ARD: ard_cross * w_i * w_j - 2 * delta_ij * g1 * w_i, returning 0 at u <= 0.
             const T c = matern_scale_sq<T>(mat->nu());
             const MaternNu nu = mat->nu();
@@ -5269,7 +5288,9 @@ namespace cxxgpr::detail
         }
         if (const auto* rq = std::get_if<RationalQuadraticArdKernel>(&leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For RQ-ARD: evaluate (alpha, alpha), mixed (alpha, ell_k), and (ell_i, ell_j) blocks.
             const T alpha = static_cast<T>(rq->alpha());
             const std::size_t alpha_idx = ls.size();
@@ -6416,11 +6437,11 @@ namespace cxxgpr::detail
         template <KernelScalarConcept T> struct SquareDistRfpSource
         {
             /// @brief Non-empty dense view when reading from a square storage-precision matrix.
-            MatrixRef<T> dense{};
+            MatrixRef<T> dense;
             /// @brief Packed column-major lower-triangle span when @ref dense and @ref dense_f64 are empty.
-            std::span<const T> packed{};
+            std::span<const T> packed;
             /// @brief Borrowed double square matrix narrowed on the fly when non-empty.
-            MatrixRef<double> dense_f64{};
+            MatrixRef<double> dense_f64;
             /// @brief Square matrix order n.
             std::size_t n = 0;
 
@@ -6924,7 +6945,8 @@ namespace cxxgpr::detail
                 return v;
             }
             return eval_leaf_dist_source_rfp(
-                leaf, SquareDistRfpSource<T>{.dense_f64 = dist_f64, .n = dist_f64.rows()}, out, exp_mode
+                leaf, SquareDistRfpSource<T>{.dense = {}, .packed = {}, .dense_f64 = dist_f64, .n = dist_f64.rows()},
+                out, exp_mode
             );
         }
         if (auto v = validate_rfp_dist(dist, out, validate_entries); !v.has_value())
@@ -6932,7 +6954,7 @@ namespace cxxgpr::detail
             return v;
         }
         return eval_leaf_dist_source_rfp(
-            leaf, SquareDistRfpSource<T>{.dense = dist, .packed = {}, .n = dist.rows()}, out, exp_mode
+            leaf, SquareDistRfpSource<T>{.dense = dist, .packed = {}, .dense_f64 = {}, .n = dist.rows()}, out, exp_mode
         );
     }
 
@@ -6960,7 +6982,7 @@ namespace cxxgpr::detail
             return v;
         }
         return eval_leaf_dist_source_rfp(
-            leaf, SquareDistRfpSource<T>{.dense = {}, .packed = packed_lower, .n = n}, out, exp_mode
+            leaf, SquareDistRfpSource<T>{.dense = {}, .packed = packed_lower, .dense_f64 = {}, .n = n}, out, exp_mode
         );
     }
 
