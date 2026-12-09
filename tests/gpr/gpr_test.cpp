@@ -2512,6 +2512,13 @@ namespace
         const auto overflow = model.estimate_fit_memory(max_sz, 2U);
         ASSERT_FALSE(overflow.has_value());
         EXPECT_EQ(overflow.error().code(), cxxgpr::GprErrorCode::SizeOverflow);
+
+        // Boundary n where f32 train_phase_bytes fits in size_t, while MixedPrecision refinement/fallback overflows.
+        constexpr std::size_t boundary_n = 1518500249ULL;
+        const cxxgpr::Gpr<cxxgpr::optimizer::Lbfgs, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>> mp_model(kernel);
+        const auto mp_overflow = mp_model.estimate_factor_memory(boundary_n, 1U);
+        ASSERT_FALSE(mp_overflow.has_value());
+        EXPECT_EQ(mp_overflow.error().code(), cxxgpr::GprErrorCode::SizeOverflow);
     }
 
     /// @brief Verifies Gpr memory estimates reflect precision, optimizer, and speed/memory policies.
