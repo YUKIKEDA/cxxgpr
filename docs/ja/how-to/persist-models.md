@@ -82,6 +82,12 @@ save() (refactorized on load): has_factor = false, max |mean difference| = 0
 | `jitter` | 復元された `JitterPolicy` |
 | `kernel_exp` | `KernelExp` のモード |
 | `distance_cache_policy` | `DistanceCachePolicy` |
+| `has_optimizer`、`optimizer_kind`、`optimizer_config_json` | 保存された最適化器の有無、種類、ログ・監査用の JSON 表現 |
+| `custom_optimizer_persist_id`、`custom_optimizer_state_json` | 自作最適化器の識別子と状態文字列 |
+| `restore_optimizer<O>`、`into_fitted_saved<O, P>` | 保存された組込み最適化器の復元、およびその最適化器での型付き復元 |
+| `refit`、`save` / `save_with_factor(LoadedGpr)` | 保存された精度・最適化器のまま型消去で再学習し、そのまま再保存する |
+
+`optimizer_kind()` は `PersistOptimizerKind`（`Lbfgs`、`NelderMead`、`TrustRegion`、`FastSimulatedAnnealing`、`Fixed`、または `PersistOptimizerKind::Custom`）を返します。自作の最適化器を永続化したい場合は `PersistableOptimizerConcept`（`persist_id()` と `persist_state_json()`）を満たすように実装してください。`PersistableOptimizerConcept` を満たさない自作最適化器で学習したモデルの保存は、ディスクに書き込む前に `PersistErrorKind::NotPersistable` で失敗します。自作最適化器で保存されたチェックポイントを `refit()` で再学習する場合は、`PersistRegistry::register_optimizer` に `CustomOptimizerFactory` を登録します（内部で `PersistRegistry::create_optimizer` が呼ばれ、`optimize`、`uses_change_indices`、`value_only` を持つ `CustomOptimizerHandle` を返します）。
 
 ### 読み込んだモデルで予測する
 

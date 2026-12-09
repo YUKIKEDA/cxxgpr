@@ -344,6 +344,10 @@ namespace cxxgpr::persist
         bool has_mmap_factor{false};
         /// @brief Accepted diagonal jitter reported by the checkpoint.
         double factor_jitter{0.0};
+        /// @brief Optional optimizer configuration restored from config.json.
+        std::optional<detail::OptimizerVariant> optimizer;
+        /// @brief Compact JSON text of the persisted optimizer section for inspection/logging.
+        std::optional<std::string> optimizer_config_json;
     };
 
     namespace
@@ -734,7 +738,9 @@ namespace cxxgpr::persist
             .kind = cfg->precision_kind,
             .has_factor = cfg->has_factor,
             .has_mmap_factor = has_mmap_factor,
-            .factor_jitter = cfg->factor_jitter
+            .factor_jitter = cfg->factor_jitter,
+            .optimizer = std::move(cfg->optimizer),
+            .optimizer_config_json = std::move(cfg->optimizer_config_json),
         });
         return LoadedDistanceGpr(std::move(impl));
     }
@@ -867,6 +873,381 @@ namespace cxxgpr::persist
     template <DistanceModeConcept C> KernelExp LoadedDistanceGpr<C>::kernel_exp() const
     {
         return std::visit([](const auto& m) { return detail::DistanceModelAccess::kernel_exp(m); }, impl_->model);
+    }
+
+    /// @brief Returns true if the checkpoint recorded an optimizer configuration in config.json.
+    /// @tparam C Distance mode.
+    /// @return True when an optimizer section was present.
+    template <DistanceModeConcept C> bool LoadedDistanceGpr<C>::has_optimizer() const noexcept
+    {
+        return impl_->optimizer.has_value();
+    }
+
+    /// @brief Returns the persisted optimizer kind when present in config.json.
+    /// @tparam C Distance mode.
+    /// @return PersistOptimizerKind tag, or std::nullopt when absent.
+    template <DistanceModeConcept C>
+    std::optional<PersistOptimizerKind> LoadedDistanceGpr<C>::optimizer_kind() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        return detail::optimizer_kind_of(*impl_->optimizer);
+    }
+
+    /// @brief Returns the compact JSON serialization of the persisted optimizer section.
+    /// @tparam C Distance mode.
+    /// @return JSON text view, or std::nullopt when absent.
+    template <DistanceModeConcept C>
+    std::optional<std::string_view> LoadedDistanceGpr<C>::optimizer_config_json() const noexcept
+    {
+        if (!impl_->optimizer_config_json.has_value())
+        {
+            return std::nullopt;
+        }
+        return std::string_view(*impl_->optimizer_config_json);
+    }
+
+    /// @brief Returns the persist_id of a persisted custom optimizer.
+    /// @tparam C Distance mode.
+    /// @return Identifier view when custom, or std::nullopt otherwise.
+    template <DistanceModeConcept C>
+    std::optional<std::string_view> LoadedDistanceGpr<C>::custom_optimizer_persist_id() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto* custom = std::get_if<detail::CustomOptimizerDesc>(&*impl_->optimizer);
+        if (custom == nullptr)
+        {
+            return std::nullopt;
+        }
+        return std::string_view(custom->persist_id);
+    }
+
+    /// @brief Returns the serialized state string of a persisted custom optimizer.
+    /// @tparam C Distance mode.
+    /// @return State string view when custom, or std::nullopt otherwise.
+    template <DistanceModeConcept C>
+    std::optional<std::string_view> LoadedDistanceGpr<C>::custom_optimizer_state_json() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto* custom = std::get_if<detail::CustomOptimizerDesc>(&*impl_->optimizer);
+        if (custom == nullptr)
+        {
+            return std::nullopt;
+        }
+        return std::string_view(custom->state_json);
+    }
+
+    /// @brief Returns a pointer to the persisted optimizer descriptor, or nullptr when absent.
+    /// @tparam C Distance mode.
+    /// @return Non-owning pointer to OptimizerVariant or nullptr.
+    template <DistanceModeConcept C>
+    const detail::OptimizerVariant* LoadedDistanceGpr<C>::saved_optimizer() const noexcept
+    {
+        return impl_->optimizer.has_value() ? &*impl_->optimizer : nullptr;
+    }
+
+    namespace
+    {
+
+        /// @brief Resolves a persisted OptimizerVariant into a runnable CustomOptimizerHandle for distance refit.
+        /// @param[in] opt Persisted optimizer descriptor.
+        /// @param[in] registry Registry consulted when opt holds CustomOptimizerDesc.
+        /// @return Pair of (CustomOptimizerHandle, should_optimize) or GprError.
+        [[nodiscard]] std::expected<std::pair<CustomOptimizerHandle, bool>, GprError> resolve_distance_optimizer(
+            const detail::OptimizerVariant& opt, const PersistRegistry& registry
+        )
+        {
+            return std::visit(
+                [&registry](const auto& o) -> std::expected<std::pair<CustomOptimizerHandle, bool>, GprError>
+            {
+                using T = std::decay_t<decltype(o)>;
+                if constexpr (std::same_as<T, detail::CustomOptimizerDesc>)
+                {
+                    auto handle = registry.create_optimizer(o.persist_id, o.state_json);
+                    if (!handle.has_value())
+                    {
+                        return std::unexpected(std::move(handle).error());
+                    }
+                    if (!handle->optimize)
+                    {
+                        return std::unexpected(
+                            GprError::persist_failed(
+                                PersistErrorKind::Config, "custom optimizer factory returned empty optimize callback"
+                            )
+                        );
+                    }
+                    return std::pair<CustomOptimizerHandle, bool>{std::move(*handle), true};
+                }
+                else
+                {
+                    const bool should_opt = !std::same_as<T, optimizer::Fixed>;
+                    CustomOptimizerHandle h{
+                        .optimize = [o](optimizer::TwiceDifferentiable& obj, std::span<const double> init)
+                    { return cxxgpr::detail::invoke_optimizer(o, obj, init); },
+                        .uses_change_indices = optimizer_uses_change_indices_v<T>,
+                        .value_only = std::same_as<T, optimizer::NelderMead>
+                            || std::same_as<T, optimizer::FastSimulatedAnnealing>,
+                    };
+                    return std::pair<CustomOptimizerHandle, bool>{std::move(h), should_opt};
+                }
+            }, opt
+            );
+        }
+
+        /// @brief Extracts the precision policy type from a FittedDistanceGpr instantiation.
+        /// @tparam T FittedDistanceGpr instantiation.
+        template <typename T> struct precision_policy_of;
+
+        /// @brief Partial specialization extracting P from FittedDistanceGpr<O, P, C>.
+        /// @tparam O Optimizer type.
+        /// @tparam P Precision policy type.
+        /// @tparam C Distance mode type.
+        template <typename O, typename P, typename C> struct precision_policy_of<FittedDistanceGpr<O, P, C>>
+        {
+            /// @brief Extracted precision policy type.
+            using type = P;
+        };
+
+        /// @brief Refits a LoadedDistanceGpr<C> for its active precision variant using a resolved optimizer handle.
+        /// @tparam C Distance mode.
+        /// @tparam ImplT LoadedDistanceGpr<C>::Impl type.
+        /// @param[in] src Source LoadedDistanceGpr<C>::Impl.
+        /// @param[in] train Square training distance tables.
+        /// @param[in] x Optional training coordinates (populated for WithPoints).
+        /// @param[in] y New training targets.
+        /// @param[in] registry Registry for custom optimizers.
+        /// @return Fresh LoadedDistanceGpr<C>::Impl on success, or GprError.
+        template <DistanceModeConcept C, typename ImplT>
+        [[nodiscard]] std::expected<std::unique_ptr<ImplT>, GprError> refit_distance_impl(
+            const ImplT& src,
+            const DistanceSource& train,
+            std::optional<cxxgpr::detail::PointMatrixRef> x,
+            std::span<const double> y,
+            const PersistRegistry& registry
+        )
+        {
+            if (!src.optimizer.has_value())
+            {
+                return std::unexpected(
+                    GprError::persist_failed(
+                        PersistErrorKind::Config, "checkpoint does not contain a persisted optimizer configuration"
+                    )
+                );
+            }
+            auto resolved = resolve_distance_optimizer(*src.optimizer, registry);
+            if (!resolved.has_value())
+            {
+                return std::unexpected(std::move(resolved).error());
+            }
+            auto& [handle, should_opt] = *resolved;
+            auto cb = [](void* ctx, optimizer::TwiceDifferentiable& obj,
+                          std::span<const double> init) -> std::expected<optimizer::OptimizerResult, GprError>
+            {
+                return (*static_cast<CustomOptimizerHandle*>(ctx)).optimize(obj, init);
+            };
+
+            return std::visit(
+                [&](const auto& m) -> std::expected<std::unique_ptr<ImplT>, GprError>
+            {
+                using ModelT = std::decay_t<decltype(m)>;
+                using P = typename precision_policy_of<ModelT>::type;
+                using Storage = typename P::Storage;
+                const auto& old_payload = *detail::DistanceModelAccess::payload(m);
+                const cxxgpr::detail::DistanceTrainConfig<C> train_cfg{
+                    .kernel = old_payload.kernel,
+                    .likelihood = old_payload.likelihood,
+                    .jitter = detail::DistanceModelAccess::jitter(m),
+                    .input_transform = detail::DistanceModelAccess::unfitted_input(m),
+                    .target_transform = detail::DistanceModelAccess::unfitted_target(m),
+                    .kernel_exp = detail::DistanceModelAccess::kernel_exp(m),
+                    .retain_distances = true,
+                    .optimize = should_opt,
+                    .use_change_indices = handle.uses_change_indices,
+                    .value_only = !should_opt || handle.value_only,
+                };
+                auto payload = cxxgpr::detail::train_distance_payload<P, C>(
+                    train_cfg, cxxgpr::detail::DistanceTableRef<Storage>(&train), x, cxxgpr::detail::TargetSpanRef(y),
+                    +cb, &handle
+                );
+                if (!payload.has_value())
+                {
+                    return std::unexpected(std::move(payload).error());
+                }
+                const std::size_t new_n = payload->n_train;
+                const std::size_t new_d = payload->n_features;
+                const double new_jitter = payload->factor_jitter;
+                auto fitted = detail::DistanceModelAccess::make<optimizer::Lbfgs, P, C>(
+                    std::make_shared<const cxxgpr::detail::DistanceFittedPayload<P, C>>(std::move(*payload)),
+                    optimizer::Lbfgs{}, detail::DistanceModelAccess::jitter(m),
+                    detail::DistanceModelAccess::unfitted_input(m).clone(),
+                    detail::DistanceModelAccess::unfitted_target(m).clone(), detail::DistanceModelAccess::kernel_exp(m)
+                );
+                return std::make_unique<ImplT>(ImplT{
+                    .model = typename ImplT::Model(std::move(fitted)),
+                    .n = new_n,
+                    .d = new_d,
+                    .kind = src.kind,
+                    .has_factor = true,
+                    .has_mmap_factor = false,
+                    .factor_jitter = new_jitter,
+                    .optimizer = src.optimizer,
+                    .optimizer_config_json = src.optimizer_config_json,
+                });
+            }, src.model
+            );
+        }
+
+        /// @brief Saves a LoadedDistanceGpr<C> with or without its factor tensors.
+        /// @tparam C Distance mode.
+        /// @tparam ImplT LoadedDistanceGpr<C>::Impl type.
+        /// @param[in] impl LoadedDistanceGpr<C>::Impl to persist.
+        /// @param[in] dir Destination directory.
+        /// @param[in] registry Extension registry.
+        /// @param[in] with_factor Whether to write L and alpha tensors.
+        /// @return Empty expected on success, or GprError.
+        template <DistanceModeConcept C, typename ImplT>
+        [[nodiscard]] std::expected<void, GprError> save_loaded_distance_impl(
+            const ImplT& impl, const std::filesystem::path& dir, const PersistRegistry& registry, bool with_factor
+        )
+        {
+            return std::visit(
+                [&](const auto& m) -> std::expected<void, GprError>
+            {
+                using ModelT = std::decay_t<decltype(m)>;
+                using P = typename precision_policy_of<ModelT>::type;
+                const auto& payload = *detail::DistanceModelAccess::payload(m);
+                std::span<const double> l_f64;
+                std::span<const float> l_f32;
+                std::span<const double> alpha_f64;
+                std::span<const float> alpha_f32;
+                if (with_factor)
+                {
+                    if constexpr (std::same_as<typename P::Storage, double>)
+                    {
+                        l_f64 = payload.l_factor.view();
+                    }
+                    else if (m.uses_f64_factor())
+                    {
+                        l_f64 = payload.l_factor_f64.view();
+                    }
+                    else
+                    {
+                        l_f32 = payload.l_factor.view();
+                    }
+                    if constexpr (std::same_as<typename P::Refine, double>)
+                    {
+                        alpha_f64 = payload.alpha;
+                    }
+                    else
+                    {
+                        alpha_f32 = payload.alpha;
+                    }
+                }
+                const detail::DistanceSaveInput input{
+                    .n_train = payload.n_train,
+                    .n_features = payload.n_features,
+                    .has_factor = with_factor,
+                    .precision_kind = P::persist_kind(),
+                    .kernel_exp = detail::DistanceModelAccess::kernel_exp(m),
+                    .factor_jitter = payload.factor_jitter,
+                    .kernel = &payload.kernel,
+                    .store = payload.store.get(),
+                    .likelihood = payload.likelihood,
+                    .jitter = detail::DistanceModelAccess::jitter(m),
+                    .unfitted_input = detail::DistanceModelAccess::unfitted_input(m),
+                    .fitted_input = payload.input_transform.get(),
+                    .unfitted_target = detail::DistanceModelAccess::unfitted_target(m),
+                    .fitted_target = *payload.target_transform,
+                    .x_raw = payload.x_raw,
+                    .y_raw = payload.y_raw,
+                    .l_f64 = l_f64,
+                    .l_f32 = l_f32,
+                    .alpha_f64 = alpha_f64,
+                    .alpha_f32 = alpha_f32,
+                    .optimizer = impl.optimizer.has_value() ? &*impl.optimizer : nullptr,
+                };
+                return detail::save_distance_model_impl(input, dir, registry);
+            }, impl.model
+            );
+        }
+
+    }  // namespace
+
+    /// @brief Refits a DistanceOnly LoadedDistanceGpr using its persisted optimizer.
+    /// @tparam C Distance mode (DistanceOnly).
+    /// @param[in] train New training distance tables.
+    /// @param[in] y New training targets.
+    /// @param[in] registry Registry for custom optimizers.
+    /// @return Newly fitted LoadedDistanceGpr, or GprError leaving *this unchanged.
+    template <DistanceModeConcept C>
+    std::expected<LoadedDistanceGpr<C>, GprError> LoadedDistanceGpr<C>::refit(
+        const DistanceSource& train, std::span<const double> y, const PersistRegistry& registry
+    ) const
+        requires std::same_as<C, DistanceOnly>
+    {
+        auto next = refit_distance_impl<C>(*impl_, train, std::nullopt, y, registry);
+        if (!next.has_value())
+        {
+            return std::unexpected(std::move(next).error());
+        }
+        return LoadedDistanceGpr<C>(std::move(*next));
+    }
+
+    /// @brief Refits a WithPoints LoadedDistanceGpr using its persisted optimizer.
+    /// @tparam C Distance mode (WithPoints).
+    /// @param[in] train New training distance tables.
+    /// @param[in] x New training coordinates.
+    /// @param[in] y New training targets.
+    /// @param[in] registry Registry for custom optimizers.
+    /// @return Newly fitted LoadedDistanceGpr, or GprError leaving *this unchanged.
+    template <DistanceModeConcept C>
+    std::expected<LoadedDistanceGpr<C>, GprError> LoadedDistanceGpr<C>::refit(
+        const DistanceSource& train, MatrixRef<double> x, std::span<const double> y, const PersistRegistry& registry
+    ) const
+        requires std::same_as<C, WithPoints>
+    {
+        auto next = refit_distance_impl<C>(*impl_, train, cxxgpr::detail::PointMatrixRef(x), y, registry);
+        if (!next.has_value())
+        {
+            return std::unexpected(std::move(next).error());
+        }
+        return LoadedDistanceGpr<C>(std::move(*next));
+    }
+
+    /// @brief Saves a type-erased LoadedDistanceGpr without its factor.
+    /// @tparam C Distance mode.
+    /// @param[in] model Loaded or refitted supplied-distance model.
+    /// @param[in] dir Destination directory.
+    /// @param[in] registry Extension registry.
+    /// @return Empty expected on success, or GprError.
+    template <DistanceModeConcept C>
+    std::expected<void, GprError> save(
+        const LoadedDistanceGpr<C>& model, const std::filesystem::path& dir, const PersistRegistry& registry
+    )
+    {
+        return save_loaded_distance_impl<C>(*model.impl_, dir, registry, false);
+    }
+
+    /// @brief Saves a type-erased LoadedDistanceGpr together with its factor and weights.
+    /// @tparam C Distance mode.
+    /// @param[in] model Loaded or refitted supplied-distance model.
+    /// @param[in] dir Destination directory.
+    /// @param[in] registry Extension registry.
+    /// @return Empty expected on success, or GprError.
+    template <DistanceModeConcept C>
+    std::expected<void, GprError> save_with_factor(
+        const LoadedDistanceGpr<C>& model, const std::filesystem::path& dir, const PersistRegistry& registry
+    )
+    {
+        return save_loaded_distance_impl<C>(*model.impl_, dir, registry, true);
     }
 
     /// @brief Predicts the mean and variance at the queries of a DistanceOnly model.
@@ -1106,6 +1487,19 @@ namespace cxxgpr::persist
 
     template class LoadedDistanceGpr<DistanceOnly>;
     template class LoadedDistanceGpr<WithPoints>;
+
+    template std::expected<void, GprError> save<DistanceOnly>(
+        const LoadedDistanceGpr<DistanceOnly>&, const std::filesystem::path&, const PersistRegistry&
+    );
+    template std::expected<void, GprError> save<WithPoints>(
+        const LoadedDistanceGpr<WithPoints>&, const std::filesystem::path&, const PersistRegistry&
+    );
+    template std::expected<void, GprError> save_with_factor<DistanceOnly>(
+        const LoadedDistanceGpr<DistanceOnly>&, const std::filesystem::path&, const PersistRegistry&
+    );
+    template std::expected<void, GprError> save_with_factor<WithPoints>(
+        const LoadedDistanceGpr<WithPoints>&, const std::filesystem::path&, const PersistRegistry&
+    );
 
     template std::shared_ptr<const cxxgpr::detail::DistanceFittedPayload<DoublePrecision, DistanceOnly>>
         LoadedDistanceGpr<DistanceOnly>::fitted_payload<DoublePrecision>() const;

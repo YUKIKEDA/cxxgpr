@@ -1018,6 +1018,17 @@ namespace cxxgpr::persist
         return register_impl(fitted_targets_, std::move(persist_id), std::move(factory));
     }
 
+    /// @brief Registers a custom optimizer factory under persist_id.
+    /// @param[in] persist_id Unique extension identifier outside the reserved prefix.
+    /// @param[in] factory Deserialization callback constructing CustomOptimizerHandle from JSON state.
+    /// @return Empty expected on success, or PersistFailed(InvalidPersistId).
+    std::expected<void, GprError> PersistRegistry::register_optimizer(
+        std::string persist_id, CustomOptimizerFactory factory
+    )
+    {
+        return register_impl(optimizers_, std::move(persist_id), std::move(factory));
+    }
+
     /// @brief Looks up and invokes a registered custom kernel factory by persist_id.
     /// @param[in] persist_id Custom kernel identifier from config.json.
     /// @param[in] state_json Serialized JSON state string passed to the factory.
@@ -1072,6 +1083,17 @@ namespace cxxgpr::persist
         return create_impl(fitted_targets_, persist_id, state_json);
     }
 
+    /// @brief Looks up and invokes a registered custom optimizer factory by persist_id.
+    /// @param[in] persist_id Custom optimizer identifier from config.json.
+    /// @param[in] state_json Serialized JSON state string passed to the factory.
+    /// @return Constructed CustomOptimizerHandle or PersistFailed(UnregisteredId) / factory error.
+    std::expected<CustomOptimizerHandle, GprError> PersistRegistry::create_optimizer(
+        std::string_view persist_id, std::string_view state_json
+    ) const
+    {
+        return create_impl(optimizers_, persist_id, state_json);
+    }
+
     /// @brief Immutable checkpoint implementation shared across LoadedGpr copies.
     /// @details Owns restored configuration, transforms, mapped Safetensors handle, raw training data,
     /// and the single populated precision-typed state optional matching precision_kind.
@@ -1121,6 +1143,10 @@ namespace cxxgpr::persist
         std::optional<LoadedTypedState<MixedPrecision<PromoteStorage>>> mixed_promote_state;
         /// @brief Active typed state when precision_kind == MixedReevaluate.
         std::optional<LoadedTypedState<MixedPrecision<ReevaluateKernel>>> mixed_reeval_state;
+        /// @brief Optional optimizer configuration restored from config.json.
+        std::optional<detail::OptimizerVariant> optimizer;
+        /// @brief Compact JSON text of the persisted optimizer section for inspection/logging.
+        std::optional<std::string> optimizer_config_json;
     };
 
     /// @brief Destroys LoadedGpr out-of-line where LoadedGpr::Impl is complete.
@@ -1243,6 +1269,8 @@ namespace cxxgpr::persist
             .single_state = std::nullopt,
             .mixed_promote_state = std::nullopt,
             .mixed_reeval_state = std::nullopt,
+            .optimizer = std::move(cfg->optimizer),
+            .optimizer_config_json = std::move(cfg->optimizer_config_json),
         });
 
         detail::ParsedConfig cfg_view{
@@ -1264,6 +1292,8 @@ namespace cxxgpr::persist
             .distance_kernel = std::nullopt,
             .distance_with_points = false,
             .save_id = std::nullopt,
+            .optimizer = std::nullopt,
+            .optimizer_config_json = std::nullopt,
         };
 
         // Construct only the precision-typed state matching precision_kind.
@@ -1397,6 +1427,380 @@ namespace cxxgpr::persist
     DistanceCachePolicy LoadedGpr::distance_cache_policy() const noexcept
     {
         return impl_->distance_cache;
+    }
+
+    /// @brief Returns true if the checkpoint recorded an optimizer configuration in config.json.
+    /// @return True when an optimizer section was present.
+    bool LoadedGpr::has_optimizer() const noexcept
+    {
+        return impl_->optimizer.has_value();
+    }
+
+    /// @brief Returns the persisted optimizer kind when present in config.json.
+    /// @return PersistOptimizerKind tag, or std::nullopt when absent.
+    std::optional<PersistOptimizerKind> LoadedGpr::optimizer_kind() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        return detail::optimizer_kind_of(*impl_->optimizer);
+    }
+
+    /// @brief Returns the compact JSON serialization of the persisted optimizer section.
+    /// @return JSON text view, or std::nullopt when absent.
+    std::optional<std::string_view> LoadedGpr::optimizer_config_json() const noexcept
+    {
+        if (!impl_->optimizer_config_json.has_value())
+        {
+            return std::nullopt;
+        }
+        return std::string_view(*impl_->optimizer_config_json);
+    }
+
+    /// @brief Returns the persist_id of a persisted custom optimizer.
+    /// @return Identifier view when custom, or std::nullopt otherwise.
+    std::optional<std::string_view> LoadedGpr::custom_optimizer_persist_id() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto* custom = std::get_if<detail::CustomOptimizerDesc>(&*impl_->optimizer);
+        if (custom == nullptr)
+        {
+            return std::nullopt;
+        }
+        return std::string_view(custom->persist_id);
+    }
+
+    /// @brief Returns the serialized state string of a persisted custom optimizer.
+    /// @return State string view when custom, or std::nullopt otherwise.
+    std::optional<std::string_view> LoadedGpr::custom_optimizer_state_json() const noexcept
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto* custom = std::get_if<detail::CustomOptimizerDesc>(&*impl_->optimizer);
+        if (custom == nullptr)
+        {
+            return std::nullopt;
+        }
+        return std::string_view(custom->state_json);
+    }
+
+    /// @brief Returns a pointer to the persisted optimizer descriptor, or nullptr when absent.
+    /// @return Non-owning pointer to OptimizerVariant or nullptr.
+    const detail::OptimizerVariant* LoadedGpr::saved_optimizer() const noexcept
+    {
+        return impl_->optimizer.has_value() ? &*impl_->optimizer : nullptr;
+    }
+
+    namespace
+    {
+
+        /// @brief Resolves a persisted OptimizerVariant into a runnable CustomOptimizerHandle and optimize flag.
+        /// @param[in] opt Persisted optimizer descriptor.
+        /// @param[in] registry Extension registry consulted only for Custom optimizers.
+        /// @return Pair of (CustomOptimizerHandle, should_optimize) or GprError.
+        [[nodiscard]] std::expected<std::pair<CustomOptimizerHandle, bool>, GprError> resolve_optimizer_handle(
+            const detail::OptimizerVariant& opt, const PersistRegistry& registry
+        )
+        {
+            return std::visit(
+                [&registry](const auto& o) -> std::expected<std::pair<CustomOptimizerHandle, bool>, GprError>
+            {
+                using T = std::decay_t<decltype(o)>;
+                if constexpr (std::same_as<T, detail::CustomOptimizerDesc>)
+                {
+                    auto handle = registry.create_optimizer(o.persist_id, o.state_json);
+                    if (!handle.has_value())
+                    {
+                        return std::unexpected(std::move(handle).error());
+                    }
+                    if (!handle->optimize)
+                    {
+                        return std::unexpected(
+                            GprError::persist_failed(
+                                PersistErrorKind::Config, "custom optimizer factory returned empty optimize callback"
+                            )
+                        );
+                    }
+                    return std::pair<CustomOptimizerHandle, bool>{std::move(*handle), true};
+                }
+                else
+                {
+                    const bool should_opt = !std::same_as<T, optimizer::Fixed>;
+                    CustomOptimizerHandle h{
+                        .optimize = [o](optimizer::TwiceDifferentiable& obj, std::span<const double> init)
+                    { return cxxgpr::detail::invoke_optimizer(o, obj, init); },
+                        .uses_change_indices = optimizer_uses_change_indices_v<T>,
+                        .value_only = std::same_as<T, optimizer::NelderMead>
+                            || std::same_as<T, optimizer::FastSimulatedAnnealing>,
+                    };
+                    return std::pair<CustomOptimizerHandle, bool>{std::move(h), should_opt};
+                }
+            }, opt
+            );
+        }
+
+        /// @brief Builds a LoadedTypedState<P> owning all buffers produced by a fresh FittedPayload<P>.
+        /// @tparam P Precision policy.
+        /// @param[in,out] payload Freshly trained payload whose vectors are moved into the state.
+        /// @return Owned LoadedTypedState<P> with spans bound to its owned vectors.
+        template <PrecisionPolicyConcept P>
+        [[nodiscard]] LoadedTypedState<P> typed_state_from_payload(cxxgpr::detail::FittedPayload<P>& payload)
+        {
+            LoadedTypedState<P> st;
+            st.compiled_kernel = std::move(payload.compiled_kernel);
+            st.compiled_kernel_f64 = std::move(payload.compiled_kernel_f64);
+            st.x_train = std::move(payload.x_train);
+            st.x_train_f64 = std::move(payload.x_train_f64);
+            st.y_transformed = std::move(payload.y_transformed);
+            st.l_owned = std::move(payload.l_factor);
+            st.l_view = std::span<const typename P::Storage>(st.l_owned);
+            st.l_f64_owned = std::move(payload.l_factor_f64);
+            st.l_f64_view = std::span<const double>(st.l_f64_owned);
+            st.alpha_owned = std::move(payload.alpha);
+            st.alpha_view = std::span<const typename P::Refine>(st.alpha_owned);
+            st.neg_log_marginal_likelihood = payload.neg_log_marginal_likelihood;
+            return st;
+        }
+
+        /// @brief Runs type-erased refit for a single precision policy P and populates a fresh LoadedGpr::Impl.
+        /// @tparam P Precision policy matching src.precision_kind.
+        /// @tparam ImplT LoadedGpr::Impl type.
+        /// @param[in] src Source LoadedGpr::Impl.
+        /// @param[in] x New training features.
+        /// @param[in] y New training targets.
+        /// @param[in] handle Resolved optimizer callback and trait flags.
+        /// @param[in] should_optimize False for Fixed optimizer, true otherwise.
+        /// @return Fresh LoadedGpr::Impl on success, or GprError.
+        template <PrecisionPolicyConcept P, typename ImplT>
+        [[nodiscard]] std::expected<std::shared_ptr<const ImplT>, GprError> refit_for_precision(
+            const ImplT& src,
+            MatrixRef<double> x,
+            std::span<const double> y,
+            CustomOptimizerHandle& handle,
+            bool should_optimize
+        )
+        {
+            const cxxgpr::detail::TrainConfig<P> cfg{
+                .kernel_spec = src.kernel_spec,
+                .likelihood = src.likelihood,
+                .jitter = src.jitter,
+                .input_transform = *src.x_unfitted,
+                .target_transform = *src.y_unfitted,
+                .kernel_exp = src.kernel_exp,
+                .fit_policy = FitPolicy{src.distance_cache, CholeskyBuffer::Retain},
+                .optimize = should_optimize,
+                .use_change_indices = handle.uses_change_indices,
+                .value_only = handle.value_only,
+            };
+            auto cb = [](void* ctx, optimizer::TwiceDifferentiable& obj,
+                          std::span<const double> init) -> std::expected<optimizer::OptimizerResult, GprError>
+            {
+                return (*static_cast<CustomOptimizerHandle*>(ctx)).optimize(obj, init);
+            };
+            auto payload = cxxgpr::detail::train_or_factor_payload<P>(cfg, x, y, cb, &handle);
+            if (!payload.has_value())
+            {
+                return std::unexpected(std::move(payload).error());
+            }
+
+            auto next = std::make_shared<ImplT>(ImplT{
+                .n = payload->n_train,
+                .d = payload->n_features,
+                .has_factor = true,
+                .has_mmap_factor = false,
+                .factor_jitter = payload->factor_jitter,
+                .precision_kind = src.precision_kind,
+                .kernel_exp = src.kernel_exp,
+                .distance_cache = src.distance_cache,
+                .kernel_spec = std::move(payload->kernel_spec),
+                .likelihood = payload->likelihood,
+                .jitter = src.jitter,
+                .x_unfitted = src.x_unfitted->clone(),
+                .x_transform = std::move(payload->input_transform),
+                .y_unfitted = src.y_unfitted->clone(),
+                .y_transform = std::move(payload->target_transform),
+                .safetensors = nullptr,
+                .x_raw = std::move(payload->x_raw),
+                .y_raw = std::move(payload->y_raw),
+                .double_state = std::nullopt,
+                .single_state = std::nullopt,
+                .mixed_promote_state = std::nullopt,
+                .mixed_reeval_state = std::nullopt,
+                .optimizer = src.optimizer,
+                .optimizer_config_json = src.optimizer_config_json,
+            });
+            if constexpr (std::same_as<P, DoublePrecision>)
+            {
+                next->double_state = typed_state_from_payload<P>(*payload);
+            }
+            else if constexpr (std::same_as<P, SinglePrecision>)
+            {
+                next->single_state = typed_state_from_payload<P>(*payload);
+            }
+            else if constexpr (std::same_as<P, MixedPrecision<PromoteStorage>>)
+            {
+                next->mixed_promote_state = typed_state_from_payload<P>(*payload);
+            }
+            else
+            {
+                next->mixed_reeval_state = typed_state_from_payload<P>(*payload);
+            }
+            return next;
+        }
+
+        /// @brief Saves a LoadedGpr with or without its factor tensors.
+        /// @tparam ImplT LoadedGpr::Impl type.
+        /// @param[in] impl Immutable LoadedGpr implementation.
+        /// @param[in] dir Target checkpoint directory path.
+        /// @param[in] registry Custom extension registry.
+        /// @param[in] with_factor Whether to persist L and alpha tensors.
+        /// @return Empty expected on success, or GprError.
+        template <typename ImplT>
+        [[nodiscard]] std::expected<void, GprError> save_loaded_impl(
+            const ImplT& impl, const std::filesystem::path& dir, const PersistRegistry& registry, bool with_factor
+        )
+        {
+            std::span<const double> l_f64;
+            std::span<const float> l_f32;
+            std::span<const double> alpha_f64;
+            std::span<const float> alpha_f32;
+            if (with_factor)
+            {
+                auto bind_res = with_typed_state(
+                    impl, [&](const auto& st) -> std::expected<void, GprError>
+                {
+                    using StateT = std::decay_t<decltype(st)>;
+                    if constexpr (std::same_as<typename StateT::Storage, double>)
+                    {
+                        l_f64 = st.l_view;
+                    }
+                    else if (!st.l_f64_view.empty())
+                    {
+                        l_f64 = st.l_f64_view;
+                    }
+                    else
+                    {
+                        l_f32 = st.l_view;
+                    }
+                    if constexpr (std::same_as<typename StateT::Refine, double>)
+                    {
+                        alpha_f64 = st.alpha_view;
+                    }
+                    else
+                    {
+                        alpha_f32 = st.alpha_view;
+                    }
+                    return {};
+                }
+                );
+                if (!bind_res.has_value())
+                {
+                    return std::unexpected(std::move(bind_res).error());
+                }
+            }
+            const detail::SaveInput input{
+                .n_train = impl.n,
+                .n_features = impl.d,
+                .has_factor = with_factor,
+                .precision_kind = impl.precision_kind,
+                .kernel_exp = impl.kernel_exp,
+                .distance_cache = impl.distance_cache,
+                .factor_jitter = impl.factor_jitter,
+                .kernel_spec = impl.kernel_spec,
+                .likelihood = impl.likelihood,
+                .jitter = impl.jitter,
+                .unfitted_input = *impl.x_unfitted,
+                .fitted_input = *impl.x_transform,
+                .unfitted_target = *impl.y_unfitted,
+                .fitted_target = *impl.y_transform,
+                .x_raw = impl.x_raw,
+                .y_raw = impl.y_raw,
+                .l_f64 = l_f64,
+                .l_f32 = l_f32,
+                .alpha_f64 = alpha_f64,
+                .alpha_f32 = alpha_f32,
+                .optimizer = impl.optimizer.has_value() ? &*impl.optimizer : nullptr,
+            };
+            return detail::save_model_impl(input, dir, registry);
+        }
+
+    }  // namespace
+
+    /// @brief Refits this LoadedGpr on new training data using its persisted precision policy and optimizer.
+    /// @param[in] x Column-major training feature matrix (n x d).
+    /// @param[in] y Training target vector (length n).
+    /// @param[in] registry Registry supplying custom optimizer factories when optimizer_kind() == Custom.
+    /// @return Newly fitted LoadedGpr, or GprError leaving *this unchanged.
+    std::expected<LoadedGpr, GprError> LoadedGpr::refit(
+        MatrixRef<double> x, std::span<const double> y, const PersistRegistry& registry
+    ) const
+    {
+        if (!impl_->optimizer.has_value())
+        {
+            return std::unexpected(
+                GprError::persist_failed(
+                    PersistErrorKind::Config, "checkpoint does not contain a persisted optimizer configuration"
+                )
+            );
+        }
+        auto resolved = resolve_optimizer_handle(*impl_->optimizer, registry);
+        if (!resolved.has_value())
+        {
+            return std::unexpected(std::move(resolved).error());
+        }
+        auto& [handle, should_opt] = *resolved;
+        std::expected<std::shared_ptr<const Impl>, GprError> next =
+            std::unexpected(GprError::persist_failed(PersistErrorKind::Config, "invalid precision state in LoadedGpr"));
+        switch (impl_->precision_kind)
+        {
+            case PersistPrecisionKind::Double:
+                next = refit_for_precision<DoublePrecision>(*impl_, x, y, handle, should_opt);
+                break;
+            case PersistPrecisionKind::Single:
+                next = refit_for_precision<SinglePrecision>(*impl_, x, y, handle, should_opt);
+                break;
+            case PersistPrecisionKind::MixedPromote:
+                next = refit_for_precision<MixedPrecision<PromoteStorage>>(*impl_, x, y, handle, should_opt);
+                break;
+            case PersistPrecisionKind::MixedReevaluate:
+                next = refit_for_precision<MixedPrecision<ReevaluateKernel>>(*impl_, x, y, handle, should_opt);
+                break;
+        }
+        if (!next.has_value())
+        {
+            return std::unexpected(std::move(next).error());
+        }
+        return LoadedGpr(std::move(*next));
+    }
+
+    /// @brief Atomically persists a LoadedGpr without factor tensors.
+    /// @param[in] model Loaded or refitted LoadedGpr.
+    /// @param[in] dir Target checkpoint directory path.
+    /// @param[in] registry Custom extension registry.
+    /// @return Empty expected on success, or GprError.
+    std::expected<void, GprError> save(
+        const LoadedGpr& model, const std::filesystem::path& dir, const PersistRegistry& registry
+    )
+    {
+        return save_loaded_impl(*model.impl_, dir, registry, false);
+    }
+
+    /// @brief Atomically persists a LoadedGpr with its factor L and weights alpha.
+    /// @param[in] model Loaded or refitted LoadedGpr.
+    /// @param[in] dir Target checkpoint directory path.
+    /// @param[in] registry Custom extension registry.
+    /// @return Empty expected on success, or GprError.
+    std::expected<void, GprError> save_with_factor(
+        const LoadedGpr& model, const std::filesystem::path& dir, const PersistRegistry& registry
+    )
+    {
+        return save_loaded_impl(*model.impl_, dir, registry, true);
     }
 
     /// @brief Computes double-promoted posterior mean and variance into out.
