@@ -210,6 +210,32 @@ Double + FastApprox             320000      4.03e-04    1.37e-05    2.25e-10  no
 
 上の表の `Double + FastApprox` の行が、その代償を示す。予測は正確な値から $1.4 \times 10^{-5}$、重みは $4 \times 10^{-4}$ ずれる（この悪条件の問題での値）。`n = 1000` の勾配計算は速くならなかった（約 7.5〜8.4 ms に対し、正確版は約 7.6 ms）。コレスキー分解が支配的だからである。`FastApprox` が効くのは、カーネル評価が仕事の大きな割合を占める場合だけである。学習点に対して予測点が多い場合や、分解の安い低次元の問題がこれに当たる。切り替える前に測り、そうでなければ `KernelExp::Accurate` のままにする。
 
+## 学習前にメモリ使用量を推定する
+
+大規模なデータセットでバッファを確保する前に、`Gpr::estimate_fit_memory` や `Gpr::estimate_factor_memory`（距離入力モデルでは `DistanceGpr::estimate_fit_memory` や `DistanceGpr::estimate_factor_memory`）を呼ぶと、指定したサンプル数と特徴量数に対するピーク時および学習後保持のメモリ使用量（バイト）を事前に推定できる。
+
+```cpp
+const auto est = model.estimate_fit_memory(n_samples, n_features);
+if (est)
+{
+    // est->peak_bytes, est->fallback_peak_bytes, est->fitted_bytes
+}
+```
+
+各メソッドは `std::expected<FitMemoryEstimate, GprError>` を返す（次元が 0 のときは `EmptyInput`、`std::size_t` があふれるときは `SizeOverflow`）。`FitMemoryEstimate` は主要な確保領域の内訳を提供する。
+
+| フィールド | 意味 |
+|---|---|
+| `peak_bytes` | 通常経路における推定ピークメモリ使用量 |
+| `fallback_peak_bytes` | `MixedPrecision` で倍精度 RFP コレスキー分解へフォールバックした場合の推定ピークメモリ使用量（`DoublePrecision` と `SinglePrecision` では `peak_bytes` と同値） |
+| `fitted_bytes` | 返される学習済みモデルが保持する推定メモリ使用量 |
+| `training_data_bytes` | 保持する学習入力・目的変数および変換後コピー |
+| `distance_cache_bytes` | 事前計算した距離キャッシュまたは距離入力ストア |
+| `kernel_matrix_bytes` | グラム行列、コレスキー因子、勾配の重み行列バッファ |
+| `leaf_cache_bytes` | 最適化器が使う葉ごとの増分グラムキャッシュ（`LeafCache`） |
+| `optimizer_scratch_bytes` | 目的関数・勾配・ヘッセ行列の作業バッファ |
+| `refinement_bytes` | 混合精度の反復改良用バッファ（`MixedPrecision` 以外では `0`） |
+
 ## API の一覧
 
 | シンボル | 役割 |
@@ -228,3 +254,5 @@ Double + FastApprox             320000      4.03e-04    1.37e-05    2.25e-10  no
 | `MixedPrecision::Residual` | 混合ポリシーの残差の式（`PromoteStorage` か `ReevaluateKernel`）を指す別名 |
 | `RefinementSummary`、`RefinementStatus` | 学習済みモデルの混合精度反復改良の結果 |
 | `linalg::openmp_max_threads` | 現在の OpenMP スレッド数 |
+| `Gpr::estimate_fit_memory`、`Gpr::estimate_factor_memory`、`DistanceGpr::estimate_fit_memory`、`DistanceGpr::estimate_factor_memory` | 学習・因子分解前のメモリ使用量推定 |
+| `FitMemoryEstimate` | ピーク・フォールバック時ピーク・学習後保持およびバッファ別のバイト推定 |

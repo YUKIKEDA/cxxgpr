@@ -366,6 +366,61 @@ namespace cxxgpr
             const DistanceFittedPayload<P, C>& payload, const PredictOptions& options
         );
 
+        /// @brief Configuration bundle passed from DistanceGpr::estimate_*_memory() into the engine.
+        /// @tparam C Distance mode (DistanceOnly or WithPoints).
+        template <DistanceModeConcept C> struct DistanceEstimateConfig
+        {
+            /// @brief Distance kernel expression used to determine slots, leaf counts, and depths.
+            const DistanceKernel<C>& kernel;
+            /// @brief True when fitted models retain validated training distance tables.
+            bool retain_distances;
+            /// @brief True for fit() estimation, false for factor() estimation.
+            bool optimize;
+            /// @brief True when the optimizer uses incremental LeafCache updates.
+            bool use_change_indices;
+            /// @brief True when optimization uses only objective values.
+            bool value_only;
+            /// @brief True when the optimizer allocates analytical Hessian scratch.
+            bool uses_hessian;
+        };
+
+        /// @brief Estimates peak, fallback-peak, fitted, and per-buffer heap bytes for DistanceGpr.
+        /// @tparam P Precision policy controlling Storage and Refine scalar types.
+        /// @tparam C Distance mode (DistanceOnly or WithPoints).
+        /// @param[in] cfg Trainer configuration flags and distance kernel.
+        /// @param[in] n_samples Number of training samples n.
+        /// @param[in] n_features Number of coordinate columns d (0 for DistanceOnly).
+        /// @return Populated FitMemoryEstimate on success, or EmptyInput/SizeOverflow on invalid dimensions.
+        template <PrecisionPolicyConcept P, DistanceModeConcept C>
+        [[nodiscard]] std::expected<FitMemoryEstimate, GprError> estimate_distance_memory(
+            const DistanceEstimateConfig<C>& cfg, std::size_t n_samples, std::size_t n_features
+        );
+
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_distance_memory<
+            DoublePrecision,
+            DistanceOnly>(const DistanceEstimateConfig<DistanceOnly>&, std::size_t, std::size_t);
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_distance_memory<
+            SinglePrecision,
+            DistanceOnly>(const DistanceEstimateConfig<DistanceOnly>&, std::size_t, std::size_t);
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_distance_memory<
+            MixedPrecision<PromoteStorage>,
+            DistanceOnly>(const DistanceEstimateConfig<DistanceOnly>&, std::size_t, std::size_t);
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_distance_memory<
+            MixedPrecision<ReevaluateKernel>,
+            DistanceOnly>(const DistanceEstimateConfig<DistanceOnly>&, std::size_t, std::size_t);
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_distance_memory<
+            DoublePrecision,
+            WithPoints>(const DistanceEstimateConfig<WithPoints>&, std::size_t, std::size_t);
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_distance_memory<
+            SinglePrecision,
+            WithPoints>(const DistanceEstimateConfig<WithPoints>&, std::size_t, std::size_t);
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_distance_memory<
+            MixedPrecision<PromoteStorage>,
+            WithPoints>(const DistanceEstimateConfig<WithPoints>&, std::size_t, std::size_t);
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_distance_memory<
+            MixedPrecision<ReevaluateKernel>,
+            WithPoints>(const DistanceEstimateConfig<WithPoints>&, std::size_t, std::size_t);
+
     }  // namespace detail
 
     /// @brief Constrains a supplied-distance input argument to DistanceSource or CheckedDistanceStore<Storage>.
@@ -1346,9 +1401,84 @@ namespace cxxgpr
         /// @return Optimizer instance.
         [[nodiscard]] const O& optimizer() const noexcept { return optimizer_; }
 
+        /// @brief Estimates heap memory usage for fit() of a DistanceOnly model with n_samples points.
+        /// @details Assumes owned packed lower-triangular training distance tables when retain_distances()
+        /// is true or when MixedPrecision promotes tables to double precision.
+        /// @param[in] n_samples Number of training samples n.
+        /// @return Estimated FitMemoryEstimate on success, or GprError on zero sample count or overflow.
+        /// @retval GprErrorCode::EmptyInput When n_samples == 0.
+        /// @retval GprErrorCode::SizeOverflow When buffer size products overflow std::size_t.
+        [[nodiscard]] std::expected<FitMemoryEstimate, GprError> estimate_fit_memory(std::size_t n_samples) const
+            requires std::same_as<C, DistanceOnly>
+        {
+            return estimate_memory_impl(n_samples, 0U, /*optimize=*/true);
+        }
+
+        /// @brief Estimates heap memory usage for factor() of a DistanceOnly model with n_samples points.
+        /// @param[in] n_samples Number of training samples n.
+        /// @return Estimated FitMemoryEstimate on success, or GprError on zero sample count or overflow.
+        /// @retval GprErrorCode::EmptyInput When n_samples == 0.
+        /// @retval GprErrorCode::SizeOverflow When buffer size products overflow std::size_t.
+        [[nodiscard]] std::expected<FitMemoryEstimate, GprError> estimate_factor_memory(std::size_t n_samples) const
+            requires std::same_as<C, DistanceOnly>
+        {
+            return estimate_memory_impl(n_samples, 0U, /*optimize=*/false);
+        }
+
+        /// @brief Estimates heap memory usage for fit() of a WithPoints model.
+        /// @param[in] n_samples Number of training samples n.
+        /// @param[in] n_features Number of coordinate columns d.
+        /// @return Estimated FitMemoryEstimate on success, or GprError on zero dimensions or overflow.
+        /// @retval GprErrorCode::EmptyInput When n_samples == 0 or n_features == 0.
+        /// @retval GprErrorCode::SizeOverflow When buffer size products overflow std::size_t.
+        [[nodiscard]] std::expected<FitMemoryEstimate, GprError> estimate_fit_memory(
+            std::size_t n_samples, std::size_t n_features
+        ) const
+            requires std::same_as<C, WithPoints>
+        {
+            return estimate_memory_impl(n_samples, n_features, /*optimize=*/true);
+        }
+
+        /// @brief Estimates heap memory usage for factor() of a WithPoints model.
+        /// @param[in] n_samples Number of training samples n.
+        /// @param[in] n_features Number of coordinate columns d.
+        /// @return Estimated FitMemoryEstimate on success, or GprError on zero dimensions or overflow.
+        /// @retval GprErrorCode::EmptyInput When n_samples == 0 or n_features == 0.
+        /// @retval GprErrorCode::SizeOverflow When buffer size products overflow std::size_t.
+        [[nodiscard]] std::expected<FitMemoryEstimate, GprError> estimate_factor_memory(
+            std::size_t n_samples, std::size_t n_features
+        ) const
+            requires std::same_as<C, WithPoints>
+        {
+            return estimate_memory_impl(n_samples, n_features, /*optimize=*/false);
+        }
+
     private:
         template <typename O2, PrecisionPolicyConcept P2, DistanceModeConcept C2> friend class DistanceGpr;
         friend class FittedDistanceGpr<O, P, C>;
+
+        /// @brief Dispatches fit() or factor() memory estimation to the out-of-line engine.
+        /// @param[in] n_samples Number of training samples n.
+        /// @param[in] n_features Number of coordinate columns d (0 for DistanceOnly).
+        /// @param[in] optimize True for fit() estimation, false for factor().
+        /// @return Estimated FitMemoryEstimate on success, or GprError.
+        [[nodiscard]] std::expected<FitMemoryEstimate, GprError> estimate_memory_impl(
+            std::size_t n_samples, std::size_t n_features, bool optimize
+        ) const
+        {
+            const bool active_opt = optimize && !std::same_as<O, optimizer::Fixed>;
+            const bool value_only = !active_opt
+                || std::same_as<O, optimizer::NelderMead> || std::same_as<O, optimizer::FastSimulatedAnnealing>;
+            const detail::DistanceEstimateConfig<C> cfg{
+                .kernel = kernel_,
+                .retain_distances = retain_distances_,
+                .optimize = active_opt,
+                .use_change_indices = optimizer_uses_change_indices_v<O>,
+                .value_only = value_only,
+                .uses_hessian = active_opt && !value_only && detail::optimizer_uses_hessian<O>(),
+            };
+            return detail::estimate_distance_memory<P, C>(cfg, n_samples, n_features);
+        }
 
         /// @brief Trains a fitted model, optionally optimizing the hyperparameters first.
         /// @param[in] train Supplied squared distances or pre-validated store of the training set.

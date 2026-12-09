@@ -3972,4 +3972,121 @@ namespace
         }
     }
 
+    /// @brief Verifies DistanceOnly memory estimation across validation, policies, and retain_distances.
+    TEST(DistanceGprEstimateMemoryTest, DistanceOnlyValidationPoliciesAndRetainDistances)
+    {
+        const cxxgpr::ScalarDistance s_slot;
+        const auto dk = cxxgpr::DistanceKernel<cxxgpr::DistanceOnly>(cxxgpr::ConstantKernel::create(1.0).value())
+            * s_slot.rbf(cxxgpr::RbfKernel::create(1.0).value());
+
+        const cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::DoublePrecision> model(dk);
+        const auto zero_fit = model.estimate_fit_memory(0U);
+        ASSERT_FALSE(zero_fit.has_value());
+        EXPECT_EQ(zero_fit.error().code(), cxxgpr::GprErrorCode::EmptyInput);
+
+        const auto zero_factor = model.estimate_factor_memory(0U);
+        ASSERT_FALSE(zero_factor.has_value());
+        EXPECT_EQ(zero_factor.error().code(), cxxgpr::GprErrorCode::EmptyInput);
+
+        constexpr std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+        const auto overflow = model.estimate_fit_memory(max_sz);
+        ASSERT_FALSE(overflow.has_value());
+        EXPECT_EQ(overflow.error().code(), cxxgpr::GprErrorCode::SizeOverflow);
+
+        constexpr std::size_t n = 128U;
+        const auto f64_ret = cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::DoublePrecision>(dk)
+                                 .with_retain_distances(true)
+                                 .estimate_fit_memory(n);
+        const auto f64_noret = cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::DoublePrecision>(dk)
+                                   .with_retain_distances(false)
+                                   .estimate_fit_memory(n);
+        const auto f32_ret = cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::SinglePrecision>(dk)
+                                 .with_retain_distances(true)
+                                 .estimate_fit_memory(n);
+        const auto mp_promote =
+            cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>(dk)
+                .estimate_fit_memory(n);
+        const auto mp_reeval =
+            cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(dk)
+                .estimate_fit_memory(n);
+
+        ASSERT_TRUE(f64_ret.has_value());
+        ASSERT_TRUE(f64_noret.has_value());
+        ASSERT_TRUE(f32_ret.has_value());
+        ASSERT_TRUE(mp_promote.has_value());
+        ASSERT_TRUE(mp_reeval.has_value());
+
+        EXPECT_EQ(f64_ret->fallback_peak_bytes, f64_ret->peak_bytes);
+        EXPECT_EQ(f32_ret->fallback_peak_bytes, f32_ret->peak_bytes);
+        EXPECT_EQ(f64_ret->refinement_bytes, 0U);
+        EXPECT_GT(f64_ret->fitted_bytes, f64_noret->fitted_bytes);
+        EXPECT_GT(f64_ret->peak_bytes, f32_ret->peak_bytes);
+
+        EXPECT_GT(mp_promote->refinement_bytes, 0U);
+        EXPECT_GT(mp_reeval->refinement_bytes, 0U);
+        EXPECT_GE(mp_promote->fallback_peak_bytes, mp_promote->peak_bytes);
+        EXPECT_GE(mp_reeval->fallback_peak_bytes, mp_reeval->peak_bytes);
+
+        const auto f64_factor = model.estimate_factor_memory(n);
+        const auto f64_tr =
+            cxxgpr::DistanceGpr<cxxgpr::optimizer::TrustRegion, cxxgpr::DoublePrecision>(dk).estimate_fit_memory(n);
+        const auto f64_fsa = cxxgpr::DistanceGpr<cxxgpr::optimizer::FastSimulatedAnnealing, cxxgpr::DoublePrecision>(dk)
+                                 .estimate_fit_memory(n);
+        ASSERT_TRUE(f64_factor.has_value());
+        ASSERT_TRUE(f64_tr.has_value());
+        ASSERT_TRUE(f64_fsa.has_value());
+        EXPECT_LE(f64_factor->optimizer_scratch_bytes, f64_ret->optimizer_scratch_bytes);
+        EXPECT_EQ(f64_factor->leaf_cache_bytes, 0U);
+        EXPECT_GT(f64_tr->optimizer_scratch_bytes, f64_ret->optimizer_scratch_bytes);
+        EXPECT_GT(f64_fsa->leaf_cache_bytes, 0U);
+    }
+
+    /// @brief Verifies WithPoints memory estimation validation and bounds on actual allocation.
+    TEST(DistanceGprEstimateMemoryTest, WithPointsValidationAndBoundedActualAllocation)
+    {
+        const cxxgpr::ScalarDistance s_slot;
+        const cxxgpr::DistanceKernel<cxxgpr::WithPoints> wp_kernel =
+            (cxxgpr::DistanceKernel<cxxgpr::DistanceOnly>(cxxgpr::ConstantKernel::create(1.0).value())
+                * s_slot.rbf(cxxgpr::RbfKernel::create(1.0).value()))
+                .with_points()
+            + cxxgpr::KernelSpec(cxxgpr::LinearKernel::create(0.5).value());
+
+        const cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::DoublePrecision, cxxgpr::WithPoints> wp_model(
+            wp_kernel
+        );
+        const auto zero_n = wp_model.estimate_fit_memory(0U, 3U);
+        ASSERT_FALSE(zero_n.has_value());
+        EXPECT_EQ(zero_n.error().code(), cxxgpr::GprErrorCode::EmptyInput);
+
+        const auto zero_d = wp_model.estimate_factor_memory(16U, 0U);
+        ASSERT_FALSE(zero_d.has_value());
+        EXPECT_EQ(zero_d.error().code(), cxxgpr::GprErrorCode::EmptyInput);
+
+        const auto wp_f64 = wp_model.estimate_fit_memory(64U, 4U);
+        const auto wp_mp = cxxgpr::DistanceGpr<
+            cxxgpr::optimizer::Lbfgs, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>, cxxgpr::WithPoints>(wp_kernel)
+                               .estimate_fit_memory(64U, 4U);
+        ASSERT_TRUE(wp_f64.has_value());
+        ASSERT_TRUE(wp_mp.has_value());
+        EXPECT_GT(wp_f64->training_data_bytes, 0U);
+        EXPECT_GE(wp_mp->fallback_peak_bytes, wp_mp->peak_bytes);
+        EXPECT_GE(wp_mp->peak_bytes, wp_mp->fitted_bytes);
+
+        const Data data = make_data(40U, 3U, 4U);
+        const Tables t = euclid_tables(data);
+        cxxgpr::DistanceSource train_src;
+        train_src.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(t.train.data(), data.n, data.n));
+        const cxxgpr::DistanceKernel<cxxgpr::DistanceOnly> dk =
+            cxxgpr::DistanceKernel<cxxgpr::DistanceOnly>(cxxgpr::ConstantKernel::create(1.0).value())
+            * s_slot.rbf(cxxgpr::RbfKernel::create(1.0).value());
+        const cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision> fixed_model(dk);
+        const auto est = fixed_model.estimate_factor_memory(data.n);
+        ASSERT_TRUE(est.has_value());
+
+        cxxgpr::test_support::AllocationBytesScope scope;
+        const auto fitted = fixed_model.factor(train_src, data.y);
+        ASSERT_TRUE(fitted.has_value());
+        EXPECT_LE(scope.max_single_allocation_bytes(), est->peak_bytes);
+    }
+
 }  // namespace

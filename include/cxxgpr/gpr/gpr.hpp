@@ -53,6 +53,33 @@ namespace cxxgpr
     /// @tparam K Kernel specification type (currently KernelSpec).
     template <typename O, PrecisionPolicyConcept P, typename K> class FittedGpr;
 
+    /// @ingroup cxxgpr_gpr
+    /// @brief Estimated heap memory footprint in bytes for a GPR fit() or factor() call.
+    /// @details Captures peak normal-path memory, worst-case double-precision RFP fallback peak memory
+    /// (equal to peak_bytes when not using MixedPrecision), steady-state fitted model memory, and major
+    /// workspace buffer breakdowns. Excludes caller-owned input buffers passed into fit() or factor().
+    struct FitMemoryEstimate
+    {
+        /// @brief Peak heap memory in bytes on the normal execution path.
+        std::size_t peak_bytes{0};
+        /// @brief Peak heap memory in bytes if MixedPrecision falls back to double RFP Cholesky.
+        std::size_t fallback_peak_bytes{0};
+        /// @brief Steady-state heap memory in bytes retained by the fitted model on the normal path.
+        std::size_t fitted_bytes{0};
+        /// @brief Peak heap bytes for copied/transformed training coordinates, targets, and alpha vectors.
+        std::size_t training_data_bytes{0};
+        /// @brief Peak heap bytes for cached pairwise/ARD distance tables or owned distance stores.
+        std::size_t distance_cache_bytes{0};
+        /// @brief Peak heap bytes for Gram/Cholesky matrices, W, RFP evaluation scratch, and core vectors.
+        std::size_t kernel_matrix_bytes{0};
+        /// @brief Peak heap bytes for incremental LeafCache, ARD s^2 caches, and product-adjoint buffers.
+        std::size_t leaf_cache_bytes{0};
+        /// @brief Peak heap bytes for optimizer-specific scratch (such as analytical Hessian matrices).
+        std::size_t optimizer_scratch_bytes{0};
+        /// @brief Peak heap bytes for MixedPrecision iterative refinement scratch buffers.
+        std::size_t refinement_bytes{0};
+    };
+
     /// @brief Persistence API namespace containing LoadedGpr for loading saved Exact GPR models.
     namespace persist
     {
@@ -582,6 +609,63 @@ namespace cxxgpr
             const FittedPayload<MixedPrecision<ReevaluateKernel>>&, const PredictOptions&
         );
 
+        /// @brief Reports whether optimizer O evaluates analytical Hessians requiring HessianScratch.
+        /// @tparam O Optimizer type queried at compile time.
+        /// @return True when O is optimizer::TrustRegion or declares a truthy static uses_hessian member.
+        template <typename O> [[nodiscard]] constexpr bool optimizer_uses_hessian() noexcept
+        {
+            if constexpr (requires {
+                              { O::uses_hessian } -> std::convertible_to<bool>;
+                          })
+            {
+                return static_cast<bool>(O::uses_hessian);
+            }
+            else
+            {
+                return std::same_as<O, optimizer::TrustRegion>;
+            }
+        }
+
+        /// @brief Configuration bundle passed from Gpr::estimate_*_memory() into estimate_gpr_memory().
+        struct EstimateConfig
+        {
+            /// @brief Kernel specification used to determine leaf counts, depths, and parameter counts.
+            const KernelSpec& kernel_spec;
+            /// @brief True for fit() estimation, false for factor() estimation.
+            bool optimize;
+            /// @brief Training workspace distance-cache and Cholesky-buffer retention policy.
+            FitPolicy fit_policy;
+            /// @brief True when the optimizer uses incremental LeafCache updates.
+            bool use_change_indices;
+            /// @brief True when optimization uses only objective values (no gradients or W matrix).
+            bool value_only;
+            /// @brief True when the optimizer allocates analytical Hessian scratch.
+            bool uses_hessian;
+        };
+
+        /// @brief Estimates peak, fallback-peak, fitted, and per-buffer heap bytes for Gpr::fit() or factor().
+        /// @tparam P Precision policy controlling Storage and Refine scalar types.
+        /// @param[in] cfg Trainer configuration flags and kernel specification.
+        /// @param[in] n_samples Number of training rows n.
+        /// @param[in] n_features Number of training feature columns d.
+        /// @return Populated FitMemoryEstimate on success, or EmptyInput/SizeOverflow on invalid dimensions.
+        template <PrecisionPolicyConcept P>
+        [[nodiscard]] std::expected<FitMemoryEstimate, GprError> estimate_gpr_memory(
+            const EstimateConfig& cfg, std::size_t n_samples, std::size_t n_features
+        );
+
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_gpr_memory<DoublePrecision>(
+            const EstimateConfig&, std::size_t, std::size_t
+        );
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_gpr_memory<SinglePrecision>(
+            const EstimateConfig&, std::size_t, std::size_t
+        );
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_gpr_memory<MixedPrecision<PromoteStorage>>(
+            const EstimateConfig&, std::size_t, std::size_t
+        );
+        extern template std::expected<FitMemoryEstimate, GprError> estimate_gpr_memory<
+            MixedPrecision<ReevaluateKernel>>(const EstimateConfig&, std::size_t, std::size_t);
+
     }  // namespace detail
 
     /// @defgroup cxxgpr_gpr Exact GPR Trainer and Inference Model
@@ -1075,8 +1159,60 @@ namespace cxxgpr
             return factor(*view, y);
         }
 
+        /// @brief Estimates heap memory usage for fit() with n_samples training points and n_features columns.
+        /// @details Computes peak normal-path bytes, MixedPrecision fallback peak bytes, fitted model bytes,
+        /// and major workspace buffer breakdowns without allocating training matrices.
+        /// @param[in] n_samples Number of training samples n.
+        /// @param[in] n_features Number of feature columns d.
+        /// @return Estimated FitMemoryEstimate on success, or GprError on zero dimensions or size overflow.
+        /// @retval GprErrorCode::EmptyInput When n_samples == 0 or n_features == 0.
+        /// @retval GprErrorCode::SizeOverflow When buffer size products overflow std::size_t.
+        [[nodiscard]] std::expected<FitMemoryEstimate, GprError> estimate_fit_memory(
+            std::size_t n_samples, std::size_t n_features
+        ) const
+        {
+            return estimate_memory_impl(n_samples, n_features, /*optimize=*/true);
+        }
+
+        /// @brief Estimates heap memory usage for factor() with n_samples training points and n_features columns.
+        /// @details Reflects FitPolicy::prefer_memory() and single-shot factorization without optimizer scratch.
+        /// @param[in] n_samples Number of training samples n.
+        /// @param[in] n_features Number of feature columns d.
+        /// @return Estimated FitMemoryEstimate on success, or GprError on zero dimensions or size overflow.
+        /// @retval GprErrorCode::EmptyInput When n_samples == 0 or n_features == 0.
+        /// @retval GprErrorCode::SizeOverflow When buffer size products overflow std::size_t.
+        [[nodiscard]] std::expected<FitMemoryEstimate, GprError> estimate_factor_memory(
+            std::size_t n_samples, std::size_t n_features
+        ) const
+        {
+            return estimate_memory_impl(n_samples, n_features, /*optimize=*/false);
+        }
+
     private:
         friend class FittedGpr<O, P, K>;
+
+        /// @brief Dispatches fit() or factor() memory estimation to the out-of-line engine.
+        /// @param[in] n_samples Number of training samples n.
+        /// @param[in] n_features Number of feature columns d.
+        /// @param[in] optimize True for fit() estimation, false for factor().
+        /// @return Estimated FitMemoryEstimate on success, or GprError.
+        [[nodiscard]] std::expected<FitMemoryEstimate, GprError> estimate_memory_impl(
+            std::size_t n_samples, std::size_t n_features, bool optimize
+        ) const
+        {
+            const bool active_opt = optimize && !std::same_as<O, optimizer::Fixed>;
+            const bool value_only = !active_opt
+                || std::same_as<O, optimizer::NelderMead> || std::same_as<O, optimizer::FastSimulatedAnnealing>;
+            const detail::EstimateConfig cfg{
+                .kernel_spec = kernel_spec_,
+                .optimize = active_opt,
+                .fit_policy = fit_policy_,
+                .use_change_indices = optimizer_uses_change_indices_v<O>,
+                .value_only = value_only,
+                .uses_hessian = active_opt && !value_only && detail::optimizer_uses_hessian<O>(),
+            };
+            return detail::estimate_gpr_memory<P>(cfg, n_samples, n_features);
+        }
 
         /// @brief Private full-state constructor used by FittedGpr::into_trainer().
         /// @param[in] kernel_spec Initial or fitted kernel specification.

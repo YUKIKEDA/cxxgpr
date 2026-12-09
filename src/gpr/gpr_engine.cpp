@@ -2802,4 +2802,295 @@ namespace cxxgpr::detail
         const FittedPayload<MixedPrecision<ReevaluateKernel>>&, const PredictOptions&
     );
 
+    /// @brief Estimates peak, fallback-peak, fitted, and per-buffer heap bytes for Gpr::fit() or factor().
+    /// @tparam P Precision policy controlling Storage and Refine scalar types.
+    /// @param[in] cfg Trainer configuration flags and kernel specification.
+    /// @param[in] n_samples Number of training rows n.
+    /// @param[in] n_features Number of training feature columns d.
+    /// @return Populated FitMemoryEstimate on success, or EmptyInput/SizeOverflow on invalid dimensions.
+    template <PrecisionPolicyConcept P>
+    std::expected<FitMemoryEstimate, GprError> estimate_gpr_memory(
+        const EstimateConfig& cfg, std::size_t n_samples, std::size_t n_features
+    )
+    {
+        if (n_samples == 0U || n_features == 0U)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        auto rfp_res = checked_rfp_size(n_samples);
+        if (!rfp_res.has_value())
+        {
+            return std::unexpected(std::move(rfp_res).error());
+        }
+        auto nn_res = checked_mul(n_samples, n_samples);
+        if (!nn_res.has_value())
+        {
+            return std::unexpected(std::move(nn_res).error());
+        }
+        auto nd_res = checked_mul(n_samples, n_features);
+        if (!nd_res.has_value())
+        {
+            return std::unexpected(std::move(nd_res).error());
+        }
+        const std::size_t rfp_len = *rfp_res;
+        const std::size_t nn = *nn_res;
+        const std::size_t nd = *nd_res;
+
+        using Storage = typename P::Storage;
+        using Refine = typename P::Refine;
+        constexpr std::size_t s_bytes = sizeof(Storage);
+        constexpr std::size_t rf_bytes = sizeof(Refine);
+        constexpr std::size_t f64_bytes = sizeof(double);
+        constexpr std::size_t f32_bytes = sizeof(float);
+
+        const auto compiled = CompiledKernel<Storage>::from_spec(cfg.kernel_spec);
+        const std::size_t nk = compiled.num_params();
+        auto np_res = checked_add(nk, 1U);
+        if (!np_res.has_value())
+        {
+            return std::unexpected(std::move(np_res).error());
+        }
+        const std::size_t np = *np_res;
+
+        const FitPolicy effective_policy = cfg.optimize ? cfg.fit_policy : FitPolicy::prefer_memory();
+        const bool use_leaf_cache =
+            cfg.optimize && cfg.use_change_indices && effective_policy.cholesky_buffer == CholeskyBuffer::Retain;
+        const CholeskyBuffer buffer_policy =
+            (cfg.optimize && !cfg.value_only) ? effective_policy.cholesky_buffer : CholeskyBuffer::Reuse;
+
+        // 1. Training data copies: x_f64, x_raw, y_raw, y_f64, x_storage, y_storage, y_refine.
+        auto x_copy_bytes = checked_mul(nd, (2U * f64_bytes) + s_bytes);
+        auto y_copy_bytes = checked_mul(n_samples, (2U * f64_bytes) + s_bytes + rf_bytes);
+        if (!x_copy_bytes.has_value() || !y_copy_bytes.has_value())
+        {
+            return std::unexpected(GprError::size_overflow());
+        }
+        auto training_data_bytes_res = checked_add(*x_copy_bytes, *y_copy_bytes);
+        if (!training_data_bytes_res.has_value())
+        {
+            return std::unexpected(std::move(training_data_bytes_res).error());
+        }
+        const std::size_t training_data_bytes = *training_data_bytes_res;
+
+        // 2. Distance cache bytes (when optimize && Cached).
+        std::size_t distance_cache_bytes = 0U;
+        if (cfg.optimize && effective_policy.distance_cache == DistanceCachePolicy::Cached)
+        {
+            if (compiled.reads_distances())
+            {
+                auto d_sq = checked_mul(nn, s_bytes);
+                if (!d_sq.has_value())
+                {
+                    return std::unexpected(std::move(d_sq).error());
+                }
+                auto sum_d = checked_add(distance_cache_bytes, *d_sq);
+                if (!sum_d.has_value())
+                {
+                    return std::unexpected(std::move(sum_d).error());
+                }
+                distance_cache_bytes = *sum_d;
+            }
+            if (compiled.needs_ard_sq_diff())
+            {
+                auto d_rfp = checked_mul(n_features, rfp_len);
+                if (!d_rfp.has_value())
+                {
+                    return std::unexpected(std::move(d_rfp).error());
+                }
+                auto ard_b = checked_mul(*d_rfp, s_bytes);
+                if (!ard_b.has_value())
+                {
+                    return std::unexpected(std::move(ard_b).error());
+                }
+                auto sum_d = checked_add(distance_cache_bytes, *ard_b);
+                if (!sum_d.has_value())
+                {
+                    return std::unexpected(std::move(sum_d).error());
+                }
+                distance_cache_bytes = *sum_d;
+            }
+        }
+
+        // 3. Core workspace & kernel matrix bytes.
+        const std::size_t nested_depth = compiled.nested_depth();
+        const bool has_custom = compiled.has_custom_leaf();
+        const std::size_t rfp_buf_count = 2U + nested_depth + (buffer_policy == CholeskyBuffer::Retain ? 1U : 0U);
+        auto core_rfp_elems = checked_mul(rfp_buf_count, rfp_len);
+        auto core_rfp_bytes = core_rfp_elems.has_value() ? checked_mul(*core_rfp_elems, s_bytes)
+                                                         : std::unexpected(core_rfp_elems.error());
+        if (!core_rfp_bytes.has_value())
+        {
+            return std::unexpected(std::move(core_rfp_bytes).error());
+        }
+
+        const std::size_t custom_dense_depth = has_custom ? 2U : 0U;
+        const std::size_t hess_dense_depth = cfg.uses_hessian ? nested_depth : 0U;
+        const std::size_t nested_dense_depth = std::max(custom_dense_depth, hess_dense_depth);
+        const std::size_t scratch_dense_count =
+            nested_dense_depth + (((cfg.optimize && !cfg.value_only && has_custom) || cfg.uses_hessian) ? 1U : 0U);
+        auto core_dense_elems = checked_mul(scratch_dense_count, nn);
+        auto core_dense_bytes = core_dense_elems.has_value() ? checked_mul(*core_dense_elems, s_bytes)
+                                                             : std::unexpected(core_dense_elems.error());
+        if (!core_dense_bytes.has_value())
+        {
+            return std::unexpected(std::move(core_dense_bytes).error());
+        }
+
+        const std::size_t core_vec_bytes = (n_samples * s_bytes) + (3U * n_samples * f64_bytes);
+        auto km_1 = checked_add(*core_rfp_bytes, *core_dense_bytes);
+        auto km_2 = km_1.has_value() ? checked_add(*km_1, core_vec_bytes) : std::unexpected(km_1.error());
+        if (!km_2.has_value())
+        {
+            return std::unexpected(std::move(km_2).error());
+        }
+        const std::size_t kernel_matrix_bytes = *km_2;
+
+        // 4. LeafCache / adjoint weighted & ARD s^2 buffers.
+        std::size_t leaf_cache_bufs = 0U;
+        if (use_leaf_cache)
+        {
+            leaf_cache_bufs = compiled.num_leaves() + compiled.ard_leaf_count();
+        }
+        else if (cfg.optimize && !cfg.value_only)
+        {
+            leaf_cache_bufs = compiled.weighted_buffers(compiled.kept_products()) + compiled.ard_leaf_count();
+        }
+        auto lc_elems = checked_mul(leaf_cache_bufs, rfp_len);
+        auto lc_bytes_res = lc_elems.has_value() ? checked_mul(*lc_elems, s_bytes) : std::unexpected(lc_elems.error());
+        if (!lc_bytes_res.has_value())
+        {
+            return std::unexpected(std::move(lc_bytes_res).error());
+        }
+        const std::size_t leaf_cache_bytes = *lc_bytes_res;
+
+        // 5. Optimizer scratch bytes (init_params + HessianScratch for 2nd-order optimizers).
+        std::size_t optimizer_scratch_bytes = np * f64_bytes;
+        if (cfg.uses_hessian)
+        {
+            auto hs_mats = checked_mul(np + 2U, nn);
+            auto hs_mat_bytes = hs_mats.has_value() ? checked_mul(*hs_mats, s_bytes) : std::unexpected(hs_mats.error());
+            auto hs_vecs = checked_mul(np + 1U, n_samples * s_bytes);
+            if (!hs_mat_bytes.has_value() || !hs_vecs.has_value())
+            {
+                return std::unexpected(GprError::size_overflow());
+            }
+            auto opt_1 = checked_add(optimizer_scratch_bytes, *hs_mat_bytes);
+            auto opt_2 = opt_1.has_value() ? checked_add(*opt_1, *hs_vecs) : std::unexpected(opt_1.error());
+            if (!opt_2.has_value())
+            {
+                return std::unexpected(std::move(opt_2).error());
+            }
+            optimizer_scratch_bytes = *opt_2;
+        }
+
+        // Sum training phase total.
+        auto t1 = checked_add(training_data_bytes, distance_cache_bytes);
+        auto t2 = t1.has_value() ? checked_add(*t1, kernel_matrix_bytes) : std::unexpected(t1.error());
+        auto t3 = t2.has_value() ? checked_add(*t2, leaf_cache_bytes) : std::unexpected(t2.error());
+        auto t4 = t3.has_value() ? checked_add(*t3, optimizer_scratch_bytes) : std::unexpected(t3.error());
+        if (!t4.has_value())
+        {
+            return std::unexpected(std::move(t4).error());
+        }
+        const std::size_t train_phase_bytes = *t4;
+
+        std::size_t peak_bytes = train_phase_bytes;
+        std::size_t fallback_peak_bytes = train_phase_bytes;
+        std::size_t refinement_bytes = 0U;
+
+        if constexpr (P::refines_in_f64)
+        {
+            const auto compiled64 = CompiledKernel<double>::from_spec(cfg.kernel_spec);
+            const std::size_t nested_depth64 = compiled64.nested_depth();
+            const bool has_custom64 = compiled64.has_custom_leaf();
+            const std::size_t block_cols = detail::refinement_sym_block_cols(n_samples);
+
+            // Live data retained across refinement: x_f64, x_raw, y_raw, y_f64, x_storage, y_storage, y_refine,
+            // alpha_out, k_matrix (f32), col_partials.
+            const std::size_t live_base =
+                training_data_bytes + (n_samples * rf_bytes) + (rfp_len * f32_bytes) + (3U * n_samples * f64_bytes);
+
+            // Assembly / jitter-retry scratch in f32: exp_buf + apply_scratch/nested_f32.
+            const std::size_t extra_rfp_f32 =
+                std::same_as<typename P::Residual, PromoteStorage> ? (2U + nested_depth) : (1U + nested_depth);
+            auto asm_rfp_bytes = checked_mul(extra_rfp_f32 * rfp_len, f32_bytes);
+            auto asm_dense_bytes = checked_mul((has_custom ? 2U : 0U) * nn, f32_bytes);
+            if (!asm_rfp_bytes.has_value() || !asm_dense_bytes.has_value())
+            {
+                return std::unexpected(GprError::size_overflow());
+            }
+            const std::size_t asm_scratch = *asm_rfp_bytes + *asm_dense_bytes
+                + (std::same_as<typename P::Residual, ReevaluateKernel> ? (n_samples * f32_bytes) : 0U);
+
+            // Refinement solve scratch: blocked f64 panels + n-length vectors (+ exp_buf for PromoteStorage).
+            auto panel_elems = checked_mul(2U + nested_depth64, n_samples * block_cols);
+            auto panel_bytes =
+                panel_elems.has_value() ? checked_mul(*panel_elems, f64_bytes) : std::unexpected(panel_elems.error());
+            if (!panel_bytes.has_value())
+            {
+                return std::unexpected(std::move(panel_bytes).error());
+            }
+            std::size_t ir_scratch = *panel_bytes;
+            if constexpr (std::same_as<typename P::Residual, PromoteStorage>)
+            {
+                ir_scratch +=
+                    (rfp_len * f32_bytes) + (n_samples * f32_bytes) + ((nested_depth64 + 14U) * n_samples * f64_bytes);
+            }
+            else
+            {
+                ir_scratch += (2U * n_samples * f32_bytes) + ((nested_depth64 + 13U) * n_samples * f64_bytes);
+            }
+
+            refinement_bytes = std::max(asm_scratch, ir_scratch);
+            const std::size_t refine_phase_bytes = live_base + refinement_bytes;
+            peak_bytes = std::max(train_phase_bytes, refine_phase_bytes);
+
+            // Fallback phase: k_matrix and IR scratch are freed; allocates a_f64, scratch_f64, nested_f64.
+            auto fb_rfp_elems = checked_mul(2U + nested_depth64, rfp_len);
+            auto fb_rfp_bytes = fb_rfp_elems.has_value() ? checked_mul(*fb_rfp_elems, f64_bytes)
+                                                         : std::unexpected(fb_rfp_elems.error());
+            auto fb_dense_bytes = checked_mul((has_custom64 ? 2U : 0U) * nn, f64_bytes);
+            if (!fb_rfp_bytes.has_value() || !fb_dense_bytes.has_value())
+            {
+                return std::unexpected(GprError::size_overflow());
+            }
+            const std::size_t fallback_live_base =
+                training_data_bytes + (n_samples * rf_bytes) + (3U * n_samples * f64_bytes);
+            const std::size_t fallback_phase_bytes = fallback_live_base + *fb_rfp_bytes + *fb_dense_bytes;
+            fallback_peak_bytes = std::max(peak_bytes, fallback_phase_bytes);
+        }
+
+        // Fitted payload: x_raw, y_raw, x_train, y_transformed, l_factor, alpha (+ x_train_f64 for ReevaluateKernel).
+        constexpr std::size_t reeval_x64 = std::same_as<P, MixedPrecision<ReevaluateKernel>> ? 1U : 0U;
+        const std::size_t fitted_x = nd * (((1U + reeval_x64) * f64_bytes) + s_bytes);
+        const std::size_t fitted_y = n_samples * (f64_bytes + (2U * rf_bytes));
+        const std::size_t fitted_l = rfp_len * s_bytes;
+        const std::size_t fitted_bytes = fitted_x + fitted_y + fitted_l;
+
+        return FitMemoryEstimate{
+            .peak_bytes = peak_bytes,
+            .fallback_peak_bytes = fallback_peak_bytes,
+            .fitted_bytes = fitted_bytes,
+            .training_data_bytes = training_data_bytes,
+            .distance_cache_bytes = distance_cache_bytes,
+            .kernel_matrix_bytes = kernel_matrix_bytes,
+            .leaf_cache_bytes = leaf_cache_bytes,
+            .optimizer_scratch_bytes = optimizer_scratch_bytes,
+            .refinement_bytes = refinement_bytes,
+        };
+    }
+
+    template std::expected<FitMemoryEstimate, GprError> estimate_gpr_memory<DoublePrecision>(
+        const EstimateConfig&, std::size_t, std::size_t
+    );
+    template std::expected<FitMemoryEstimate, GprError> estimate_gpr_memory<SinglePrecision>(
+        const EstimateConfig&, std::size_t, std::size_t
+    );
+    template std::expected<FitMemoryEstimate, GprError> estimate_gpr_memory<MixedPrecision<PromoteStorage>>(
+        const EstimateConfig&, std::size_t, std::size_t
+    );
+    template std::expected<FitMemoryEstimate, GprError> estimate_gpr_memory<MixedPrecision<ReevaluateKernel>>(
+        const EstimateConfig&, std::size_t, std::size_t
+    );
+
 }  // namespace cxxgpr::detail

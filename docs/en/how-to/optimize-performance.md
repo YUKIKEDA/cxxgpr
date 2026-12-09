@@ -210,6 +210,32 @@ The same switches exist for the low-level buffers: `FitBuffers<P>::create(n, cac
 
 In the table above, the `Double + FastApprox` row shows the price: predictions differ by $1.4 \times 10^{-5}$ from the accurate ones, and the weights by $4 \times 10^{-4}$ on this ill-conditioned problem. At `n = 1000` the gradient evaluation was no faster (about 7.5 to 8.4 ms against 7.6 ms), because the Cholesky factorization dominates. `FastApprox` can only help when kernel evaluation is a large share of the work: many prediction points relative to the training size, or low-dimensional problems where the factorization is cheap. Measure before you switch it on, and keep `KernelExp::Accurate` otherwise.
 
+## Estimate memory before fitting
+
+Before allocating buffers for a large dataset, call `Gpr::estimate_fit_memory` or `Gpr::estimate_factor_memory` (and `DistanceGpr::estimate_fit_memory` or `DistanceGpr::estimate_factor_memory` for supplied-distance models) to estimate the peak and retained memory in bytes for a given sample count and feature count.
+
+```cpp
+const auto est = model.estimate_fit_memory(n_samples, n_features);
+if (est)
+{
+    // est->peak_bytes, est->fallback_peak_bytes, est->fitted_bytes
+}
+```
+
+Each method returns `std::expected<FitMemoryEstimate, GprError>` (reporting `EmptyInput` for zero dimensions and `SizeOverflow` on `std::size_t` overflow). `FitMemoryEstimate` breaks down the major allocations:
+
+| Field | Meaning |
+|---|---|
+| `peak_bytes` | Estimated peak heap usage on the normal path |
+| `fallback_peak_bytes` | Estimated peak heap usage if `MixedPrecision` falls back to a double-precision RFP Cholesky factorization (equal to `peak_bytes` for `DoublePrecision` and `SinglePrecision`) |
+| `fitted_bytes` | Estimated memory retained by the returned fitted model |
+| `training_data_bytes` | Retained training inputs/targets and transformed copies |
+| `distance_cache_bytes` | Precomputed pairwise distance cache or supplied-distance store |
+| `kernel_matrix_bytes` | Gram matrix, Cholesky factor, and gradient weight matrix buffers |
+| `leaf_cache_bytes` | Incremental per-leaf Gram cache (`LeafCache`) when used by the optimizer |
+| `optimizer_scratch_bytes` | Objective, gradient, and Hessian scratch buffers |
+| `refinement_bytes` | Mixed-precision iterative refinement buffers (`0` outside `MixedPrecision`) |
+
 ## API summary
 
 | Symbol | Purpose |
@@ -228,3 +254,5 @@ In the table above, the `Double + FastApprox` row shows the price: predictions d
 | `MixedPrecision::Residual` | Alias naming the residual formula (`PromoteStorage` or `ReevaluateKernel`) of a mixed policy |
 | `RefinementSummary`, `RefinementStatus` | Outcome of the mixed-precision refinement of a fitted model |
 | `linalg::openmp_max_threads` | Current OpenMP thread budget |
+| `Gpr::estimate_fit_memory`, `Gpr::estimate_factor_memory`, `DistanceGpr::estimate_fit_memory`, `DistanceGpr::estimate_factor_memory` | Pre-flight training and factoring memory estimation |
+| `FitMemoryEstimate` | Peak, fallback peak, retained, and per-buffer byte estimates |
