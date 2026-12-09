@@ -3993,6 +3993,15 @@ namespace
         ASSERT_FALSE(overflow.has_value());
         EXPECT_EQ(overflow.error().code(), cxxgpr::GprErrorCode::SizeOverflow);
 
+        // Boundary n where f32 train_phase_bytes fits in size_t, while MixedPrecision refinement/fallback overflows.
+        constexpr std::size_t boundary_n = 1239850262ULL;
+        const cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>> mp_model(
+            dk
+        );
+        const auto mp_overflow = mp_model.with_retain_distances(false).estimate_factor_memory(boundary_n);
+        ASSERT_FALSE(mp_overflow.has_value());
+        EXPECT_EQ(mp_overflow.error().code(), cxxgpr::GprErrorCode::SizeOverflow);
+
         constexpr std::size_t n = 128U;
         const auto f64_ret = cxxgpr::DistanceGpr<cxxgpr::optimizer::Lbfgs, cxxgpr::DoublePrecision>(dk)
                                  .with_retain_distances(true)
