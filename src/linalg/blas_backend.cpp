@@ -5396,9 +5396,9 @@ namespace cxxgpr::detail
         /// `x64-linux` Debug), those AVX-512 kernels spill vector temporaries onto a >90 KiB stack frame,
         /// overflowing small thread stacks (128 KiB). Routing those Debug calls to a compact scalar GEMM
         /// keeps stack usage bounded without affecting Release performance.
-        constexpr std::size_t kOpenBlasDebugSmallGemmMaxOps = 1'000'000U;
+        constexpr std::size_t k_open_blas_debug_small_gemm_max_ops = 1'000'000U;
 
-        /// @brief Returns true when `m * n * k <= kOpenBlasDebugSmallGemmMaxOps` without overflow.
+        /// @brief Returns true when `m * n * k <= k_open_blas_debug_small_gemm_max_ops` without overflow.
         /// @param[in] m Positive row count of `op(A)` and `C`.
         /// @param[in] n Positive column count of `op(B)` and `C`.
         /// @param[in] k Positive inner contraction dimension.
@@ -5407,8 +5407,8 @@ namespace cxxgpr::detail
             const std::size_t m, const std::size_t n, const std::size_t k
         ) noexcept
         {
-            return (m <= kOpenBlasDebugSmallGemmMaxOps) && (n <= kOpenBlasDebugSmallGemmMaxOps / m)
-                && (k <= (kOpenBlasDebugSmallGemmMaxOps / m) / n);
+            return (m <= k_open_blas_debug_small_gemm_max_ops) && (n <= k_open_blas_debug_small_gemm_max_ops / m)
+                && (k <= (k_open_blas_debug_small_gemm_max_ops / m) / n);
         }
 
         /// @brief Compact scalar column-major GEMM `C = alpha * op(A) * op(B) + beta * C`.

@@ -693,11 +693,16 @@ namespace
             }
             const cxxgpr::MatrixRef<double> x(x_buf.data(), n, d, n);
             std::vector<double> w_rfp(rfp_n, 0.25);
-            std::vector<double> k1(rfp_n, 0.0), k4(rfp_n, 0.0), scr(rfp_n, 0.0);
-            std::vector<double> g1(np, 0.0), g4(np, 0.0), partials(3U * n, 0.0);
+            std::vector<double> k1(rfp_n, 0.0);
+            std::vector<double> k4(rfp_n, 0.0);
+            std::vector<double> scr(rfp_n, 0.0);
+            std::vector<double> g1(np, 0.0);
+            std::vector<double> g4(np, 0.0);
+            std::vector<double> partials(3U * n, 0.0);
             auto n1 = compiled.make_rfp_nested_buffers(n);
             auto n4 = compiled.make_rfp_nested_buffers(n);
-            cxxgpr::NestedBuffers<double> w1, w4;
+            cxxgpr::NestedBuffers<double> w1;
+            cxxgpr::NestedBuffers<double> w4;
             w1.resize_rfp(weighted_depth, n);
             w4.resize_rfp(weighted_depth, n);
 
