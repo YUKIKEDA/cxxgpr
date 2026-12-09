@@ -100,6 +100,17 @@ The constructors take a pointer (`const T*` for `MatrixRef<T>`, `T*` for `Matrix
 `operator()` is unchecked on purpose, because it sits in inner loops. Use `col(j)`, which does guard the column index, when the index comes from outside.
 :::
 
+### Packed lower-triangle RFP views (`RfpRef` and `RfpMut`)
+
+Model Cholesky factors (`l_factor()`) use `RfpRef<T>` and `RfpMut<T>` over $n(n+1)/2$ scalars in BLAS/LAPACK normal lower Rectangular Full Packed order (`TRANSR='N'`, `UPLO='L'`), halving dense storage:
+
+| Member / helper | Meaning |
+|---|---|
+| `rfp_size(n)`, `checked_rfp_size(n)` | Returns $n(n+1)/2$ (`rfp_size`), or `SizeOverflow` on `std::size_t` overflow (`checked_rfp_size`). |
+| `RfpRef()` / `RfpMut()`, `from_span(span, order)` | Empty handle or checked factory verifying `span.size() == rfp_size(order)`. |
+| `data()`, `order()`, `size()`, `is_empty()`, `as_span()`, `as_ref()` | Pointer, matrix order $n$, packed scalar count `rfp_size(order())`, emptiness predicate, underlying contiguous span, and read-only view conversion (`RfpMut`). |
+| `operator()(row, col)`, `symmetric(row, col)` | Lower-triangle element (`row >= col`) or symmetric lookup across both triangles. |
+
 ## Choose the result and option types
 
 The prediction functions of `FittedGpr` and `LoadedGpr` use these types from `views.hpp`:
@@ -147,6 +158,7 @@ checked_mul(max, 2): size overflows std::size_t
 | `checked_mul(a, b)` | $a \cdot b$, or `SizeOverflow`. Returns 0 at once if either factor is 0. |
 | `column_major_len(n_rows, n_cols)` | $n_\text{rows} \cdot n_\text{cols}$ for a non-empty matrix. `EmptyInput` if either extent is 0, `SizeOverflow` on overflow. |
 | `packed_len(n)` | The packed lower-triangle length $n(n+1)/2$, computed without false intermediate overflow. |
+| `checked_rfp_size(n)` | Same as `packed_len(n)`, sized for `RfpRef` / `RfpMut` buffers. |
 
 ## Validate inputs yourself
 
@@ -220,9 +232,9 @@ See {doc}`install-and-link` for a sample of its output.
 
 | Symbol | Header | Section |
 |---|---|---|
-| `MatrixRef`, `MatrixMut` | `core/views.hpp` | Use `MatrixRef` and `MatrixMut` |
+| `MatrixRef`, `MatrixMut`, `RfpRef`, `RfpMut`, `rfp_size` | `core/views.hpp` | Use `MatrixRef` and `MatrixMut` |
 | `Triangle`, `VarianceKind`, `PredictOptions`, `Prediction`, `PredictiveCovariance` | `core/views.hpp` | Choose the result and option types |
-| `checked_add`, `checked_mul`, `column_major_len`, `packed_len` | `core/checked.hpp` | Guard against overflow |
+| `checked_add`, `checked_mul`, `column_major_len`, `packed_len`, `checked_rfp_size` | `core/checked.hpp` | Guard against overflow |
 | `require_nonempty`, `require_count`, `require_finite`, `validate_matrix`, `validate_training`, `validate_distance_targets`, `validate_query` | `core/checked.hpp` | Validate inputs yourself |
 | `DependencyVersion`, `BuildInfo`, `build_info`, `build_info_json` | `core/build_info.hpp` | Read build information at runtime |
 

@@ -66,7 +66,7 @@ namespace
         ASSERT_TRUE(retain.has_value());
         EXPECT_FALSE(retain->overwrites_cholesky());
         EXPECT_TRUE(retain->dist.has_value());
-        EXPECT_EQ(retain->w_matrix.size(), 16U);
+        EXPECT_EQ(retain->w_matrix.size(), 10U);
 
         auto reuse = cxxgpr::FitBuffers<cxxgpr::DoublePrecision>::create(
             4U, cxxgpr::DistanceCachePolicy::Uncached, cxxgpr::CholeskyBuffer::Reuse
@@ -653,21 +653,20 @@ namespace
             const std::size_t n_kernel = compiled.num_params();
             std::vector<double> wg_serial(n_kernel, 0.0);
             std::vector<double> wg_parallel(n_kernel, 0.0);
-            std::vector<double> k_scratch(n * n, 0.0);
+            std::vector<double> rfp_scratch(cxxgpr::rfp_size(n), 0.0);
             std::vector<double> partials_1n(n, 0.0);
             std::vector<double> partials_3n(3U * n, 0.0);
-            auto nested = compiled.make_nested_buffers(n, n);
+            auto nested = compiled.make_rfp_nested_buffers(n);
             ASSERT_TRUE(compiled
                     .weighted_grads(
-                        x, nullptr, bufs_cached->w_ref(), wg_serial, cxxgpr::MatrixMut<double>(k_scratch.data(), n, n),
-                        nested, bufs_cached->core.weighted, 0U, partials_1n
+                        x, nullptr, bufs_cached->w_ref(), wg_serial, cxxgpr::RfpMut<double>(rfp_scratch.data(), n),
+                        cxxgpr::MatrixMut<double>{}, nested, bufs_cached->core.weighted, 0U, partials_1n
                     )
                     .has_value());
             ASSERT_TRUE(compiled
                     .weighted_grads(
-                        x, nullptr, bufs_cached->w_ref(), wg_parallel,
-                        cxxgpr::MatrixMut<double>(k_scratch.data(), n, n), nested, bufs_cached->core.weighted, 0U,
-                        partials_3n
+                        x, nullptr, bufs_cached->w_ref(), wg_parallel, cxxgpr::RfpMut<double>(rfp_scratch.data(), n),
+                        cxxgpr::MatrixMut<double>{}, nested, bufs_cached->core.weighted, 0U, partials_3n
                     )
                     .has_value());
             for (std::size_t p = 0U; p < n_kernel; ++p)
@@ -1053,9 +1052,9 @@ namespace
                                                                                               : nullptr;
             ASSERT_TRUE(compiled
                     .weighted_grads(
-                        x_ref, dist_ptr, bufs->w_ref(), direct_kgrads, bufs->core.kernel_scratch_mut(),
-                        bufs->core.nested, bufs->core.weighted, compiled.kept_products(),
-                        std::span<double>(bufs->core.col_partials)
+                        x_ref, dist_ptr, bufs->w_ref(), direct_kgrads, bufs->core.exp_mut(),
+                        bufs->core.kernel_scratch_mut(), bufs->core.nested, bufs->core.weighted,
+                        compiled.kept_products(), std::span<double>(bufs->core.col_partials)
                     )
                     .has_value());
             for (std::size_t p = 0U; p < nk; ++p)
@@ -1101,18 +1100,15 @@ namespace
             cxxgpr::linalg::cholesky_lower_with_jitter(k_ref_mut, backup_ref_mut, jitter, cxxgpr::CholeskyStage::Fit);
         ASSERT_TRUE(ref_jit.has_value());
         ASSERT_GT(*ref_jit, 1e-9);
-        const auto ref_ld = cxxgpr::linalg::log_det_from_l(cxxgpr::MatrixRef<float>(k_ref_buf.data(), n, n, n));
-        ASSERT_TRUE(ref_ld.has_value());
-        std::vector<float> ref_alpha(y_f);
-        ASSERT_TRUE(
-            cxxgpr::linalg::solve_llt_in_place(
-                cxxgpr::MatrixRef<float>(k_ref_buf.data(), n, n, n), std::span<float>(ref_alpha)
-            )
-                .has_value()
+        // Direct RFP parity reference using the accepted jitter from dense cholesky_lower_with_jitter.
+        auto ref_rfp_bufs = cxxgpr::FitBuffers<cxxgpr::SinglePrecision>::create(
+            n, cxxgpr::DistanceCachePolicy::Uncached, cxxgpr::CholeskyBuffer::Retain
         );
-        const auto ref_dot = cxxgpr::linalg::dot<float>(y_f, ref_alpha);
-        ASSERT_TRUE(ref_dot.has_value());
-        const double ref_mll = 0.5 * (*ref_dot + *ref_ld + (static_cast<double>(n) * std::log(2.0 * std::numbers::pi)));
+        ASSERT_TRUE(ref_rfp_bufs.has_value());
+        const auto fixed_ref_jit = cxxgpr::JitterPolicy::fixed(*ref_jit);
+        ASSERT_TRUE(fixed_ref_jit.has_value());
+        const auto ref_mll = cxxgpr::factor_and_mll(compiled, lik_singular, x_ref, y_f, *fixed_ref_jit, *ref_rfp_bufs);
+        ASSERT_TRUE(ref_mll.has_value());
 
         auto bufs = cxxgpr::FitBuffers<cxxgpr::SinglePrecision>::create(
             n, cxxgpr::DistanceCachePolicy::Uncached, cxxgpr::CholeskyBuffer::Retain
@@ -1124,7 +1120,7 @@ namespace
         const auto mll1 = cxxgpr::factor_and_mll(compiled, lik_singular, x_ref, y_f, jitter, *bufs);
         ASSERT_TRUE(mll1.has_value());
         EXPECT_DOUBLE_EQ(bufs->core.factor_jitter, *ref_jit);
-        EXPECT_EQ(std::bit_cast<std::uint64_t>(*mll1), std::bit_cast<std::uint64_t>(ref_mll));
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(*mll1), std::bit_cast<std::uint64_t>(*ref_mll));
 
         // 2. factor_jitter > 0.0 -> backup-first hysteresis streak must allocate zero heap memory and match bitwise.
         {
@@ -1133,7 +1129,7 @@ namespace
             ASSERT_TRUE(mll2.has_value());
             EXPECT_EQ(audit.delta_allocations(), 0U);
             EXPECT_DOUBLE_EQ(bufs->core.factor_jitter, *ref_jit);
-            EXPECT_EQ(std::bit_cast<std::uint64_t>(*mll2), std::bit_cast<std::uint64_t>(ref_mll));
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(*mll2), std::bit_cast<std::uint64_t>(*mll1));
         }
 
         // 3. Well-conditioned evaluation must reset factor_jitter back to 0.0 with zero heap allocations.

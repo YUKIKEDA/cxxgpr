@@ -123,8 +123,11 @@ namespace cxxgpr
             std::vector<double> x_train_f64;
             /// @brief Transformed training targets in the refinement scalar.
             std::vector<Refine> y_transformed;
-            /// @brief Lower Cholesky factor of K + (noise + jitter) I, column-major n x n (owned or mapped).
+            /// @brief Lower Cholesky factor of K + (noise + jitter) I in normal lower RFP storage (owned or mapped).
             DistanceFactorStorage<Storage> l_factor;
+            /// @brief Double-precision lower RFP Cholesky factor retained after MixedPrecision fallback (owned or
+            /// mapped).
+            DistanceFactorStorage<double> l_factor_f64;
             /// @brief Weights alpha = (K + (noise + jitter) I)^-1 y.
             std::vector<Refine> alpha;
             /// @brief Number of training points.
@@ -178,6 +181,10 @@ namespace cxxgpr
             std::vector<double> xq_block64;
             /// @brief Reusable double nested tree buffers (depth x n x min(m, 32)) for ReevaluateKernel predictions.
             NestedBuffers<double> nested64;
+            /// @brief Prior diagonal k(x*, x*) in double precision when a double fallback factor is active.
+            std::vector<double> k_ss64;
+            /// @brief Scratch of the double prior-diagonal evaluation when a double fallback factor is active.
+            std::vector<double> diag_scratch64;
         };
 
         /// @brief Borrowed training configuration passed to the out-of-line engine.
@@ -258,10 +265,10 @@ namespace cxxgpr
         /// @param[in] y_raw Raw training targets.
         /// @param[in] input_transform Fitted coordinate transform (WithPoints only).
         /// @param[in] target_transform Fitted target transform.
-        /// @param[in] l_factor Lower Cholesky factor, column-major n x n.
+        /// @param[in] l_factor Lower Cholesky factor in normal lower RFP storage (`float` or `double` span).
         /// @param[in] alpha Weights in the transformed target space.
         /// @param[in] factor_jitter Accepted diagonal jitter.
-        /// @param[in] l_keepalive Owner of a read-only mapping behind l_factor; when non-null and the storage is
+        /// @param[in] l_keepalive Owner of a read-only mapping behind l_factor; when non-null and the factor scalar is
         /// double, the payload views l_factor instead of copying it.
         /// @return Fitted payload, or GprError describing the first failing check.
         /// @retval GprErrorCode::PersistFailed When the factor or the weights are not usable.
@@ -278,7 +285,7 @@ namespace cxxgpr
             std::span<const double> y_raw,
             const std::shared_ptr<const transform::FittedInputTransform>& input_transform,
             const std::shared_ptr<const transform::FittedTargetTransform>& target_transform,
-            std::span<const typename P::Storage> l_factor,
+            std::variant<std::span<const float>, std::span<const double>> l_factor,
             std::span<const typename P::Refine> alpha,
             double factor_jitter,
             std::shared_ptr<const void> l_keepalive
@@ -848,13 +855,42 @@ namespace cxxgpr
         /// @return Weight vector of length n.
         [[nodiscard]] std::span<const Refine> alpha() const noexcept { return payload_->alpha; }
 
-        /// @brief Returns a view of the lower Cholesky factor, column-major n x n (strictly upper entries are unused).
-        /// @return Factor view.
-        [[nodiscard]] MatrixRef<Storage> l_factor() const noexcept
+        /// @brief Returns a read-only view of the normal lower RFP Cholesky factor L.
+        /// @details Empty when MixedPrecision fell back to direct double Cholesky; inspect l_factor_f64() instead.
+        /// @return Normal lower RFP factor view of order n_train(), or an empty view when a double fallback factor is
+        /// active.
+        [[nodiscard]] RfpRef<Storage> l_factor() const noexcept
         {
-            return MatrixRef<Storage>(
-                payload_->l_factor.data(), payload_->n_train, payload_->n_train, payload_->n_train
+            return RfpRef<Storage>(
+                payload_->l_factor.data(), payload_->l_factor.view().empty() ? std::size_t{0} : payload_->n_train
             );
+        }
+
+        /// @brief Returns a read-only view of the double-precision normal lower RFP factor when DoublePrecision or a
+        /// MixedPrecision fallback factor is active.
+        /// @return Normal lower RFP double factor view of order n_train(), or an empty view otherwise.
+        [[nodiscard]] RfpRef<double> l_factor_f64() const noexcept
+        {
+            if constexpr (std::same_as<Storage, double>)
+            {
+                return RfpRef<double>(
+                    payload_->l_factor.data(), payload_->l_factor.view().empty() ? std::size_t{0} : payload_->n_train
+                );
+            }
+            else
+            {
+                return RfpRef<double>(
+                    payload_->l_factor_f64.data(),
+                    payload_->l_factor_f64.view().empty() ? std::size_t{0} : payload_->n_train
+                );
+            }
+        }
+
+        /// @brief Reports whether inference and factor serialization use a double-precision RFP Cholesky factor.
+        /// @return True for DoublePrecision and for MixedPrecision fits that retained a double fallback factor.
+        [[nodiscard]] bool uses_f64_factor() const noexcept
+        {
+            return std::same_as<Storage, double> || !payload_->l_factor_f64.view().empty();
         }
 
         /// @brief Returns the mixed-precision refinement summary of the final weights.

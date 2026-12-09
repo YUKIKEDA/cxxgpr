@@ -656,6 +656,18 @@ namespace cxxgpr
         /// @return Pre-sized NestedBuffers<T> ready for zero-allocation evaluation calls.
         [[nodiscard]] NestedBuffers<T> make_nested_buffers(std::size_t rows, std::size_t cols) const;
 
+        /// @brief Returns true when any compiled leaf in the distance tree is a `CustomKernel`.
+        /// @details Used by RFP callers to determine whether auxiliary dense `(n, n)` scratch is required.
+        /// @return True if at least one leaf is a `CustomKernel`, false otherwise.
+        [[nodiscard]] bool has_custom_leaf() const noexcept;
+
+        /// @brief Allocates a reusable `NestedBuffers<T>` pool sized for normal lower RFP evaluation of order `order`.
+        /// @details Sizes RFP levels to `nested_depth()` and allocates dense fallback levels only when
+        /// `has_custom_leaf()` is true.
+        /// @param[in] order Matrix order `n`.
+        /// @return Pre-sized `NestedBuffers<T>` workspace for RFP calls.
+        [[nodiscard]] NestedBuffers<T> make_rfp_nested_buffers(std::size_t order) const;
+
         /// @brief Writes flattened log-space hyperparameters into out.
         /// @details Traverses leaves in depth-first left-to-right order.
         /// @param[out] out Destination span of length num_params().
@@ -772,6 +784,33 @@ namespace cxxgpr
             MatrixMut<T> out,
             Triangle uplo,
             MatrixMut<T> scratch
+        ) const;
+
+        /// @brief Evaluates the symmetric training Gram matrix directly into normal lower RFP storage.
+        /// @details Uses caller-supplied RFP scratch and pre-allocated RFP nested buffers without full-matrix padding.
+        /// @param[in] store Pre-validated square `CheckedDistanceStore` matching this kernel's slots.
+        /// @param[in] x Optional point coordinate matrix (required when `requires_points()` is true).
+        /// @param[out] out Normal lower RFP destination Gram matrix view of order `store.rows()`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `store.rows()`.
+        /// @param[in,out] nested Pre-allocated NestedBuffers sized via `resize_rfp(nested_depth(), n)`.
+        /// @return Empty expected value on success, or a structured `GprError` on validation or buffer failure.
+        [[nodiscard]] std::expected<void, GprError> apply(
+            const CheckedDistanceStore<T>& store,
+            std::optional<MatrixRef<T>> x,
+            RfpMut<T> out,
+            RfpMut<T> scratch,
+            NestedBuffers<T>& nested
+        ) const;
+
+        /// @brief Evaluates the symmetric training Gram matrix into RFP storage using temporary nested buffers.
+        /// @details Convenience overload allocating temporary NestedBuffers via `make_rfp_nested_buffers()`.
+        /// @param[in] store Pre-validated square `CheckedDistanceStore` matching this kernel's slots.
+        /// @param[in] x Optional point coordinate matrix (required when `requires_points()` is true).
+        /// @param[out] out Normal lower RFP destination Gram matrix view of order `store.rows()`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `store.rows()`.
+        /// @return Empty expected value on success, or a structured `GprError` on validation or buffer failure.
+        [[nodiscard]] std::expected<void, GprError> apply(
+            const CheckedDistanceStore<T>& store, std::optional<MatrixRef<T>> x, RfpMut<T> out, RfpMut<T> scratch
         ) const;
 
         /// @brief Evaluates the cross-covariance matrix from a validated rectangular store.

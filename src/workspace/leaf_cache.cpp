@@ -56,12 +56,13 @@ namespace cxxgpr
     /// @param[in] n_leaves Number of kernel leaves in the flattened CompiledKernel tree.
     /// @param[in] n Training sample count (matrix order).
     /// @param[in] ard_dims_per_leaf Optional per-leaf ARD dimension counts (`0` for non-ARD leaves).
+    /// @param[in] rfp_mode True to lay out cached leaf slots in normal lower RFP storage.
     /// @return Empty expected on success, or GprError on overflow or dimension metadata mismatch.
     /// @retval GprErrorCode::SizeOverflow When buffer element counts overflow std::size_t.
     /// @retval GprErrorCode::LengthMismatch When ard_dims_per_leaf is non-empty and its size != n_leaves.
     template <KernelScalarConcept T>
-    std::expected<void, GprError> LeafCache<T>::resize(
-        std::size_t n_leaves, std::size_t n, std::span<const std::size_t> ard_dims_per_leaf
+    std::expected<void, GprError> LeafCache<T>::resize_impl(
+        std::size_t n_leaves, std::size_t n, std::span<const std::size_t> ard_dims_per_leaf, bool rfp_mode
     )
     {
         if (!ard_dims_per_leaf.empty() && ard_dims_per_leaf.size() != n_leaves)
@@ -69,9 +70,10 @@ namespace cxxgpr
             return std::unexpected(GprError::length_mismatch("ARD dimension metadata count mismatch"));
         }
 
-        // Preserve primed state and existing capacity whenever shape and ARD capacities already suffice.
+        // Preserve primed state and existing capacity whenever shape, layout, and ARD capacities already suffice.
         bool can_reuse =
-            (n_leaves_ == n_leaves && order_ == n && dirty_.size() == n_leaves && gram_views_.size() == n_leaves
+            (rfp_mode_ == rfp_mode && n_leaves_ == n_leaves && order_ == n && dirty_.size() == n_leaves
+                && (rfp_mode ? (rfp_views_.size() == n_leaves) : (gram_views_.size() == n_leaves))
                 && ard_s2_offsets_.size() == n_leaves && ard_ls_offsets_.size() == n_leaves
                 && ard_ls_capacities_.size() == n_leaves && ard_s2_valid_.size() == n_leaves
                 && ard_inc_steps_.size() == n_leaves && trial_modified_.size() == n_leaves
@@ -94,7 +96,7 @@ namespace cxxgpr
             }
         }
 
-        auto mat_len = checked_mul(n, n);
+        auto mat_len = rfp_mode ? checked_rfp_size(n) : checked_mul(n, n);
         if (!mat_len.has_value())
         {
             return std::unexpected(std::move(mat_len).error());
@@ -104,17 +106,12 @@ namespace cxxgpr
         {
             return std::unexpected(std::move(total_len).error());
         }
-        auto n_plus_one = checked_add(n, std::size_t{1});
-        if (!n_plus_one.has_value())
+        auto rfp_n = checked_rfp_size(n);
+        if (!rfp_n.has_value())
         {
-            return std::unexpected(std::move(n_plus_one).error());
+            return std::unexpected(std::move(rfp_n).error());
         }
-        auto n_np1 = checked_mul(n, *n_plus_one);
-        if (!n_np1.has_value())
-        {
-            return std::unexpected(std::move(n_np1).error());
-        }
-        const std::size_t per_dim = *n_np1 / 2U;
+        const std::size_t per_dim = *rfp_n;
 
         std::vector<std::size_t> next_ls_caps(n_leaves, 0U);
         std::vector<std::size_t> next_ls_offsets(n_leaves, 0U);
@@ -149,15 +146,29 @@ namespace cxxgpr
             }
         }
 
-        // Partition contiguous storage into n_leaves column-major n x n MatrixRef views and O(n^2) ARD s^2 slots.
+        // Partition contiguous storage into per-leaf views and O(n^2) ARD s^2 slots.
         n_leaves_ = n_leaves;
         order_ = n;
         ard_per_dim_ = per_dim;
+        rfp_mode_ = rfp_mode;
         storage_.assign(*total_len, T{0});
-        gram_views_.resize(n_leaves_);
-        for (std::size_t idx = 0; idx < n_leaves_; ++idx)
+        if (rfp_mode_)
         {
-            gram_views_[idx] = MatrixRef<T>(storage_.data() + (idx * *mat_len), order_, order_, order_);
+            gram_views_.clear();
+            rfp_views_.resize(n_leaves_);
+            for (std::size_t idx = 0; idx < n_leaves_; ++idx)
+            {
+                rfp_views_[idx] = RfpRef<T>(storage_.data() + (idx * *mat_len), order_);
+            }
+        }
+        else
+        {
+            rfp_views_.clear();
+            gram_views_.resize(n_leaves_);
+            for (std::size_t idx = 0; idx < n_leaves_; ++idx)
+            {
+                gram_views_[idx] = MatrixRef<T>(storage_.data() + (idx * *mat_len), order_, order_, order_);
+            }
         }
         dirty_.assign(n_leaves_, 1U);
         trial_modified_.assign(n_leaves_, 0U);
@@ -172,6 +183,34 @@ namespace cxxgpr
         primed_ = false;
         has_pending_ = false;
         return {};
+    }
+
+    /// @brief Allocates or resizes leaf Gram slots for dense column-major storage.
+    /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @param[in] n_leaves Number of kernel leaves.
+    /// @param[in] n Matrix order.
+    /// @param[in] ard_dims_per_leaf Optional per-leaf ARD dimension counts.
+    /// @return Empty expected on success or GprError on size overflow / metadata mismatch.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> LeafCache<T>::resize(
+        std::size_t n_leaves, std::size_t n, std::span<const std::size_t> ard_dims_per_leaf
+    )
+    {
+        return resize_impl(n_leaves, n, ard_dims_per_leaf, false);
+    }
+
+    /// @brief Allocates or resizes leaf Gram slots for normal lower RFP storage.
+    /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @param[in] n_leaves Number of kernel leaves.
+    /// @param[in] n Matrix order.
+    /// @param[in] ard_dims_per_leaf Optional per-leaf ARD dimension counts.
+    /// @return Empty expected on success or GprError on size overflow / metadata mismatch.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> LeafCache<T>::resize_rfp(
+        std::size_t n_leaves, std::size_t n, std::span<const std::size_t> ard_dims_per_leaf
+    )
+    {
+        return resize_impl(n_leaves, n, ard_dims_per_leaf, true);
     }
 
     /// @brief Validates params against change_indices using bit-exact comparison and marks dirty leaves.
@@ -430,6 +469,16 @@ namespace cxxgpr
     /// @param[in,out] scratch Non-aliasing n x n scratch matrix view for tree combination.
     /// @param[in,out] nested Pre-allocated NestedBuffers with depth >= kernel.nested_depth() and shape >= n x n.
     /// @return Empty expected on success or GprError if evaluation fails.
+    /// @brief Primes all leaf RFP slots at `params` and combines the composite RFP Gram matrix.
+    /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @param[in] kernel Compiled kernel expression tree.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[in] dist_cache Optional precomputed distance cache.
+    /// @param[in] params Full initial parameter vector.
+    /// @param[out] out Normal lower RFP destination Gram matrix.
+    /// @param[in,out] scratch Non-aliasing order-n RFP scratch view.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @return Empty expected on success, or GprError on validation or evaluation failure.
     template <KernelScalarConcept T>
     std::expected<void, GprError> LeafCache<T>::prime(
         const CompiledKernel<T>& kernel,
@@ -526,8 +575,10 @@ namespace cxxgpr
                 );
                 bool s2_valid = ard_s2_valid_[leaf_idx] != 0U;
                 std::size_t inc_steps = ard_inc_steps_[leaf_idx];
-                if (auto res = kernel.commit_leaf_ard_s2(leaf_idx, x, dist_cache, s2_buf, prev_ls, s2_valid, inc_steps);
-                    !res.has_value())
+                auto res = rfp_mode_
+                    ? kernel.commit_leaf_ard_s2_rfp(leaf_idx, x, dist_cache, s2_buf, prev_ls, s2_valid, inc_steps)
+                    : kernel.commit_leaf_ard_s2(leaf_idx, x, dist_cache, s2_buf, prev_ls, s2_valid, inc_steps);
+                if (!res.has_value())
                 {
                     invalidate();
                     return res;
@@ -559,14 +610,169 @@ namespace cxxgpr
         return dirty_[leaf_idx] != 0U;
     }
 
-    /// @brief Returns a mutable n x n column-major view of the cached Gram matrix for leaf_idx.
-    /// @details Returns an empty MatrixMut<T> when leaf_idx >= n_leaves_.
+    /// @brief Incrementally evaluates dirty leaves in RFP storage and combines the composite Gram matrix.
+    /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @param[in] kernel Compiled kernel expression tree.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[in] dist_cache Optional precomputed distance cache.
+    /// @param[in] params Full candidate parameter vector.
+    /// @param[in] change_indices Indices of parameters allowed to differ from baseline.
+    /// @param[in] total_params Expected full parameter count.
+    /// @param[out] out Normal lower RFP destination Gram matrix.
+    /// @param[in,out] scratch Non-aliasing order-n RFP scratch view.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @param[in] commit_immediately True to commit accepted baseline state immediately.
+    /// @return Empty expected on success, or GprError on validation or evaluation failure.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> LeafCache<T>::evaluate_incremental(
+        const CompiledKernel<T>& kernel,
+        MatrixRef<T> x,
+        const DistanceCache<T>* dist_cache,
+        std::span<const double> params,
+        std::span<const std::size_t> change_indices,
+        std::size_t total_params,
+        RfpMut<T> out,
+        RfpMut<T> scratch,
+        NestedBuffers<T>& nested,
+        bool commit_immediately
+    )
+    {
+        if (x.is_empty() || x.data() == nullptr)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        if (auto sized = resize_rfp(kernel.num_leaves(), x.rows(), kernel.ard_dims_per_leaf()); !sized.has_value())
+        {
+            return sized;
+        }
+        if (auto prep = prepare_step(params, change_indices, kernel, total_params); !prep.has_value())
+        {
+            return prep;
+        }
+
+        std::ranges::fill(trial_modified_, 0U);
+
+        for (std::size_t leaf_idx = 0U; leaf_idx < n_leaves_; ++leaf_idx)
+        {
+            if (dirty_[leaf_idx] == 0U)
+            {
+                continue;
+            }
+            RfpMut<T> slot = leaf_gram_rfp_mut(leaf_idx);
+            const std::span<T> s2_buf = (ard_s2_offsets_[leaf_idx] != k_no_s2_slot_)
+                ? std::span<T>(ard_s2_storage_.data() + ard_s2_offsets_[leaf_idx], ard_per_dim_)
+                : std::span<T>{};
+            const std::span<double> prev_ls(
+                ard_prev_ls_.data() + ard_ls_offsets_[leaf_idx], ard_ls_capacities_[leaf_idx]
+            );
+            bool s2_valid = ard_s2_valid_[leaf_idx] != 0U;
+            std::size_t inc_steps = ard_inc_steps_[leaf_idx];
+            auto eval_res = kernel.apply_leaf_incremental(
+                leaf_idx, x, dist_cache, slot, nested, s2_buf, prev_ls, s2_valid, inc_steps, commit_immediately
+            );
+            if (!eval_res.has_value())
+            {
+                invalidate();
+                return eval_res;
+            }
+            if (commit_immediately)
+            {
+                ard_s2_valid_[leaf_idx] = s2_valid ? 1U : 0U;
+                ard_inc_steps_[leaf_idx] = inc_steps;
+                stale_after_reject_[leaf_idx] = 0U;
+            }
+            else
+            {
+                trial_modified_[leaf_idx] = 1U;
+            }
+            dirty_[leaf_idx] = 0U;
+        }
+
+        if (auto comb = kernel.combine_from_leaf_grams(rfp_views_, out, scratch, nested); !comb.has_value())
+        {
+            invalidate();
+            return comb;
+        }
+        if (commit_immediately)
+        {
+            return record(params);
+        }
+        last_eval_params_.resize(params.size());
+        std::ranges::copy(params, last_eval_params_.begin());
+        pending_params_.resize(params.size());
+        std::ranges::copy(params, pending_params_.begin());
+        has_pending_ = true;
+        return {};
+    }
+
+    /// @brief Primes all leaf RFP slots at `params` and combines the composite RFP Gram matrix.
+    /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @param[in] kernel Compiled kernel expression tree.
+    /// @param[in] x Column-major n x d training coordinate matrix.
+    /// @param[in] dist_cache Optional precomputed distance cache.
+    /// @param[in] params Full initial parameter vector.
+    /// @param[out] out Normal lower RFP destination Gram matrix.
+    /// @param[in,out] scratch Non-aliasing order-n RFP scratch view.
+    /// @param[in,out] nested Reusable nested workspace pool.
+    /// @return Empty expected on success, or GprError on validation or evaluation failure.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> LeafCache<T>::prime(
+        const CompiledKernel<T>& kernel,
+        MatrixRef<T> x,
+        const DistanceCache<T>* dist_cache,
+        std::span<const double> params,
+        RfpMut<T> out,
+        RfpMut<T> scratch,
+        NestedBuffers<T>& nested
+    )
+    {
+        if (x.is_empty() || x.data() == nullptr)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        if (auto sized = resize_rfp(kernel.num_leaves(), x.rows(), kernel.ard_dims_per_leaf()); !sized.has_value())
+        {
+            return sized;
+        }
+        mark_all_dirty();
+        for (std::size_t leaf_idx = 0U; leaf_idx < n_leaves_; ++leaf_idx)
+        {
+            RfpMut<T> slot = leaf_gram_rfp_mut(leaf_idx);
+            const std::span<T> s2_buf = (ard_s2_offsets_[leaf_idx] != k_no_s2_slot_)
+                ? std::span<T>(ard_s2_storage_.data() + ard_s2_offsets_[leaf_idx], ard_per_dim_)
+                : std::span<T>{};
+            const std::span<double> prev_ls(
+                ard_prev_ls_.data() + ard_ls_offsets_[leaf_idx], ard_ls_capacities_[leaf_idx]
+            );
+            bool s2_valid = false;
+            std::size_t inc_steps = 0U;
+            if (auto res = kernel.apply_leaf_incremental(
+                    leaf_idx, x, dist_cache, slot, nested, s2_buf, prev_ls, s2_valid, inc_steps, true
+                );
+                !res.has_value())
+            {
+                invalidate();
+                return res;
+            }
+            ard_s2_valid_[leaf_idx] = s2_valid ? 1U : 0U;
+            ard_inc_steps_[leaf_idx] = inc_steps;
+            dirty_[leaf_idx] = 0U;
+        }
+        if (auto comb = kernel.combine_from_leaf_grams(rfp_views_, out, scratch, nested); !comb.has_value())
+        {
+            invalidate();
+            return comb;
+        }
+        return record(params);
+    }
+
+    /// @brief Returns a mutable n x n column-major view of the cached Gram matrix for leaf_idx in dense mode.
     /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
     /// @param[in] leaf_idx Zero-based leaf index in [0, num_leaves()).
-    /// @return Mutable n x n column-major view of leaf_idx storage.
+    /// @return Mutable n x n column-major view, or empty view in RFP mode / out-of-range index.
     template <KernelScalarConcept T> MatrixMut<T> LeafCache<T>::leaf_gram_mut(std::size_t leaf_idx) noexcept
     {
-        if (leaf_idx >= n_leaves_)
+        if (rfp_mode_ || leaf_idx >= n_leaves_)
         {
             return {};
         }
@@ -581,11 +787,38 @@ namespace cxxgpr
     /// @return Immutable n x n column-major view of leaf_idx storage.
     template <KernelScalarConcept T> MatrixRef<T> LeafCache<T>::leaf_gram(std::size_t leaf_idx) const noexcept
     {
-        if (leaf_idx >= n_leaves_)
+        if (rfp_mode_ || leaf_idx >= n_leaves_)
         {
             return {};
         }
         return gram_views_[leaf_idx];
+    }
+
+    /// @brief Returns a mutable normal lower RFP view of the cached Gram matrix for leaf_idx in RFP mode.
+    /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @param[in] leaf_idx Zero-based leaf index in [0, num_leaves()).
+    /// @return Mutable RfpMut<T> view, or empty view in dense mode / out-of-range index.
+    template <KernelScalarConcept T> RfpMut<T> LeafCache<T>::leaf_gram_rfp_mut(std::size_t leaf_idx) noexcept
+    {
+        if (!rfp_mode_ || leaf_idx >= n_leaves_)
+        {
+            return {};
+        }
+        const std::size_t mat_len = rfp_size(order_);
+        return {storage_.data() + (leaf_idx * mat_len), order_};
+    }
+
+    /// @brief Returns an immutable normal lower RFP view of the cached Gram matrix for leaf_idx in RFP mode.
+    /// @tparam T Floating-point kernel scalar type satisfying KernelScalarConcept.
+    /// @param[in] leaf_idx Zero-based leaf index in [0, num_leaves()).
+    /// @return Immutable RfpRef<T> view, or empty view in dense mode / out-of-range index.
+    template <KernelScalarConcept T> RfpRef<T> LeafCache<T>::leaf_gram_rfp(std::size_t leaf_idx) const noexcept
+    {
+        if (!rfp_mode_ || leaf_idx >= n_leaves_)
+        {
+            return {};
+        }
+        return rfp_views_[leaf_idx];
     }
 
     template class LeafCache<double>;

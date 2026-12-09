@@ -2151,6 +2151,10 @@ namespace cxxgpr::persist::detail
             {    "y_unfitted",                                                                 std::move(y_unf)},
             {   "y_transform",                                                                 std::move(y_fit)},
         };
+        if (input.has_factor)
+        {
+            root["factor_layout"] = "rfp";
+        }
         if (input.precision_kind == PersistPrecisionKind::MixedPromote
             || input.precision_kind == PersistPrecisionKind::MixedReevaluate)
         {
@@ -2312,6 +2316,24 @@ namespace cxxgpr::persist::detail
             {
                 return std::unexpected(config_err("factor_jitter must be finite and non-negative"));
             }
+        }
+
+        const auto layout_opt = optional_string(root, "factor_layout", "dense");
+        if (!layout_opt.has_value())
+        {
+            return std::unexpected(layout_opt.error());
+        }
+        if (*layout_opt == "dense")
+        {
+            cfg.factor_layout = FactorLayout::Dense;
+        }
+        else if (*layout_opt == "rfp")
+        {
+            cfg.factor_layout = FactorLayout::Rfp;
+        }
+        else
+        {
+            return std::unexpected(config_err("unknown factor_layout"));
         }
 
         // Decode precision and mixed-precision residual formula settings.
@@ -2584,6 +2606,10 @@ namespace cxxgpr::persist::detail
              : "distance_only"},
              {"slots", std::move(slots)}}                                                                      },
         };
+        if (input.has_factor)
+        {
+            root["factor_layout"] = "rfp";
+        }
         if (!res_str.empty())
         {
             root["residual"] = res_str;

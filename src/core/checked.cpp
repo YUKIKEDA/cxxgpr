@@ -95,6 +95,34 @@ namespace cxxgpr
             return {};
         }
 
+        /// @brief Checks that a contiguous buffer holds an order-n normal lower RFP array.
+        /// @details Enforces EmptyInput -> SizeOverflow -> LengthMismatch in order.
+        /// @param[in] span_size Number of elements in the supplied buffer.
+        /// @param[in] order Declared square matrix order.
+        /// @return Empty expected on valid shape, or GprError on violation.
+        /// @retval GprErrorCode::EmptyInput When span_size == 0 or order == 0.
+        /// @retval GprErrorCode::SizeOverflow When order * (order + 1) / 2 overflows std::size_t.
+        /// @retval GprErrorCode::LengthMismatch When span_size != order * (order + 1) / 2.
+        std::expected<void, GprError> check_rfp_span_shape(std::size_t span_size, std::size_t order)
+        {
+            if (span_size == 0U || order == 0U)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            auto expected = packed_len(order);
+            if (!expected.has_value())
+            {
+                return std::unexpected(std::move(expected).error());
+            }
+            if (span_size != *expected)
+            {
+                return std::unexpected(
+                    GprError::length_mismatch(std::format("expected {} rfp values, got {}", *expected, span_size))
+                );
+            }
+            return {};
+        }
+
     }  // namespace detail
 
     /// @brief Adds two std::size_t counts, returning SizeOverflow on unsigned wraparound.
@@ -164,6 +192,21 @@ namespace cxxgpr
         }
         // Compute (n + 1) / 2 as n / 2 + 1 to avoid wrapping when n == SIZE_MAX.
         return checked_mul(n, (n / 2U) + 1U);
+    }
+
+    /// @brief Computes non-empty normal lower RFP element count n * (n + 1) / 2.
+    /// @details Rejects n == 0 with EmptyInput before checking packed_len(n).
+    /// @param[in] n Matrix order (must be >= 1).
+    /// @return Packed RFP element count, or GprError on zero or overflowing order.
+    /// @retval GprErrorCode::EmptyInput When n == 0.
+    /// @retval GprErrorCode::SizeOverflow When n * (n + 1) / 2 overflows std::size_t.
+    std::expected<std::size_t, GprError> checked_rfp_size(std::size_t n) noexcept
+    {
+        if (n == 0U)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        return packed_len(n);
     }
 
     /// @brief Rejects a zero count with EmptyInput.

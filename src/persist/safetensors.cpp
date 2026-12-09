@@ -427,6 +427,19 @@ namespace cxxgpr::persist::detail
         return records_.contains(std::string(name));
     }
 
+    /// @brief Returns the declared dtype of tensor @p name when present in the Safetensors index.
+    /// @param[in] name Tensor key name to query.
+    /// @return Declared TensorDtype or std::nullopt when missing.
+    std::optional<TensorDtype> MappedSafetensors::dtype_of(std::string_view name) const
+    {
+        const auto it = records_.find(std::string(name));
+        if (it == records_.end())
+        {
+            return std::nullopt;
+        }
+        return it->second.dtype;
+    }
+
     /// @brief Returns a validated, zero-copy F64 span directly referencing mapped memory.
     /// @details Checks tensor existence, dtype F64, shape equality, 8-byte alignment, and finiteness of all elements.
     /// @param[in] name Tensor key name to look up.

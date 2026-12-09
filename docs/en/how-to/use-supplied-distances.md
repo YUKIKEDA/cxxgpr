@@ -131,7 +131,7 @@ Check by hand: the angles $0$ and $0.5$ are $0.5$ apart, so $K_{10} = 2e^{-0.5} 
 | $\partial K/\partial\log\theta_p$ | `grad` |
 | $\partial^2 K/\partial\log\theta_i\partial\log\theta_j$ | `hess` |
 
-Each has an overload that takes a `NestedBuffers` for allocation-free use, and one that allocates. `make_nested_buffers`, `nested_depth`, `num_params`, `num_leaves`, `get_params`, `set_params`, `bounds_into`, `parameter_bindings`, `slots`, `kernel_exp` and `set_kernel_exp` behave as on `CompiledKernel`. `requires_points` tells you whether the kernel also reads coordinates.
+Each has an overload that takes a `NestedBuffers` for allocation-free use, and one that allocates. `make_nested_buffers`, `make_rfp_nested_buffers`, `nested_depth`, `num_params`, `num_leaves`, `has_custom_leaf`, `get_params`, `set_params`, `bounds_into`, `parameter_bindings`, `slots`, `kernel_exp` and `set_kernel_exp` behave as on `CompiledKernel`. `requires_points` tells you whether the kernel also reads coordinates.
 
 Cross-covariances between query and training points use a table with one row per query. `prepare_cross` builds the store, and white noise contributes nothing:
 
@@ -228,6 +228,6 @@ The packed ARD layout stores $d$ blocks, one per feature, each holding the lower
 | `DistanceKernel<Mode>` | Expression tree: `with_points`, `num_params`, `get_params`, `set_params`, `bounds_into`, `parameter_bindings`, `slots`, `num_scalar_slots`, `num_ard_slots`, `compile`, `operator+`, `operator*` |
 | `DistanceSource` | `bind_scalar` (`double`/`float`), `bind_ard` (`double`/`float`), `tidy`, `tidy_tolerance`, `assume_valid`, `assumes_valid` |
 | `CheckedDistanceStore<T>` | Copyable ($O(1)$ shared immutable storage) and movable validated tables: `rows`, `cols`, `is_square` |
-| `CompiledDistanceKernel<T>` | `num_params`, `num_leaves`, `requires_points`, `nested_depth`, `kernel_exp`, `set_kernel_exp`, `make_nested_buffers`, `get_params`, `set_params`, `bounds_into`, `parameter_bindings`, `slots`, `prepare_square`, `prepare_cross`, `apply`, `apply_cross`, `fill_diag`, `grad`, `hess` |
+| `CompiledDistanceKernel<T>` | `num_params`, `num_leaves`, `requires_points`, `has_custom_leaf`, `nested_depth`, `kernel_exp`, `set_kernel_exp`, `make_nested_buffers`, `make_rfp_nested_buffers`, `get_params`, `set_params`, `bounds_into`, `parameter_bindings`, `slots`, `prepare_square`, `prepare_cross`, `apply`, `apply_cross`, `fill_diag`, `grad`, `hess` |
 | `DistanceCachePolicy` | `Cached`, `Uncached` |
 | `DistanceCache<T>` | `build`, `ensure`, `reset`, `policy`, `num_points`, `num_dims`, `has_dist`, `has_ard`, `dist_view`, `dist_mut`, `ard_packed`, `ard_packed_mut` |

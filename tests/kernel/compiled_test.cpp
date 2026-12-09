@@ -18,6 +18,10 @@
 #include "allocation_audit.hpp"
 #include "small_stack.hpp"
 
+#ifdef _OPENMP
+#    include <omp.h>
+#endif
+
 namespace
 {
 
@@ -518,6 +522,216 @@ namespace
         }
         );
         ASSERT_TRUE(ran);
+    }
+
+    /// @brief Verifies RFP evaluation and weighted gradients match dense across built-in, composite, and custom
+    /// kernels.
+    TEST(CompiledKernelRfpTest, BuiltinCompositeAndCustomMatchDenseAndParallelDeterminism)
+    {
+        // Exercise both odd and even orders including an OpenMP-parallel size.
+        const std::array<std::size_t, 5> orders{1U, 2U, 7U, 8U, 135U};
+        constexpr std::size_t d = 3U;
+
+        const auto c1 = cxxgpr::ConstantKernel::create(1.4).value();
+        const auto c2 = cxxgpr::ConstantKernel::create(0.8).value();
+        const auto k_rbf = cxxgpr::RbfArdKernel::create(std::array<double, 3>{0.7, 1.3, 2.1}).value();
+        const auto k_mat =
+            cxxgpr::MaternArdKernel::create(std::array<double, 3>{0.9, 1.4, 0.6}, cxxgpr::MaternNu::ThreeHalves)
+                .value();
+        const auto k_rq = cxxgpr::RationalQuadraticArdKernel::create(std::array<double, 3>{1.1, 0.8, 1.5}, 1.7).value();
+        const auto k_per = cxxgpr::PeriodicKernel::create(1.2, 2.5).value();
+        const auto k_lin = cxxgpr::LinearKernel::create(0.6).value();
+        const auto k_wht = cxxgpr::WhiteKernel::create(0.05).value();
+
+        const cxxgpr::KernelSpec builtin_spec =
+            ((cxxgpr::KernelSpec(c1) * cxxgpr::KernelSpec(k_rbf))
+                + (cxxgpr::KernelSpec(c2) * (cxxgpr::KernelSpec(k_mat) + cxxgpr::KernelSpec(k_rq))))
+            + cxxgpr::KernelSpec(k_per) + cxxgpr::KernelSpec(k_lin) + cxxgpr::KernelSpec(k_wht);
+
+        const auto compiled = builtin_spec.compile<double>();
+        EXPECT_FALSE(compiled.has_custom_leaf());
+
+        const std::size_t keep_p = compiled.kept_products();
+        const std::size_t kept_depth = compiled.kept_buffers(keep_p);
+        const std::size_t weighted_depth = compiled.weighted_buffers(keep_p);
+        const std::size_t np = compiled.num_params();
+        const std::size_t n_ard = compiled.ard_leaf_count();
+
+        for (std::size_t n : orders)
+        {
+            std::vector<double> x_buf(n * d, 0.0);
+            for (std::size_t col = 0U; col < d; ++col)
+            {
+                for (std::size_t row = 0U; row < n; ++row)
+                {
+                    x_buf[(col * n) + row] = 0.3 * static_cast<double>(row + 1U) * static_cast<double>(col + 1U)
+                        / static_cast<double>(n + 1U);
+                }
+            }
+            const cxxgpr::MatrixRef<double> x(x_buf.data(), n, d, n);
+            const auto cache = cxxgpr::DistanceCache<double>::build(x, true, true);
+            ASSERT_TRUE(cache.has_value());
+
+            const std::size_t rfp_n = cxxgpr::rfp_size(n);
+            std::vector<double> k_dense(n * n, 0.0);
+            std::vector<double> scr_dense(n * n, 0.0);
+            auto nested_dense = compiled.make_nested_buffers(n, n);
+            auto kept_dense = cxxgpr::NestedBuffers<double>(kept_depth, n, n);
+            auto weighted_dense = cxxgpr::NestedBuffers<double>(weighted_depth, n, n);
+
+            std::vector<double> k_rfp(rfp_n, 0.0);
+            std::vector<double> scr_rfp(rfp_n, 0.0);
+            auto nested_rfp = compiled.make_rfp_nested_buffers(n);
+            cxxgpr::NestedBuffers<double> kept_rfp;
+            kept_rfp.resize_rfp(kept_depth, n);
+            cxxgpr::NestedBuffers<double> weighted_rfp;
+            weighted_rfp.resize_rfp(weighted_depth, n);
+
+            std::vector<double> s2_dense(n_ard * rfp_n, 0.0);
+            std::vector<std::uint8_t> ready_dense(n_ard, 0U);
+            std::vector<double> s2_rfp(n_ard * rfp_n, 0.0);
+            std::vector<std::uint8_t> ready_rfp(n_ard, 0U);
+
+            ASSERT_TRUE(compiled
+                    .apply_cached_keeping(
+                        x, *cache, cxxgpr::MatrixMut<double>(k_dense.data(), n, n, n), cxxgpr::Triangle::Lower,
+                        cxxgpr::MatrixMut<double>(scr_dense.data(), n, n, n), nested_dense, kept_dense, keep_p,
+                        s2_dense, ready_dense
+                    )
+                    .has_value());
+
+            {
+                const cxxgpr::test_support::NoAllocationScope audit;
+                ASSERT_TRUE(compiled
+                        .apply_cached_keeping(
+                            x, *cache, cxxgpr::RfpMut<double>(k_rfp.data(), n),
+                            cxxgpr::RfpMut<double>(scr_rfp.data(), n), nested_rfp, kept_rfp, keep_p, s2_rfp, ready_rfp
+                        )
+                        .has_value());
+            }
+
+            const cxxgpr::RfpRef<double> k_rfp_ref(k_rfp.data(), n);
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                for (std::size_t row = col; row < n; ++row)
+                {
+                    EXPECT_NEAR(k_rfp_ref(row, col), k_dense[(col * n) + row], 1e-13);
+                }
+            }
+
+            // Verify uncached apply_points matches as well.
+            std::vector<double> k_rfp_pts(rfp_n, 0.0);
+            ASSERT_TRUE(compiled
+                    .apply_points(
+                        x, cxxgpr::RfpMut<double>(k_rfp_pts.data(), n), cxxgpr::RfpMut<double>(scr_rfp.data(), n),
+                        nested_rfp
+                    )
+                    .has_value());
+            const cxxgpr::RfpRef<double> k_pts_ref(k_rfp_pts.data(), n);
+            for (std::size_t i = 0U; i < rfp_n; ++i)
+            {
+                EXPECT_NEAR(k_pts_ref.data()[i], k_rfp_ref.data()[i], 1e-13);
+            }
+
+            if (kept_depth > 0U)
+            {
+                std::copy_n(
+                    kept_dense.level(0U, n, n).data(), kept_depth * n * n, weighted_dense.level(0U, n, n).data()
+                );
+                std::copy_n(kept_rfp.rfp_level(0U, n).data(), kept_depth * rfp_n, weighted_rfp.rfp_level(0U, n).data());
+            }
+
+            std::vector<double> w_dense(n * n, 0.0);
+            std::vector<double> w_rfp(rfp_n, 0.0);
+            cxxgpr::RfpMut<double> w_rfp_mut(w_rfp.data(), n);
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                for (std::size_t row = col; row < n; ++row)
+                {
+                    const double val =
+                        0.05 * std::cos((0.4 * static_cast<double>(row + 1U)) - (0.3 * static_cast<double>(col)));
+                    w_dense[(col * n) + row] = val;
+                    w_rfp_mut(row, col) = val;
+                }
+            }
+
+            std::vector<double> g_dense(np, 0.0);
+            std::vector<double> g_rfp(np, 0.0);
+            std::vector<double> col_partials(3U * n, 0.0);
+            ASSERT_TRUE(compiled
+                    .weighted_grads(
+                        x, &(*cache), cxxgpr::MatrixRef<double>(w_dense.data(), n, n, n), g_dense,
+                        cxxgpr::MatrixMut<double>(scr_dense.data(), n, n, n), nested_dense, weighted_dense, keep_p,
+                        col_partials, s2_dense, ready_dense
+                    )
+                    .has_value());
+            {
+                const cxxgpr::test_support::NoAllocationScope audit;
+                ASSERT_TRUE(compiled
+                        .weighted_grads(
+                            x, &(*cache), w_rfp_mut.as_ref(), g_rfp, cxxgpr::RfpMut<double>(scr_rfp.data(), n),
+                            cxxgpr::MatrixMut<double>{}, nested_rfp, weighted_rfp, keep_p, col_partials, s2_rfp,
+                            ready_rfp
+                        )
+                        .has_value());
+            }
+            for (std::size_t p = 0U; p < np; ++p)
+            {
+                EXPECT_NEAR(g_rfp[p], g_dense[p], 1e-11);
+            }
+        }
+
+#ifdef _OPENMP
+        // Verify bitwise invariance across OpenMP 1 vs 4 threads on n = 135.
+        {
+            constexpr std::size_t n = 135U;
+            const std::size_t rfp_n = cxxgpr::rfp_size(n);
+            std::vector<double> x_buf(n * d, 0.0);
+            for (std::size_t i = 0U; i < x_buf.size(); ++i)
+            {
+                x_buf[i] = 0.07 * static_cast<double>((i * 17U) % 53U);
+            }
+            const cxxgpr::MatrixRef<double> x(x_buf.data(), n, d, n);
+            std::vector<double> w_rfp(rfp_n, 0.25);
+            std::vector<double> k1(rfp_n, 0.0);
+            std::vector<double> k4(rfp_n, 0.0);
+            std::vector<double> scr(rfp_n, 0.0);
+            std::vector<double> g1(np, 0.0);
+            std::vector<double> g4(np, 0.0);
+            std::vector<double> partials(3U * n, 0.0);
+            auto n1 = compiled.make_rfp_nested_buffers(n);
+            auto n4 = compiled.make_rfp_nested_buffers(n);
+            cxxgpr::NestedBuffers<double> w1;
+            cxxgpr::NestedBuffers<double> w4;
+            w1.resize_rfp(weighted_depth, n);
+            w4.resize_rfp(weighted_depth, n);
+
+            const int prev_threads = omp_get_max_threads();
+            omp_set_num_threads(1);
+            ASSERT_TRUE(compiled
+                    .apply_points(x, cxxgpr::RfpMut<double>(k1.data(), n), cxxgpr::RfpMut<double>(scr.data(), n), n1)
+                    .has_value());
+            ASSERT_TRUE(compiled
+                    .weighted_grads(
+                        x, nullptr, cxxgpr::RfpRef<double>(w_rfp.data(), n), g1, cxxgpr::RfpMut<double>(scr.data(), n),
+                        cxxgpr::MatrixMut<double>{}, n1, w1, 0U, partials
+                    )
+                    .has_value());
+            omp_set_num_threads(4);
+            ASSERT_TRUE(compiled
+                    .apply_points(x, cxxgpr::RfpMut<double>(k4.data(), n), cxxgpr::RfpMut<double>(scr.data(), n), n4)
+                    .has_value());
+            ASSERT_TRUE(compiled
+                    .weighted_grads(
+                        x, nullptr, cxxgpr::RfpRef<double>(w_rfp.data(), n), g4, cxxgpr::RfpMut<double>(scr.data(), n),
+                        cxxgpr::MatrixMut<double>{}, n4, w4, 0U, partials
+                    )
+                    .has_value());
+            omp_set_num_threads(prev_threads);
+            EXPECT_EQ(k1, k4);
+            EXPECT_EQ(g1, g4);
+        }
+#endif
     }
 
 }  // namespace

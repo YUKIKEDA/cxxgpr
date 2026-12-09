@@ -1667,4 +1667,96 @@ namespace
         );
     }
 
+    /// @brief Verifies compiled distance RFP kernel evaluation matches dense output across scalar, ARD, and custom
+    /// terms.
+    TEST(DistanceKernelRfpTest, CompiledDistanceApplyRfpMatchesDense)
+    {
+        const cxxgpr::ScalarDistance s_slot;
+        const auto a_slot = cxxgpr::ArdDistance::create(2U).value();
+        const auto rbf_leaf = cxxgpr::RbfKernel::create(1.2).value();
+        const auto ard_leaf =
+            cxxgpr::MaternArdKernel::create(std::array<double, 2>{0.8, 1.5}, cxxgpr::MaternNu::FiveHalves).value();
+        const auto lin_leaf = cxxgpr::LinearKernel::create(0.7).value();
+        const auto const_leaf = cxxgpr::ConstantKernel::create(0.3).value();
+
+        const auto dk = (s_slot.rbf(rbf_leaf) * (*a_slot.matern_ard(ard_leaf))) + cxxgpr::KernelSpec(lin_leaf)
+            + cxxgpr::DistanceKernel<cxxgpr::DistanceOnly>(const_leaf).with_points();
+
+        const auto kernel = dk.compile<double>();
+        EXPECT_FALSE(kernel.has_custom_leaf());
+
+        for (std::size_t n : {std::size_t{7U}, std::size_t{8U}})
+        {
+            constexpr std::size_t d = 2U;
+            std::vector<double> x_buf(n * d, 0.0);
+            for (std::size_t col = 0U; col < d; ++col)
+            {
+                for (std::size_t row = 0U; row < n; ++row)
+                {
+                    x_buf[(col * n) + row] = 0.25 * static_cast<double>((row + 1U) * (col + 1U));
+                }
+            }
+            const cxxgpr::MatrixRef<double> x(x_buf.data(), n, d, n);
+            std::vector<double> d_scalar(n * n, 0.0);
+            std::vector<double> d_ard0(n * n, 0.0);
+            std::vector<double> d_ard1(n * n, 0.0);
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                for (std::size_t row = col; row < n; ++row)
+                {
+                    const double dx0 = x(row, 0U) - x(col, 0U);
+                    const double dx1 = x(row, 1U) - x(col, 1U);
+                    d_ard0[(col * n) + row] = dx0 * dx0;
+                    d_ard0[(row * n) + col] = dx0 * dx0;
+                    d_ard1[(col * n) + row] = dx1 * dx1;
+                    d_ard1[(row * n) + col] = dx1 * dx1;
+                    d_scalar[(col * n) + row] = (dx0 * dx0) + (dx1 * dx1);
+                    d_scalar[(row * n) + col] = (dx0 * dx0) + (dx1 * dx1);
+                }
+            }
+            const std::array<cxxgpr::MatrixRef<double>, 2U> ard_views{
+                cxxgpr::MatrixRef<double>(d_ard0.data(), n, n, n),
+                cxxgpr::MatrixRef<double>(d_ard1.data(), n, n, n),
+            };
+            cxxgpr::DistanceSource src;
+            src.bind_scalar(s_slot.slot(), cxxgpr::MatrixRef<double>(d_scalar.data(), n, n, n))
+                .bind_ard(a_slot.slot(), ard_views);
+            const auto store = kernel.prepare_square(src);
+            ASSERT_TRUE(store.has_value());
+
+            const std::size_t rfp_n = cxxgpr::rfp_size(n);
+            std::vector<double> k_dense(n * n, 0.0);
+            std::vector<double> scr_dense(n * n, 0.0);
+            std::vector<double> k_rfp(rfp_n, 0.0);
+            std::vector<double> scr_rfp(rfp_n, 0.0);
+            auto nested_dense = kernel.make_nested_buffers(n, n);
+            auto nested_rfp = kernel.make_rfp_nested_buffers(n);
+
+            ASSERT_TRUE(kernel
+                    .apply(
+                        *store, x, cxxgpr::MatrixMut<double>(k_dense.data(), n, n, n), cxxgpr::Triangle::Lower,
+                        cxxgpr::MatrixMut<double>(scr_dense.data(), n, n, n), nested_dense
+                    )
+                    .has_value());
+            {
+                const cxxgpr::test_support::NoAllocationScope audit;
+                ASSERT_TRUE(kernel
+                        .apply(
+                            *store, x, cxxgpr::RfpMut<double>(k_rfp.data(), n),
+                            cxxgpr::RfpMut<double>(scr_rfp.data(), n), nested_rfp
+                        )
+                        .has_value());
+            }
+
+            const cxxgpr::RfpRef<double> k_rfp_ref(k_rfp.data(), n);
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                for (std::size_t row = col; row < n; ++row)
+                {
+                    EXPECT_NEAR(k_rfp_ref(row, col), k_dense[(col * n) + row], 1e-13);
+                }
+            }
+        }
+    }
+
 }  // namespace

@@ -9,6 +9,7 @@
 
 #include "cxxgpr/core/error.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -96,9 +97,43 @@ namespace cxxgpr
         [[nodiscard]] bool operator==(const PredictiveCovariance& other) const noexcept = default;
     };
 
-    /// @brief Internal implementation helpers for matrix views.
+    /// @brief Returns the normal lower Rectangular Full Packed scalar count n * (n + 1) / 2.
+    /// @details Halves whichever factor is even so small valid orders avoid intermediate multiplication overflow.
+    /// @param[in] n Square matrix order.
+    /// @return Flat scalar count n * (n + 1) / 2.
+    [[nodiscard]] constexpr std::size_t rfp_size(std::size_t n) noexcept
+    {
+        return ((n % 2U) == 0U) ? ((n / 2U) * (n + 1U)) : (n * ((n / 2U) + 1U));
+    }
+
+    /// @brief Internal implementation helpers for matrix and RFP views.
     namespace detail
     {
+
+        /// @brief Computes normal lower RFP flat index (TRANSR='N', UPLO='L') for (row, col) with row >= col.
+        /// @param[in] n Square matrix order (n >= 1).
+        /// @param[in] row Zero-based row index in [col, n).
+        /// @param[in] col Zero-based column index in [0, n).
+        /// @return Zero-based offset inside a contiguous length n * (n + 1) / 2 RFP buffer.
+        [[nodiscard]] constexpr std::size_t rfp_index(std::size_t n, std::size_t row, std::size_t col) noexcept
+        {
+            if ((n & 1U) != 0U)
+            {
+                const std::size_t n1 = (n + 1U) / 2U;
+                if (col < n1)
+                {
+                    return (col * n) + row;
+                }
+                return ((row - n1 + 1U) * n) + (col - n1);
+            }
+            const std::size_t k = n / 2U;
+            const std::size_t lda = n + 1U;
+            if (col < k)
+            {
+                return (col * lda) + row + 1U;
+            }
+            return ((row - k) * lda) + (col - k);
+        }
 
         /// @brief Checks that a contiguous buffer of span_size elements holds exactly a rows x cols matrix.
         /// @details Applies, in this order, the EmptyInput check (span_size, rows, or cols is zero), the
@@ -115,6 +150,18 @@ namespace cxxgpr
         [[nodiscard]] std::expected<void, GprError> check_matrix_span_shape(
             std::size_t span_size, std::size_t rows, std::size_t cols
         );
+
+        /// @brief Checks that a contiguous buffer of span_size elements holds exactly an order-n normal lower RFP
+        /// array.
+        /// @details Enforces EmptyInput (span_size == 0 or order == 0), SizeOverflow (rfp_size(order) overflows), and
+        /// LengthMismatch (span_size != order * (order + 1) / 2) in order.
+        /// @param[in] span_size Number of elements in the supplied buffer.
+        /// @param[in] order Logical square matrix order n.
+        /// @return Empty expected when the RFP shape is valid, or the first violated GprError.
+        /// @retval GprErrorCode::EmptyInput When span_size == 0 or order == 0.
+        /// @retval GprErrorCode::SizeOverflow When order * (order + 1) / 2 overflows std::size_t.
+        /// @retval GprErrorCode::LengthMismatch When span_size != order * (order + 1) / 2.
+        [[nodiscard]] std::expected<void, GprError> check_rfp_span_shape(std::size_t span_size, std::size_t order);
 
     }  // namespace detail
 
@@ -394,6 +441,234 @@ namespace cxxgpr
         std::size_t cols_{0};
         /// @brief Element stride between the start of consecutive columns.
         std::size_t col_stride_{0};
+    };
+
+    /// @brief Non-owning read-only view over a symmetric or lower-triangular matrix in normal lower RFP layout.
+    /// @details Addresses the lower triangle (`row >= col`) inside an `n * (n + 1) / 2` buffer in BLAS/LAPACK
+    /// normal lower Rectangular Full Packed (`TRANSR='N'`, `UPLO='L'`) order.
+    /// @tparam T Matrix element scalar type.
+    template <typename T> class RfpRef
+    {
+    public:
+        /// @brief Scalar element type referenced by the view.
+        using value_type = T;
+
+        /// @brief Constructs an empty RFP view.
+        /// @details Sets data_ to nullptr and order_ to zero.
+        constexpr RfpRef() noexcept = default;
+
+        /// @brief Constructs a read-only RFP view from a raw pointer and matrix order.
+        /// @param[in] data Pointer to normal lower RFP buffer of length at least `rfp_size(order)`.
+        /// @param[in] order Logical square matrix dimension `n`.
+        /// @pre data addresses at least `rfp_size(order)` readable elements when `order > 0`.
+        constexpr RfpRef(const T* data, std::size_t order) noexcept : data_(data), order_(order) {}
+
+        /// @brief Builds a read-only RFP view over a span after checking its length against `order`.
+        /// @param[in] data Contiguous span holding `rfp_size(order)` normal lower RFP scalars.
+        /// @param[in] order Logical square matrix dimension `n`.
+        /// @return Read-only RfpRef<T> over data, or GprError on empty, overflowing, or mismatched shape.
+        /// @retval GprErrorCode::EmptyInput When data is empty or order == 0.
+        /// @retval GprErrorCode::SizeOverflow When order * (order + 1) / 2 overflows std::size_t.
+        /// @retval GprErrorCode::LengthMismatch When data.size() != order * (order + 1) / 2.
+        [[nodiscard]] static std::expected<RfpRef, GprError> from_span(std::span<const T> data, std::size_t order)
+        {
+            if (auto ok = detail::check_rfp_span_shape(data.size(), order); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+            return RfpRef(data.data(), order);
+        }
+
+        /// @brief Returns the base pointer to RFP storage.
+        /// @return Const pointer to element 0 of the RFP buffer, or nullptr if empty.
+        [[nodiscard]] constexpr const T* data() const noexcept { return data_; }
+
+        /// @brief Returns the logical square matrix dimension `n`.
+        /// @return Square matrix order `n`.
+        [[nodiscard]] constexpr std::size_t order() const noexcept { return order_; }
+
+        /// @brief Returns the packed RFP scalar count `n * (n + 1) / 2`.
+        /// @return Total element count addressed by the view.
+        [[nodiscard]] constexpr std::size_t size() const noexcept { return rfp_size(order_); }
+
+        /// @brief Returns true if order is zero or data pointer is null.
+        /// @return True iff no elements are addressed by this view.
+        [[nodiscard]] constexpr bool is_empty() const noexcept { return order_ == 0U || data_ == nullptr; }
+
+        /// @brief Returns a contiguous read-only span covering all `rfp_size(order())` RFP elements.
+        /// @return Contiguous span over underlying RFP storage, or an empty span if is_empty().
+        [[nodiscard]] constexpr std::span<const T> as_span() const noexcept
+        {
+            if (is_empty())
+            {
+                return {};
+            }
+            return {data_, size()};
+        }
+
+        /// @brief Reads lower-triangular entry `(row, col)` with `row >= col && row < order()`.
+        /// @param[in] row Zero-based row index satisfying `row >= col`.
+        /// @param[in] col Zero-based column index satisfying `col < order()`.
+        /// @return Scalar entry stored at `(row, col)`.
+        [[nodiscard]] constexpr T operator()(std::size_t row, std::size_t col) const noexcept
+        {
+            return data_[detail::rfp_index(order_, row, col)];
+        }
+
+        /// @brief Reads symmetric entry `(row, col)` across either triangle (`row, col < order()`).
+        /// @param[in] row Zero-based row index.
+        /// @param[in] col Zero-based column index.
+        /// @return Symmetric entry equal to `(*this)(max(row, col), min(row, col))`.
+        [[nodiscard]] constexpr T at_symmetric(std::size_t row, std::size_t col) const noexcept
+        {
+            return (row >= col) ? (*this)(row, col) : (*this)(col, row);
+        }
+
+        /// @brief Expands this RFP view into the lower triangle of a dense square MatrixMut<T>, zeroing strictly upper
+        /// entries.
+        /// @param[out] dst Destination column-major square matrix view of order `order()`.
+        /// @return Empty expected on success, or GprError when views are empty or shapes disagree.
+        /// @retval GprErrorCode::EmptyInput When `*this` or `dst` is empty or null.
+        /// @retval GprErrorCode::LengthMismatch When `dst` is non-square or `dst.rows() != order()`.
+        [[nodiscard]] std::expected<void, GprError> unpack_lower(MatrixMut<T> dst) const
+        {
+            if (is_empty() || dst.is_empty() || dst.data() == nullptr)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            if (!dst.is_square() || dst.rows() != order_)
+            {
+                return std::unexpected(
+                    GprError::length_mismatch("rfp_unpack_lower: destination matrix must be square of matching order")
+                );
+            }
+            const std::size_t n = order_;
+            const bool is_odd = (n & 1U) != 0U;
+            const std::size_t n1 = (n + 1U) / 2U;
+            const std::size_t lda = is_odd ? n : (n + 1U);
+            const T* const a11 = is_odd ? data_ : (data_ + 1U);
+            const T* const t22 = is_odd ? (data_ + n) : data_;
+            for (std::size_t col = 0U; col < n1; ++col)
+            {
+                T* const dst_col = dst.data() + (col * dst.col_stride());
+                std::fill_n(dst_col, col, T{0});
+                std::copy_n(a11 + (col * lda) + col, n - col, dst_col + col);
+            }
+            for (std::size_t col = n1; col < n; ++col)
+            {
+                const std::size_t tc = col - n1;
+                T* const dst_col = dst.data() + (col * dst.col_stride());
+                std::fill_n(dst_col, col, T{0});
+                for (std::size_t row = col; row < n; ++row)
+                {
+                    dst_col[row] = t22[((row - n1) * lda) + tc];
+                }
+            }
+            return {};
+        }
+
+    private:
+        /// @brief Non-owning pointer to RFP scalar storage.
+        const T* data_{nullptr};
+        /// @brief Logical square matrix dimension `n`.
+        std::size_t order_{0U};
+    };
+
+    /// @brief Non-owning mutable view over a symmetric or lower-triangular matrix in normal lower RFP layout.
+    /// @details Provides read/write access to the lower triangle (`row >= col`), zero-copy span access, and
+    /// implicit conversion to RfpRef<T>.
+    /// @tparam T Matrix element scalar type.
+    template <typename T> class RfpMut
+    {
+    public:
+        /// @brief Scalar element type referenced by the view.
+        using value_type = T;
+
+        /// @brief Constructs an empty mutable RFP view.
+        /// @details Sets data_ to nullptr and order_ to zero.
+        constexpr RfpMut() noexcept = default;
+
+        /// @brief Constructs a mutable RFP view from a raw pointer and matrix order.
+        /// @param[in] data Mutable pointer to normal lower RFP buffer of length at least `rfp_size(order)`.
+        /// @param[in] order Logical square matrix dimension `n`.
+        /// @pre data addresses at least `rfp_size(order)` writable elements when `order > 0`.
+        constexpr RfpMut(T* data, std::size_t order) noexcept : data_(data), order_(order) {}
+
+        /// @brief Builds a mutable RFP view over a span after checking its length against `order`.
+        /// @param[in] data Contiguous mutable span holding `rfp_size(order)` normal lower RFP scalars.
+        /// @param[in] order Logical square matrix dimension `n`.
+        /// @return Mutable RfpMut<T> over data, or GprError on empty, overflowing, or mismatched shape.
+        /// @retval GprErrorCode::EmptyInput When data is empty or order == 0.
+        /// @retval GprErrorCode::SizeOverflow When order * (order + 1) / 2 overflows std::size_t.
+        /// @retval GprErrorCode::LengthMismatch When data.size() != order * (order + 1) / 2.
+        [[nodiscard]] static std::expected<RfpMut, GprError> from_span(std::span<T> data, std::size_t order)
+        {
+            if (auto ok = detail::check_rfp_span_shape(data.size(), order); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+            return RfpMut(data.data(), order);
+        }
+
+        /// @brief Returns the base mutable pointer to RFP storage.
+        /// @return Mutable pointer to element 0 of the RFP buffer, or nullptr if empty.
+        [[nodiscard]] constexpr T* data() const noexcept { return data_; }
+
+        /// @brief Returns the logical square matrix dimension `n`.
+        /// @return Square matrix order `n`.
+        [[nodiscard]] constexpr std::size_t order() const noexcept { return order_; }
+
+        /// @brief Returns the packed RFP scalar count `n * (n + 1) / 2`.
+        /// @return Total element count addressed by the view.
+        [[nodiscard]] constexpr std::size_t size() const noexcept { return rfp_size(order_); }
+
+        /// @brief Returns true if order is zero or data pointer is null.
+        /// @return True iff no elements are addressed by this view.
+        [[nodiscard]] constexpr bool is_empty() const noexcept { return order_ == 0U || data_ == nullptr; }
+
+        /// @brief Returns a contiguous mutable span covering all `rfp_size(order())` RFP elements.
+        /// @return Contiguous mutable span over underlying RFP storage, or an empty span if is_empty().
+        [[nodiscard]] constexpr std::span<T> as_span() const noexcept
+        {
+            if (is_empty())
+            {
+                return {};
+            }
+            return {data_, size()};
+        }
+
+        /// @brief Returns a read-only RfpRef<T> referencing the same underlying buffer.
+        /// @return Read-only RfpRef<T>.
+        [[nodiscard]] constexpr RfpRef<T> as_ref() const noexcept { return {data_, order_}; }
+
+        /// @brief Implicitly converts this mutable view to a read-only RfpRef<T>.
+        /// @return Read-only RfpRef<T> aliasing the same buffer.
+        // NOLINTNEXTLINE(google-explicit-constructor)
+        [[nodiscard]] constexpr operator RfpRef<T>() const noexcept { return as_ref(); }
+
+        /// @brief Reads or mutates lower-triangular entry `(row, col)` with `row >= col && row < order()`.
+        /// @param[in] row Zero-based row index satisfying `row >= col`.
+        /// @param[in] col Zero-based column index satisfying `col < order()`.
+        /// @return Mutable reference to the scalar stored at `(row, col)`.
+        [[nodiscard]] constexpr T& operator()(std::size_t row, std::size_t col) const noexcept
+        {
+            return data_[detail::rfp_index(order_, row, col)];
+        }
+
+        /// @brief Reads symmetric entry `(row, col)` across either triangle (`row, col < order()`).
+        /// @param[in] row Zero-based row index.
+        /// @param[in] col Zero-based column index.
+        /// @return Symmetric entry equal to `as_ref().at_symmetric(row, col)`.
+        [[nodiscard]] constexpr T at_symmetric(std::size_t row, std::size_t col) const noexcept
+        {
+            return as_ref().at_symmetric(row, col);
+        }
+
+    private:
+        /// @brief Non-owning mutable pointer to RFP scalar storage.
+        T* data_{nullptr};
+        /// @brief Logical square matrix dimension `n`.
+        std::size_t order_{0U};
     };
 
     /// @brief Kernel specification, evaluation, and distance-matrix utilities.

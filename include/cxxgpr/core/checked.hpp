@@ -53,6 +53,14 @@ namespace cxxgpr
     /// @retval GprErrorCode::SizeOverflow When n * (n + 1) / 2 overflows std::size_t.
     [[nodiscard]] std::expected<std::size_t, GprError> packed_len(std::size_t n) noexcept;
 
+    /// @brief Computes non-empty normal lower RFP element count n * (n + 1) / 2.
+    /// @details Rejects n == 0 with EmptyInput before delegating overflow checking to packed_len().
+    /// @param[in] n Matrix order (must be >= 1).
+    /// @return Normal lower RFP element count, or GprError on zero or overflowing order.
+    /// @retval GprErrorCode::EmptyInput When n == 0.
+    /// @retval GprErrorCode::SizeOverflow When n * (n + 1) / 2 overflows std::size_t.
+    [[nodiscard]] std::expected<std::size_t, GprError> checked_rfp_size(std::size_t n) noexcept;
+
     /// @brief Internal implementation helpers for checked validation routines.
     namespace detail
     {

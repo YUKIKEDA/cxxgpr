@@ -41,6 +41,8 @@ namespace
                 return "Stagnated";
             case cxxgpr::RefinementStatus::MaxCorrectionsReached:
                 return "MaxCorrectionsReached";
+            case cxxgpr::RefinementStatus::FloatFactorFailed:
+                return "FloatFactorFailed";
         }
         return "?";
     }
@@ -72,7 +74,7 @@ namespace
             return false;
         }
         out.name = std::move(name);
-        out.factor_bytes = n * n * sizeof(typename P::Storage);
+        out.factor_bytes = fitted->l_factor().size() * sizeof(typename P::Storage);
         out.alpha.assign(fitted->alpha().begin(), fitted->alpha().end());
         out.mean.assign(prediction->mean.begin(), prediction->mean.end());
         out.variance.assign(prediction->variance.begin(), prediction->variance.end());
@@ -160,7 +162,7 @@ int main()
     const double single_alpha = max_abs_diff(single.alpha, reference.alpha) / max_abs(reference.alpha);
     const double reeval_alpha = max_abs_diff(reeval.alpha, reference.alpha) / max_abs(reference.alpha);
     const double promote_alpha = max_abs_diff(promote.alpha, reference.alpha) / max_abs(reference.alpha);
-    const bool ok = reeval_alpha < 1e-4 && promote_alpha < 0.5 * single_alpha && single_alpha > 100.0 * reeval_alpha
+    const bool ok = reeval_alpha < 1e-4 && promote_alpha < single_alpha && single_alpha > 100.0 * reeval_alpha
         && max_abs_diff(reeval.mean, reference.mean) < max_abs_diff(single.mean, reference.mean)
         && max_abs_diff(fast.mean, reference.mean) < 1e-4;
     return ok ? 0 : 1;

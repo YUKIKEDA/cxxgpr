@@ -21,6 +21,7 @@
 すべての関数に共通する規約は次のとおり。
 
 - **行列は列優先のビューである。** `MatrixRef<T>`（読み取り専用）と `MatrixMut<T>`（書き込み可）は、ポインタ、行数、列数、`col_stride()`（隣り合う列の先頭の間隔、要素数）を持つ。`MatrixMut<T>` は `MatrixRef<T>` に暗黙に変換できる。
+- **パック済み対称ビューには normal lower RFP を使う。** `RfpRef<T>`（密下三角へ展開する `unpack_lower` を持つ）と `RfpMut<T>`（要素更新に加えて `value_type` と `at_symmetric` を持つ）は、対称な $n \times n$ 行列を $n(n+1)/2$ 個の要素で表現する。RFP 格納で合成カーネル式を評価するため、`NestedBuffers` は `rfp_depth`、`rfp_level`、`rfp_stride` を公開している。
 - **スカラーは `float` か `double` である。** これは `KernelScalarConcept` の要求による。精度ポリシー `P` を取る関数は、行列と因子に `P::Storage`、重みと出力に `P::Refine` を使う。
 - **エラーは値である。** すべての関数が `std::expected<T, GprError>` を返し、例外は投げない。よく出るコードは `EmptyInput`、`SizeOverflow`、`LengthMismatch`、`DimensionMismatch`、`NonFiniteInput`、`NonPositiveDefiniteMatrix`、`CholeskyFailed`、`WorkspaceTooSmall` である。
 - **下三角だけを使う。** 対称行列は下三角（対角を含む）で保持し、読む。厳密な上三角は、関数が明記しない限り、読みも書きもしない。
@@ -187,7 +188,7 @@ $$
 :dedent: 4
 ```
 
-`FitBuffers<P>::create(n, policy)` は、$n$ 個の学習点に必要な領域を 1 回で確保する（下の表を参照）。`factor_and_mll` は $A$ を組み、因子分解し、$A\alpha = y$ を解き、$\mathcal{L}$ を返す。$L$ は `buffers.core.k_matrix`（ビューは `core.k_ref()`）、$\alpha$ は `buffers.core.rhs`、採用したジッターは `core.factor_jitter` に残る。例では、これらの値から `linalg::dot` と `linalg::half_log_det_from_l` で $\mathcal{L}$ を計算し直している。
+`FitBuffers<P>::create(n, policy)` は、$n$ 個の学習点に必要な領域を 1 回で確保する（下の表を参照）。`factor_and_mll` は $A$ を組み、因子分解し、$A\alpha = y$ を解き、$\mathcal{L}$ を返す。$L$ は `buffers.core.k_matrix`（RFP ビューは `core.k_ref()`。密下三角へは `unpack_lower` で展開できる）、$\alpha$ は `buffers.core.rhs`、採用したジッターは `core.factor_jitter` に残る。例では、これらの値から `linalg::dot` と `linalg::half_log_det_from_l` で $\mathcal{L}$ を計算し直している。
 
 `factor_and_mll` の第 3 引数 `keep_products` は、勾配の計算のために因子ごとのグラム行列を残す、トップレベルの積項の個数である（カーネルが対応する個数は `CompiledKernel::kept_products()` が返す）。既定値の `0` は何も残さない。`mll_and_gradient_into` は、適切な値を自分で渡す。
 
@@ -228,7 +229,7 @@ gradient (analytic | finite difference):
   d/dtheta2:     -2.18095 |     -2.18095
 Hessian scratch allocated before/after the first call: 0 / 1
 Hessian vs finite differences of the gradient, worst relative error = 1.6177e-08
-prefer_speed : W buffer 900 doubles, distance cache 1, overwrites L 0
+prefer_speed : W buffer 465 doubles, distance cache 1, overwrites L 0
 prefer_memory: W buffer 0 doubles, distance cache 0, overwrites L 1
 same value and gradient under both policies: 1
 ```
@@ -253,10 +254,10 @@ same value and gradient under both policies: 1
 | `create(n, cache = Cached, buffer = Retain)` と `create(n, policy)` | $n$ 点分を確保する。`n == 0` なら `EmptyInput`、$n^2$ がオーバーフローすれば `SizeOverflow` |
 | `core` | 後述の `WorkspaceCore<P>` |
 | `dist` | `std::optional<DistanceCache<Storage>>`。`cache_policy == Cached` のときに存在し、最初の使用時に埋まる |
-| `w_matrix` | `Retain` のとき、$W = \alpha\alpha^\top - A^{-1}$ を置く $n \times n$ のバッファ。`Reuse` では空 |
+| `w_matrix` | `Retain` のとき、$W = \alpha\alpha^\top - A^{-1}$ を置く $n(n+1)/2$ 個の RFP バッファ。`Reuse` では空 |
 | `cache_policy`、`buffer_policy` | 要求された 2 つのポリシー |
 | `overwrites_cholesky()` | `Reuse` なら `true`。勾配とヘッセ行列の計算が $L$ を壊し、後で再分解する |
-| `w_mut()`、`w_ref()` | $W$ のビュー。`Retain` では `w_matrix`、`Reuse` では `k_matrix` |
+| `w_mut()`、`w_ref()` | $W$ への `RfpMut<Storage>` / `RfpRef<Storage>` ビュー。`Retain` では `w_matrix`、`Reuse` では `k_matrix` |
 
 `WorkspaceCore<P>` は、学習で共有するスクラッチを持つ。
 
@@ -264,9 +265,9 @@ same value and gradient under both policies: 1
 |---|---|
 | `create(n)` | $n$ 点分のコアバッファを確保する |
 | `order()` と `order_` | 学習点の個数 $n$ |
-| `k_matrix`、`k_mut()`、`k_ref()` | $A = K + \sigma_n^2 I$。`factor_and_mll` の後は $L$ |
-| `exp_buf`、`exp_mut()`、`exp_ref()` | カーネル評価、ジッターのバックアップ、導関数のためのスクラッチ |
-| `kernel_scratch`、`kernel_scratch_mut()` | 勾配とヘッセ行列を同時にたどるための追加の $n\times n$ スクラッチ。`ensure_kernel_scratch()` まで空 |
+| `k_matrix`、`k_mut()`、`k_ref()` | normal lower RFP 形式（$n(n+1)/2$ 要素）の $A = K + \sigma_n^2 I$。`factor_and_mll` の後は $L$ |
+| `exp_buf`、`exp_mut()`、`exp_ref()` | カーネル評価、ジッターのバックアップ、導関数のための RFP スクラッチ（$n(n+1)/2$ 要素） |
+| `kernel_scratch`、`kernel_scratch_mut()` | カスタムカーネル葉およびヘッセ行列計算用の $n\times n$ 密スクラッチ。`ensure_kernel_scratch()` まで空 |
 | `ensure_kernel_scratch()` | `kernel_scratch` を 1 回確保する |
 | `rhs` | 求解前は $y$、求解後は $\alpha$ |
 | `theta` | 因子分解の失敗後にパラメータを戻すためのバックアップ |
@@ -284,6 +285,7 @@ same value and gradient under both policies: 1
 | `is_allocated()` | `ensure` が成功した後は `true` |
 | `s_mut(i)`、`s_ref(i)` | $n \times n$ 行列 $S_i$ |
 | `v_col_mut(i)`、`v_col_ref(i)` | $n \times p$ 行列 $V$ の第 $i$ 列 |
+| `d_a_mut()`、`d_a_ref()`、`d_a_buf` | ヘッセ行列の組み立て時にカーネル葉を微分するために使う、RFP パック済み微分ビュー（`RfpMut<S>` / `RfpRef<S>`）とその実体記憶域 |
 | `scratch_c_mut()` | 3 つ目の $n\times n$ スクラッチ行列 |
 | `order_`、`num_params_`、`s_storage`、`v_storage`、`u`、`scratch_c` | 大きさと、生の記憶領域 |
 
@@ -309,7 +311,7 @@ undeclared change rejected: 1
 | メンバ | 用途 |
 |---|---|
 | `LeafCache()` | 空のキャッシュ。何も確保しない |
-| `resize(n_leaves, n, ard_dims_per_leaf = {})` | グラム行列、ARD 葉ごとの $s^2$ スロット、動的な $O(d)$ 長さスケールスナップショットを確保し、すべての葉を汚れた状態にする |
+| `resize(n_leaves, n, ard_dims_per_leaf = {})`、`resize_rfp(n_leaves, n, ard_dims_per_leaf = {})` | 密形式または RFP 形式のグラム行列、ARD 葉ごとの $s^2$ スロット、動的な $O(d)$ 長さスケールスナップショットを確保し、すべての葉を汚れた状態にする |
 | `prepare_step(params, change_indices, kernel, total_params)` | ステップを検証し、汚れた葉に印をつける |
 | `prime(kernel, x, dist_cache, params, out, uplo, scratch, nested)` | すべての葉を評価し、`params` から ARD の $s^2$ 基準を初期化する |
 | `evaluate_incremental(kernel, x, dist_cache, params, change_indices, total_params, out, uplo, scratch, nested, commit_immediately = true)` | 汚れた葉だけを再計算して合成後のグラム行列を `out` に書く（`commit_immediately == false` では非破壊の試行評価として保持）。失敗時はキャッシュを無効化する |
@@ -317,7 +319,8 @@ undeclared change rejected: 1
 | `record(params)` | `params` を新しい基準として保存し、キャッシュを初期化済みにする |
 | `mark_all_dirty()`、`invalidate()` | 全再計算を強制する（後者は初期化済みの状態も解除する） |
 | `is_primed()`、`is_leaf_dirty(leaf)`、`num_leaves()`、`order()`、`last_params()` | 状態の問い合わせ |
-| `leaf_gram(leaf)`、`leaf_gram_mut(leaf)` | 1 つの葉のキャッシュされたグラム行列 |
+| `leaf_gram(leaf)`、`leaf_gram_mut(leaf)` | 1 つの葉のキャッシュされた密グラム行列 |
+| `leaf_gram_rfp(leaf)`、`leaf_gram_rfp_mut(leaf)` | 1 つの葉のキャッシュされた RFP グラムビュー（`RfpRef<T>` / `RfpMut<T>`） |
 
 関連する自由シンボルがある。`require_change_indices(indices, n_params)` は、空、範囲外、重複のあるインデックス列を拒否する。`OptimizerTraits<O>::uses_change_indices` と変数テンプレート `optimizer_uses_change_indices_v<O>` は、最適化器の型が変更インデックスを供給するかどうかを、コンパイル時に示す。コンセプト `OptimizerHasChangeIndicesConcept` は、`bool` に変換できる静的メンバ `uses_change_indices` を持つ型に合致する。自分の最適化器の型は、`static constexpr bool uses_change_indices = true;` と宣言すれば、この仕組みに参加できる。
 
@@ -348,12 +351,12 @@ covariance is 5 x 5, 20 sample values, same seed gives identical draws: 1
 
 | 関数 | 結果 | 備考 |
 |---|---|---|
-| `predict_into<P>(kernel, likelihood, x_train, l_factor, alpha, x_query, options, workspace, out)` | `Prediction<P::Refine>` を埋める | `workspace` と `out` に容量があれば確保しない |
+| `predict_into<P>(kernel, likelihood, x_train, l_factor, alpha, x_query, options, workspace, out)` | `Prediction<P::Refine>` を埋める | `l_factor` は `RfpRef<P::Storage>`。`workspace` と `out` に容量があれば確保しない |
 | `predict<P>(...同じ引数、out なし)` | `Prediction<P::Refine>` を返す | 結果を確保する |
 | `predict_covariance_into<P>(..., out)` | `PredictiveCovariance<P::Refine>` を埋める | $\Sigma_* = K_{**} - V^\top V$（$V = L^{-1}K_*$）。$m \times m$ の列優先行列 |
 | `predict_covariance<P>(...)` | `PredictiveCovariance<P::Refine>` を返す | 結果を確保する |
 | `sample<P>(kernel, likelihood, x_train, l_factor, alpha, x_query, n_draws, seed, options, workspace, jitter = nullopt)` | 長さ `n_draws * m` の `std::vector<P::Refine>` | 第 `d` 回のサンプルは `[d * m, (d + 1) * m)` に入る。共分散の因子分解には、任意の `jitter` を使う。既定は `1e-12` から始まり `1e-2` で打ち切る適応的ポリシーである |
-| `loo_predict_into<P>(likelihood, l_factor, alpha, y_train, options, scratch_n_by_n, scratch_diag, out)` | `Prediction<P::Refine>` を埋める | 閉形式の 1 個抜き予測。$n \times n$ と長さ $n$ のスクラッチが必要 |
+| `loo_predict_into<P>(likelihood, l_factor, alpha, y_train, options, scratch_rfp, scratch_diag, out)` | `Prediction<P::Refine>` を埋める | 閉形式の 1 個抜き予測。次数 $n$ の `RfpMut<P::Storage>` スクラッチと長さ $n$ の `std::span<double>` スクラッチが必要 |
 | `loo_predict<P>(likelihood, l_factor, alpha, y_train, options)` | `Prediction<P::Refine>` を返す | スクラッチと結果を確保する |
 
 `P` は `QueryWorkspace<P>` の引数から推論される。ただし `loo_predict` と `loo_predict_into` にはそのような引数がないので、`loo_predict<DoublePrecision>(...)` のように明示する。サンプルは決定的で、同じシードならスレッド数によらず同じ値になる。
@@ -367,6 +370,7 @@ covariance is 5 x 5, 20 sample values, same seed gives identical draws: 1
 | `query_k_star`、`query_scratch` | 交差共分散 $K_*$（のちに $L^{-1}K_*$）とそのスクラッチ（n × m） |
 | `query_nested` | 交差共分散の木のための `NestedBuffers` |
 | `query_kss`、`query_diag_scratch` | 事前分散 $k(x_*,x_*)$ と、対角評価のスクラッチ |
+| `query_kss_f64`、`query_diag_scratch_f64` | `MixedPrecision` が倍精度のフォールバック因子を直接保持しているときの、倍精度の事前分散 $k(x_*,x_*)$ と対角評価スクラッチ |
 | `train_n`、`query_m`、`dims` | 直近に要求された容量 |
 | `query_x_block_f64`、`query_k_block_f64`、`query_scratch_block_f64`、`query_nested_f64` | `MixedPrecision<ReevaluateKernel>` が予測平均を倍精度で計算するための列ブロック用バッファ（最大 `refinement_column_block` 列） |
 
@@ -452,18 +456,17 @@ refine(): ||r||_inf = 1.521e-14, ||A||_inf = 2.459e+01, tolerance met: 1, error 
 | `refinement_stagnation_ratio` | 0.9 | $\lVert r_k\rVert_\infty / \lVert r_{k-1}\rVert_\infty$ がこの値を超えるステップは、停滞とみなす |
 | `refinement_stagnation_steps` | 2 | フォールバックを引き起こす、停滞ステップの連続回数 |
 | `refinement_column_block` | 32 | ライブラリがカーネルを倍精度で再評価するときの列ブロック幅 |
-| `max_krylov_iterations` | 100 | 再始動つき倍精度 FGMRES-IR でフォールバックするまでの行列ベクトル積の上限回数 |
-| `krylov_restart_dim` | 25 | FGMRES-IR の再始動部分空間の次元 $m$ |
 | `refinement_tolerance(dim)` | $10\,\text{dim}\,\varepsilon_{64}$ | 相対残差の停止許容値 |
 
-収束判定は $\lVert r\rVert_\infty / (\lVert B\rVert_\infty \lVert w\rVert_\infty + \lVert b\rVert_\infty) < \text{tol}$ で、`meets_relative_residual(b_inf, w, b, residual, tol)` が評価する。非有限のオペランド、非正の許容値、分母が 0 の場合は、すべて不合格にする。`RefinementSummary` は、`status`（`RefinementStatus`）、`iterations`（停止までに適用した補正の回数）、`final_relative_residual`、`preconditioner_shift`（`float` 前処理のみに加えた相対対角シフト。無シフト時は `0.0`）、`used_krylov`（再始動つき FGMRES-IR を実行したか）、`used_fallback()` を持つ。`used_fallback()` は、`Converged` 以外のすべての状態で真になる。`RefinementSummary` の `operator==` は、全フィールドをそのまま比較する。
+収束判定は $\lVert r\rVert_\infty / (\lVert B\rVert_\infty \lVert w\rVert_\infty + \lVert b\rVert_\infty) < \text{tol}$ で、`meets_relative_residual(b_inf, w, b, residual, tol)` が評価する。非有限のオペランド、非正の許容値、分母が 0 の場合は、すべて不合格にする。`RefinementSummary` は、`status`（`RefinementStatus`）、`iterations`（停止までに適用した補正の回数）、`final_relative_residual`、`used_fallback()` を持つ。`used_fallback()` は、`Converged` 以外のすべての状態で真になる。`RefinementSummary` の `operator==` は、全フィールドをそのまま比較する。
 
 | `RefinementStatus` | 意味 |
 |---|---|
 | `Converged` | 残差判定に合格し、`accept` が `true` を返した |
 | `RejectedByAccept` | 残差判定には合格したが、`accept` が `false` を返し、`fallback` が実行された |
-| `Stagnated` | 連続する 2 ステップで残差が十分に減らず、`fallback` が実行された |
+| `Stagnated` | 収縮が停滞したため、`fallback` が実行された |
 | `MaxCorrectionsReached` | `max_refinement_corrections` 回で収束せず、`fallback` が実行された |
+| `FloatFactorFailed` | 無シフトの `float` RFP コレスキー分解が失敗し、直接 `double` RFP `fallback` が即座に実行された（`iterations == 0`） |
 
 エラーは次のとおり。`refine_in_place` は、`w` か右辺が空なら `EmptyInput`、大きさが違えば `LengthMismatch`、`residual_scratch` が `w` より短ければ `WorkspaceTooSmall` を返す。自分では何も確保しない。`refine(system, w)` は便利なラッパーで、`w` を値で受け取り、スクラッチを確保して、改良したベクトルを返す。
 
@@ -491,4 +494,4 @@ refine(): ||r||_inf = 1.521e-14, ||A||_inf = 2.459e+01, tolerance met: 1, error 
 | `workspace/mll.hpp` | `factor_and_mll`、`mll_and_gradient_into`、`hessian_into`、`value_gradient_hessian_into` |
 | `workspace/inference.hpp` | `predict_into`、`predict`、`predict_covariance_into`、`predict_covariance`、`sample`、`loo_predict_into`、`loo_predict` |
 | `workspace/leaf_cache.hpp` | `OptimizerHasChangeIndicesConcept`、`OptimizerTraits`、`optimizer_uses_change_indices_v`、`require_change_indices`、`LeafCache` |
-| `precision/refine.hpp` | `max_refinement_corrections`、`refinement_stagnation_ratio`、`refinement_stagnation_steps`、`refinement_column_block`、`max_krylov_iterations`、`krylov_restart_dim`、`refinement_tolerance`、`inf_norm`、`symmetrize_lower`、`meets_relative_residual`、`promoted_residual_into`、`promoted_residual`、`RefinementStatus`、`RefinementSummary`、`RefineSystem`、`refine_in_place`、`refine` |
+| `precision/refine.hpp` | `max_refinement_corrections`、`refinement_stagnation_ratio`、`refinement_stagnation_steps`、`refinement_column_block`、`refinement_tolerance`、`inf_norm`、`symmetrize_lower`、`meets_relative_residual`、`promoted_residual_into`、`promoted_residual`、`RefinementStatus`、`RefinementSummary`、`RefineSystem`、`refine_in_place`、`refine` |

@@ -11,8 +11,10 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <vector>
 
@@ -689,6 +691,154 @@ namespace
 
         run_precision(60.0, 1e-14);
         run_precision(150.0F, 1e-6F);
+    }
+
+    /// @brief Verifies KernelExp::Accurate achieves < 0.55 ULP accuracy across normal/subnormal domains and matches
+    /// SIMD paths bit-for-bit across unaligned slice lengths.
+    /// @details Compares scalar and vectorized RBF/Matern Accurate evaluation against 100-digit frozen decimal
+    /// reference values, IEEE-754 signed zeros, subnormals, underflow, overflow, and quiet NaN.
+    TEST(KernelExpTest, AccurateExpSubUlpAccuracyExtremesAndSimdBitIdentity)
+    {
+        struct Oracle64
+        {
+            double x;
+            std::uint64_t hi_bits;
+            std::uint64_t lo_bits;
+        };
+
+        const std::array<Oracle64, 18U> cases64{
+            Oracle64{.x = -745.0, .hi_bits = 0x0000000000000001ULL, .lo_bits = 0x8000000000000000ULL},
+            Oracle64{.x = -730.5, .hi_bits = 0x000000000011486cULL, .lo_bits = 0x8000000000000000ULL},
+            Oracle64{.x = -720.125, .hi_bits = 0x00000008739f961bULL, .lo_bits = 0x0000000000000000ULL},
+            Oracle64{.x = -708.5, .hi_bits = 0x000e6cf6d08897acULL, .lo_bits = 0x8000000000000000ULL},
+            Oracle64{.x = -707.99, .hi_bits = 0x001805dc5256f58dULL, .lo_bits = 0x8000000000000000ULL},
+            Oracle64{.x = -500.37, .hi_bits = 0x12d15f33d88ee9d9ULL, .lo_bits = 0x0f773b1401053d55ULL},
+            Oracle64{.x = -100.123456789, .hi_bits = 0x36e776d198ac8d5cULL, .lo_bits = 0x338fe539d9addfdfULL},
+            Oracle64{.x = -50.5, .hi_bits = 0x3b61ad9f47f3722aULL, .lo_bits = 0x37ed3923940905f6ULL},
+            Oracle64{.x = -12.3456789, .hi_bits = 0x3ed23d2b6a3ae568ULL, .lo_bits = 0xbb60c4816cfb14baULL},
+            Oracle64{
+                     .x = -1.7320508075,  // NOLINT(modernize-use-std-numbers)
+                .hi_bits = 0x3fc6a55aa593f7edULL,
+                     .lo_bits = 0x3c660c14d34f9ccfULL,
+                     },
+            Oracle64{.x = -0.5, .hi_bits = 0x3fe368b2fc6f960aULL, .lo_bits = 0xbc285314b9559e64ULL},
+            Oracle64{.x = -0.0001, .hi_bits = 0x3fefff2e4b97d31dULL, .lo_bits = 0x3c38cfe23004545bULL},
+            Oracle64{.x = -1e-10, .hi_bits = 0x3feffffffff24190ULL, .lo_bits = 0x3c631714b6a191dcULL},
+            Oracle64{.x = -1e-16, .hi_bits = 0x3fefffffffffffffULL, .lo_bits = 0x3c696a6b413bb223ULL},
+            Oracle64{.x = 0.0, .hi_bits = 0x3ff0000000000000ULL, .lo_bits = 0x0000000000000000ULL},
+            Oracle64{.x = 0.5, .hi_bits = 0x3ffa61298e1e069cULL, .lo_bits = 0xbc8b4690082a4906ULL},
+            Oracle64{.x = 10.25, .hi_bits = 0x40db9ea2aed2a0f1ULL, .lo_bits = 0x3d7c639d5d11309aULL},
+            Oracle64{.x = 709.5, .hi_bits = 0x7fe81e9b4b52d0c9ULL, .lo_bits = 0xfc340367ff946b15ULL},
+        };
+        for (const auto& tc : cases64)
+        {
+            const double got = cxxgpr::eval_kernel_exp(tc.x, cxxgpr::KernelExp::Accurate);
+            const auto hi = std::bit_cast<double>(tc.hi_bits);
+            const auto lo = std::bit_cast<double>(tc.lo_bits);
+            const double ulp = std::nextafter(hi, std::numeric_limits<double>::infinity()) - hi;
+            const double ulp_err = std::abs((got - hi) - lo) / ulp;
+            EXPECT_LT(ulp_err, 0.55) << "x=" << tc.x;
+        }
+        EXPECT_EQ(
+            std::bit_cast<std::uint64_t>(cxxgpr::eval_kernel_exp(-0.0, cxxgpr::KernelExp::Accurate)),
+            std::bit_cast<std::uint64_t>(1.0)
+        );
+        EXPECT_DOUBLE_EQ(cxxgpr::eval_kernel_exp(-746.5, cxxgpr::KernelExp::Accurate), 0.0);
+        EXPECT_TRUE(std::isinf(cxxgpr::eval_kernel_exp(710.0, cxxgpr::KernelExp::Accurate)));
+        EXPECT_TRUE(
+            std::isnan(cxxgpr::eval_kernel_exp(std::numeric_limits<double>::quiet_NaN(), cxxgpr::KernelExp::Accurate))
+        );
+
+        struct Oracle32
+        {
+            float x;
+            std::uint64_t ref_f64_bits;
+        };
+
+        const std::array<Oracle32, 13U> cases32{
+            Oracle32{ .x = -103.5F, .ref_f64_bits = 0x3699a733e3852834ULL},
+            Oracle32{.x = -100.25F, .ref_f64_bits = 0x36e4acd31e167ebbULL},
+            Oracle32{  .x = -90.5F, .ref_f64_bits = 0x37c5a5a556491736ULL},
+            Oracle32{ .x = -87.25F, .ref_f64_bits = 0x3811724770e1384dULL},
+            Oracle32{.x = -50.125F, .ref_f64_bits = 0x3b69b8bdcea90086ULL},
+            Oracle32{.x = -12.345F, .ref_f64_bits = 0x3ed24056dd83b64aULL},
+            Oracle32{   .x = -1.5F, .ref_f64_bits = 0x3fcc8f87724b5c1dULL},
+            Oracle32{  .x = -1e-4F, .ref_f64_bits = 0x3fefff2e4b982bfdULL},
+            Oracle32{  .x = -1e-8F, .ref_f64_bits = 0x3feffffffaa19c48ULL},
+            Oracle32{    .x = 0.0F, .ref_f64_bits = 0x3ff0000000000000ULL},
+            Oracle32{    .x = 0.5F, .ref_f64_bits = 0x3ffa61298e1e069cULL},
+            Oracle32{  .x = 10.25F, .ref_f64_bits = 0x40db9ea2aed2a0f1ULL},
+            Oracle32{   .x = 88.5F, .ref_f64_bits = 0x47e99b987155fe28ULL},
+        };
+        for (const auto& tc : cases32)
+        {
+            const float got = cxxgpr::eval_kernel_exp(tc.x, cxxgpr::KernelExp::Accurate);
+            const auto ref = std::bit_cast<double>(tc.ref_f64_bits);
+            const auto ref_f32 = static_cast<float>(ref);
+            const float ulp32 = std::nextafter(ref_f32, std::numeric_limits<float>::infinity()) - ref_f32;
+            const double ulp_err = std::abs(static_cast<double>(got) - ref) / static_cast<double>(ulp32);
+            EXPECT_LT(ulp_err, 0.55) << "x=" << tc.x;
+        }
+        EXPECT_EQ(
+            std::bit_cast<std::uint32_t>(cxxgpr::eval_kernel_exp(-0.0F, cxxgpr::KernelExp::Accurate)),
+            std::bit_cast<std::uint32_t>(1.0F)
+        );
+        EXPECT_FLOAT_EQ(cxxgpr::eval_kernel_exp(-105.0F, cxxgpr::KernelExp::Accurate), 0.0F);
+        EXPECT_TRUE(std::isinf(cxxgpr::eval_kernel_exp(90.0F, cxxgpr::KernelExp::Accurate)));
+        EXPECT_TRUE(
+            std::isnan(cxxgpr::eval_kernel_exp(std::numeric_limits<float>::quiet_NaN(), cxxgpr::KernelExp::Accurate))
+        );
+
+        // Verify scalar eval_kernel_exp and vectorized CompiledKernel Accurate are 100% bit-identical across n=65.
+        constexpr std::size_t n = 65U;
+        const auto verify_simd_bit_parity = [n]<typename Scalar>(Scalar scale_step, Scalar far_x)
+        {
+            const auto rbf = cxxgpr::RbfKernel::create(1.0).value();
+            auto ck = cxxgpr::KernelSpec(rbf).compile<Scalar>();
+            ck.set_kernel_exp(cxxgpr::KernelExp::Accurate);
+
+            std::vector<Scalar> x(n);
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                x[i] = (i + 1U == n) ? far_x : (scale_step * static_cast<Scalar>(i));
+            }
+            const cxxgpr::MatrixRef<Scalar> x_ref(x.data(), n, 1U, n);
+            std::vector<Scalar> k_mat(n * n, Scalar{0});
+            std::vector<Scalar> scratch(n * n, Scalar{0});
+            ASSERT_TRUE(ck
+                    .apply_points(
+                        x_ref, cxxgpr::MatrixMut<Scalar>(k_mat.data(), n, n, n), cxxgpr::Triangle::Lower,
+                        cxxgpr::MatrixMut<Scalar>(scratch.data(), n, n, n)
+                    )
+                    .has_value());
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                for (std::size_t row = col; row < n; ++row)
+                {
+                    const Scalar dx = x[row] - x[col];
+                    const Scalar scalar_val =
+                        cxxgpr::eval_kernel_exp(Scalar{-0.5} * dx * dx, cxxgpr::KernelExp::Accurate);
+                    if constexpr (std::same_as<Scalar, double>)
+                    {
+                        EXPECT_EQ(
+                            std::bit_cast<std::uint64_t>(k_mat[(col * n) + row]),
+                            std::bit_cast<std::uint64_t>(scalar_val)
+                        ) << "row="
+                          << row << " col=" << col;
+                    }
+                    else
+                    {
+                        EXPECT_EQ(
+                            std::bit_cast<std::uint32_t>(k_mat[(col * n) + row]),
+                            std::bit_cast<std::uint32_t>(scalar_val)
+                        ) << "row="
+                          << row << " col=" << col;
+                    }
+                }
+            }
+        };
+        verify_simd_bit_parity(0.25, 45.0);
+        verify_simd_bit_parity(0.25F, 20.0F);
     }
 
 }  // namespace

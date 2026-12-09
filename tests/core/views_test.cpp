@@ -9,6 +9,7 @@
 
 #include "cxxgpr/core/views.hpp"
 
+#include "cxxgpr/core/checked.hpp"
 #include "cxxgpr/core/error.hpp"
 
 #include <gtest/gtest.h>
@@ -167,9 +168,9 @@ namespace
     template <typename View> struct SpanBuffer
     {
         /// @brief Matrix element scalar type of View.
-        using Scalar = typename ViewTraits<View>::Scalar;
+        using Scalar = ViewTraits<View>::Scalar;
         /// @brief Span type accepted by View::from_span().
-        using Span = typename ViewTraits<View>::Span;
+        using Span = ViewTraits<View>::Span;
 
         /// @brief Values 1, 2, ..., 8, more than every shape used in the cases needs.
         std::array<Scalar, 8> values{
@@ -213,7 +214,7 @@ namespace
     template <typename View> void check_from_span_binds_span(const char* view_name)
     {
         SCOPED_TRACE(view_name);
-        using Scalar = typename SpanBuffer<View>::Scalar;
+        using Scalar = SpanBuffer<View>::Scalar;
         SpanBuffer<View> buf;
 
         const auto view = View::from_span(buf.span_at(1U, 6U), 3U, 2U);
@@ -261,7 +262,7 @@ namespace
     template <typename View> void check_from_span_rejects_each_violation(const char* view_name)
     {
         SCOPED_TRACE(view_name);
-        using Span = typename SpanBuffer<View>::Span;
+        using Span = SpanBuffer<View>::Span;
         constexpr std::size_t max_sz = std::numeric_limits<std::size_t>::max();
         SpanBuffer<View> buf;
 
@@ -307,7 +308,7 @@ namespace
     template <typename View> void check_from_span_validation_order(const char* view_name)
     {
         SCOPED_TRACE(view_name);
-        using Span = typename SpanBuffer<View>::Span;
+        using Span = SpanBuffer<View>::Span;
         constexpr std::size_t max_sz = std::numeric_limits<std::size_t>::max();
         SpanBuffer<View> buf;
 
@@ -387,6 +388,107 @@ namespace
         check_from_span_allocates_zero<cxxgpr::MatrixMut<double>>("MatrixMut<double>");
         check_from_span_allocates_zero<cxxgpr::MatrixRef<float>>("MatrixRef<float>");
         check_from_span_allocates_zero<cxxgpr::MatrixMut<float>>("MatrixMut<float>");
+    }
+
+    /// @brief Verifies RfpRef and RfpMut from_span validation order, symmetric access, unpack_lower, and zero alloc.
+    /// @details Confirms rfp_size / checked_rfp_size, EmptyInput -> SizeOverflow -> LengthMismatch precedence,
+    /// indexing bijection with dense lower triangles across odd and even orders, and NoAllocationScope compliance.
+    TEST(ViewsTest, RfpViewsValidateFromSpanIndexSymmetricallyAndUnpackLower)
+    {
+        EXPECT_EQ(cxxgpr::rfp_size(0U), 0U);
+        EXPECT_EQ(cxxgpr::rfp_size(5U), 15U);
+        EXPECT_EQ(cxxgpr::rfp_size(6U), 21U);
+
+        const auto empty_sz = cxxgpr::checked_rfp_size(0U);
+        ASSERT_FALSE(empty_sz.has_value());
+        EXPECT_EQ(empty_sz.error().code(), cxxgpr::GprErrorCode::EmptyInput);
+
+        constexpr std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+        const auto overflow_sz = cxxgpr::checked_rfp_size(max_sz);
+        ASSERT_FALSE(overflow_sz.has_value());
+        EXPECT_EQ(overflow_sz.error().code(), cxxgpr::GprErrorCode::SizeOverflow);
+
+        // Validate RfpRef/RfpMut::from_span error precedence: EmptyInput -> SizeOverflow -> LengthMismatch.
+        std::array<double, 16> backing{};
+        expect_from_span_error(
+            cxxgpr::RfpRef<double>::from_span(std::span<const double>{}, max_sz), cxxgpr::GprErrorCode::EmptyInput,
+            "rfp null empty span"
+        );
+        expect_from_span_error(
+            cxxgpr::RfpMut<double>::from_span(std::span<double>{}, 3U), cxxgpr::GprErrorCode::EmptyInput,
+            "rfp mut empty span"
+        );
+        expect_from_span_error(
+            cxxgpr::RfpRef<double>::from_span(std::span<const double>(backing.data(), 6U), 0U),
+            cxxgpr::GprErrorCode::EmptyInput, "rfp order == 0"
+        );
+        expect_from_span_error(
+            cxxgpr::RfpRef<double>::from_span(std::span<const double>(backing.data(), 6U), max_sz),
+            cxxgpr::GprErrorCode::SizeOverflow, "rfp order overflow"
+        );
+        expect_from_span_error(
+            cxxgpr::RfpRef<double>::from_span(std::span<const double>(backing.data(), 5U), 3U),
+            cxxgpr::GprErrorCode::LengthMismatch, "rfp short span"
+        );
+        expect_from_span_error(
+            cxxgpr::RfpMut<double>::from_span(std::span<double>(backing.data(), 7U), 3U),
+            cxxgpr::GprErrorCode::LengthMismatch, "rfp long span"
+        );
+
+        for (const std::size_t n : {std::size_t{1}, std::size_t{4}, std::size_t{5}})
+        {
+            const std::size_t needed = cxxgpr::rfp_size(n);
+            std::vector<double> rfp_buf(needed, 0.0);
+            auto rfp_mut_res = cxxgpr::RfpMut<double>::from_span(std::span<double>(rfp_buf), n);
+            ASSERT_TRUE(rfp_mut_res.has_value()) << n;
+            const auto rfp_mut = *rfp_mut_res;
+            EXPECT_EQ(rfp_mut.order(), n);
+            EXPECT_EQ(rfp_mut.size(), needed);
+            EXPECT_EQ(rfp_mut.as_span().size(), needed);
+
+            std::size_t delta = 1;
+            {
+                cxxgpr::test_support::NoAllocationScope scope(cxxgpr::test_support::AuditMode::CppAndEigen);
+                for (std::size_t col = 0U; col < n; ++col)
+                {
+                    for (std::size_t row = col; row < n; ++row)
+                    {
+                        rfp_mut(row, col) = static_cast<double>((row * 100U) + col + 1U);
+                    }
+                }
+                delta = scope.delta_allocations();
+            }
+            EXPECT_EQ(delta, 0U);
+
+            const cxxgpr::RfpRef<double> rfp_ref = rfp_mut;
+            for (std::size_t row = 0U; row < n; ++row)
+            {
+                for (std::size_t col = 0U; col < n; ++col)
+                {
+                    const std::size_t hi = std::max(row, col);
+                    const std::size_t lo = std::min(row, col);
+                    EXPECT_DOUBLE_EQ(rfp_ref.at_symmetric(row, col), static_cast<double>((hi * 100U) + lo + 1U));
+                }
+            }
+
+            std::vector<double> dense(n * n, -99.0);
+            const auto dense_mut = cxxgpr::MatrixMut<double>::from_span(dense, n, n).value();
+            ASSERT_TRUE(rfp_ref.unpack_lower(dense_mut).has_value());
+            for (std::size_t col = 0U; col < n; ++col)
+            {
+                for (std::size_t row = 0U; row < n; ++row)
+                {
+                    if (row < col)
+                    {
+                        EXPECT_DOUBLE_EQ(dense_mut(row, col), 0.0);
+                    }
+                    else
+                    {
+                        EXPECT_DOUBLE_EQ(dense_mut(row, col), static_cast<double>((row * 100U) + col + 1U));
+                    }
+                }
+            }
+        }
     }
 
 }  // namespace

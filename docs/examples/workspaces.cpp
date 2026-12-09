@@ -68,10 +68,16 @@ int main()
     std::cout << "adopted jitter                   = " << buffers->core.factor_jitter << '\n';
 
     // Recompute the same number from the factor and weights the call left in the buffers.
-    // factor_and_mll() stores L in core.k_matrix and alpha = A^-1 y in core.rhs.
+    // factor_and_mll() stores RFP L in core.k_matrix and alpha = A^-1 y in core.rhs.
     const std::span<const double> alpha = std::span<const double>(buffers->core.rhs).first(n);
     const double quad = linalg::dot(std::span<const double>(y), alpha).value();
-    const double half_logdet = linalg::half_log_det_from_l(buffers->core.k_ref()).value();
+    std::vector<double> l_dense(n * n, 0.0);
+    const MatrixMut<double> l_dense_mut(l_dense.data(), n, n, n);
+    if (!buffers->core.k_ref().unpack_lower(l_dense_mut))
+    {
+        return 1;
+    }
+    const double half_logdet = linalg::half_log_det_from_l(MatrixRef<double>(l_dense_mut)).value();
     const double nll_check = 0.5 * quad + half_logdet + 0.5 * static_cast<double>(n) * std::log(2.0 * std::numbers::pi);
     std::cout << "recomputed from L and alpha      = " << nll_check << '\n';
     if (std::abs(nll_check - *nll) > 1e-10 * (1.0 + std::abs(*nll)))

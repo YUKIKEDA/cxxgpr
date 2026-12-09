@@ -1167,7 +1167,7 @@ namespace
 
         auto check_policy = [&]<cxxgpr::PrecisionPolicyConcept P>()
         {
-            using Refine = typename P::Refine;
+            using Refine = P::Refine;
             const auto trainer = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, P>(spec).with_noise_variance(0.05).value();
 
             const cxxgpr::MatrixRef<float> x_ref_f(x_f.data(), n, d);
@@ -1853,11 +1853,9 @@ namespace
                 FAIL() << "mixed-precision refinement summary is missing";
                 return;
             }
-            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_FALSE(summary->used_fallback());
-            EXPECT_GT(summary->preconditioner_shift, 0.0);
-            EXPECT_TRUE(summary->used_krylov);
-            EXPECT_LT(summary->final_relative_residual, cxxgpr::refinement_tolerance(n));
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::FloatFactorFailed);
+            EXPECT_TRUE(summary->used_fallback());
+            EXPECT_EQ(summary->iterations, 0U);
 
             // Independent exact double backward-error verification against B * alpha = y.
             constexpr double ell = 0.25;
@@ -1956,10 +1954,9 @@ namespace
                 FAIL() << "mixed-precision adaptive refinement summary is missing";
                 return;
             }
-            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_FALSE(summary->used_fallback());
-            EXPECT_GT(summary->preconditioner_shift, 0.0);
-            EXPECT_TRUE(summary->used_krylov);
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::FloatFactorFailed);
+            EXPECT_TRUE(summary->used_fallback());
+            EXPECT_EQ(summary->iterations, 0U);
 
             const auto pred = mp_adaptive->predict(xq_ref);
             ASSERT_TRUE(pred.has_value());
@@ -2010,10 +2007,8 @@ namespace
                 FAIL() << "mixed-precision escalation refinement summary is missing";
                 return;
             }
-            EXPECT_EQ(esc_summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_FALSE(esc_summary->used_fallback());
-            EXPECT_EQ(esc_summary->preconditioner_shift, 0.0);
-            EXPECT_TRUE(esc_summary->used_krylov);
+            EXPECT_EQ(esc_summary->status, cxxgpr::RefinementStatus::Stagnated);
+            EXPECT_TRUE(esc_summary->used_fallback());
 
             const auto esc_ref_pred = esc_ref->predict(xq_small_ref);
             const auto esc_mp_pred = esc_fit->predict(xq_small_ref);
@@ -2246,7 +2241,8 @@ namespace
                 FAIL() << "missing subnormal Krylov refinement summary";
                 return;
             }
-            EXPECT_TRUE(summary->used_krylov);
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Stagnated);
+            EXPECT_TRUE(summary->used_fallback());
             const auto p_ref = ref_f64->predict(xq, 2U, 1U);
             const auto p_mp = mp->predict(xq, 2U, 1U);
             ASSERT_TRUE(p_ref.has_value());
@@ -2287,8 +2283,8 @@ namespace
                 FAIL() << "missing Krylov refinement summary";
                 return;
             }
-            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Converged);
-            EXPECT_TRUE(summary->used_krylov);
+            EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::Stagnated);
+            EXPECT_TRUE(summary->used_fallback());
             const auto p_ref = ref_f64->predict(xq, 2U, 1U);
             const auto p_mp = mp->predict(xq, 2U, 1U);
             ASSERT_TRUE(p_ref.has_value());
@@ -2298,6 +2294,195 @@ namespace
                 EXPECT_TRUE(std::isfinite(p_mp->mean[j]));
                 EXPECT_LE(std::abs(p_mp->mean[j] - p_ref->mean[j]), 1e-318);
             }
+        }
+    }
+
+    /// @brief Verifies MixedPrecision F64 Cholesky fallback retains l_factor_f64 directly and matches DoublePrecision
+    /// across predict, predict_covariance, sample, and loo_predict without truncating back to float.
+    TEST(GprModelsTest, MixedPrecisionF64FallbackRetainsF64FactorAndMatchesDoubleVariance)
+    {
+        // Spec: DES-05, DES-21
+        const auto make_lik = [](double noise)
+        {
+            auto lik = cxxgpr::GaussianLikelihood::create(1e-4)
+                           .value()
+                           .with_bounds(cxxgpr::Interval::create(1e-20, 1e5).value())
+                           .value();
+            EXPECT_TRUE(lik.set_params(std::array<double, 1>{std::log(noise)}).has_value());
+            return lik;
+        };
+
+        const auto spec = cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.25).value());
+        const auto zero_jitter = cxxgpr::JitterPolicy::fixed(0.0).value();
+
+        // Well-conditioned check: uses float factor (uses_f64_factor == false).
+        {
+            const std::vector<double> x_ok{0.0, 1.0, 2.0, 3.0, 4.0, 5.0};
+            const std::vector<double> y_ok{1.0, 0.5, -0.2, 0.4, 0.9, -0.3};
+            const auto ok_lik = make_lik(0.1);
+            const auto mp_ok =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                    .with_likelihood(ok_lik)
+                    .with_jitter(zero_jitter)
+                    .factor(x_ok, x_ok.size(), 1U, y_ok);
+            ASSERT_TRUE(mp_ok.has_value());
+            EXPECT_FALSE(mp_ok->uses_f64_factor());
+            EXPECT_EQ(mp_ok->l_factor().order(), x_ok.size());
+            EXPECT_NE(mp_ok->l_factor().data(), nullptr);
+            EXPECT_EQ(mp_ok->l_factor_f64().order(), 0U);
+            EXPECT_EQ(mp_ok->l_factor_f64().data(), nullptr);
+        }
+
+        // Ill-conditioned check: float Cholesky fails -> retained L_f64 gives exact double variance/cov/LOO/sample.
+        constexpr std::size_t n = 64U;
+        constexpr std::size_t m = 16U;
+        std::vector<double> x(n);
+        std::vector<double> y(n);
+        for (std::size_t i = 0U; i < n; ++i)
+        {
+            const double xi = static_cast<double>(i) / static_cast<double>(n - 1U);
+            x[i] = xi;
+            y[i] = std::sin(6.283185307179586 * xi) + (0.25 * std::cos(12.566370614359172 * xi));
+        }
+        std::vector<double> xq(m);
+        for (std::size_t j = 0U; j < m; ++j)
+        {
+            xq[j] = (static_cast<double>(j) + 0.35) / static_cast<double>(m);
+        }
+        const cxxgpr::MatrixRef<double> x_ref(x.data(), n, 1U, n);
+        const cxxgpr::MatrixRef<double> xq_ref(xq.data(), m, 1U, m);
+        const auto small_lik = make_lik(1e-10);
+
+        const auto ref_f64 = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::DoublePrecision>(spec)
+                                 .with_likelihood(small_lik)
+                                 .with_jitter(zero_jitter)
+                                 .factor(x_ref, y);
+        ASSERT_TRUE(ref_f64.has_value()) << ref_f64.error().message();
+        const auto ref_pred = ref_f64->predict(xq_ref);
+        const auto ref_cov = ref_f64->predict_covariance(xq_ref);
+        const auto ref_samples = ref_f64->sample(xq_ref, 3U, 77U);
+        const auto ref_loo = ref_f64->loo_predict();
+        ASSERT_TRUE(ref_pred.has_value());
+        ASSERT_TRUE(ref_cov.has_value());
+        ASSERT_TRUE(ref_samples.has_value());
+        ASSERT_TRUE(ref_loo.has_value());
+
+        auto verify_fitted_f64_fallback =
+            [&](const auto& mp, const auto& ref_model, const cxxgpr::MatrixRef<double> q_ref)
+        {
+            const std::size_t order = mp.n_train();
+            const std::size_t q_count = q_ref.rows();
+            EXPECT_TRUE(mp.uses_f64_factor());
+            EXPECT_EQ(mp.l_factor().order(), 0U);
+            EXPECT_EQ(mp.l_factor().data(), nullptr);
+            EXPECT_EQ(mp.l_factor_f64().order(), order);
+            EXPECT_NE(mp.l_factor_f64().data(), nullptr);
+            const auto summary = mp.refinement_summary();
+            ASSERT_TRUE(summary.has_value());
+            EXPECT_TRUE(summary->used_fallback());
+
+            const auto r_pred = ref_model.predict(q_ref);
+            const auto r_cov = ref_model.predict_covariance(q_ref);
+            const auto r_samples = ref_model.sample(q_ref, 3U, 77U);
+            const auto r_loo = ref_model.loo_predict();
+            ASSERT_TRUE(r_pred.has_value());
+            ASSERT_TRUE(r_cov.has_value());
+            ASSERT_TRUE(r_samples.has_value());
+            ASSERT_TRUE(r_loo.has_value());
+
+            cxxgpr::Prediction<double> out_pred;
+            ASSERT_TRUE(mp.predict_into(q_ref, out_pred).has_value());
+            {
+                const cxxgpr::test_support::NoAllocationScope no_alloc;
+                ASSERT_TRUE(mp.predict_into(q_ref, out_pred).has_value());
+            }
+            for (std::size_t j = 0U; j < q_count; ++j)
+            {
+                EXPECT_NEAR(out_pred.mean[j], r_pred->mean[j], 1e-10);
+                EXPECT_NEAR(out_pred.variance[j], r_pred->variance[j], 1e-12);
+            }
+
+            const auto cov = mp.predict_covariance(q_ref);
+            ASSERT_TRUE(cov.has_value());
+            for (std::size_t j = 0U; j < q_count; ++j)
+            {
+                EXPECT_NEAR(cov->mean[j], r_cov->mean[j], 1e-10);
+            }
+            for (std::size_t idx = 0U; idx < cov->covariance.size(); ++idx)
+            {
+                EXPECT_NEAR(cov->covariance[idx], r_cov->covariance[idx], 1e-12);
+            }
+
+            const auto samples = mp.sample(q_ref, 3U, 77U);
+            ASSERT_TRUE(samples.has_value());
+            ASSERT_EQ(samples->size(), r_samples->size());
+            for (std::size_t idx = 0U; idx < samples->size(); ++idx)
+            {
+                EXPECT_NEAR((*samples)[idx], (*r_samples)[idx], 1e-9);
+            }
+
+            const auto loo = mp.loo_predict();
+            ASSERT_TRUE(loo.has_value());
+            for (std::size_t i = 0U; i < order; ++i)
+            {
+                EXPECT_NEAR(loo->mean[i], r_loo->mean[i], 1e-10);
+                EXPECT_NEAR(loo->variance[i], r_loo->variance[i], 1e-11);
+            }
+
+            // Copy construction/assignment preserves retained F64 factor.
+            auto copied = mp;
+            copied = mp;
+            EXPECT_TRUE(copied.uses_f64_factor());
+            EXPECT_EQ(copied.l_factor_f64().order(), order);
+            const auto copied_pred = copied.predict(q_ref);
+            ASSERT_TRUE(copied_pred.has_value());
+            EXPECT_EQ(*copied_pred, out_pred);
+        };
+
+        // ReevaluateKernel triggers fallback via FloatFactorFailed at small noise (1e-10).
+        const auto mp_reev =
+            cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(spec)
+                .with_likelihood(small_lik)
+                .with_jitter(zero_jitter)
+                .factor(x_ref, y);
+        ASSERT_TRUE(mp_reev.has_value()) << mp_reev.error().message();
+        verify_fitted_f64_fallback(*mp_reev, *ref_f64, xq_ref);
+
+        // PromoteStorage triggers fallback via RejectedByAccept when float input quantization misses exact kernel.
+        {
+            constexpr std::size_t n_ps = 64U;
+            constexpr std::size_t d_ps = 2U;
+            constexpr std::size_t m_ps = 10U;
+            std::vector<double> x_ps(n_ps * d_ps);
+            std::vector<double> y_ps(n_ps);
+            std::vector<double> xq_ps(m_ps * d_ps);
+            cxxgpr::Xoshiro256PlusPlus rng(23);
+            for (double& v : x_ps)
+            {
+                v = 1000.0 + rng.unit();
+            }
+            for (std::size_t i = 0U; i < n_ps; ++i)
+            {
+                y_ps[i] = std::sin(3.0 * (x_ps[i] - 1000.0)) + (x_ps[n_ps + i] - 1000.0) + (0.05 * rng.unit_normal());
+            }
+            for (double& v : xq_ps)
+            {
+                v = 1000.0 + rng.unit();
+            }
+            const auto ps_kernel = cxxgpr::KernelSpec(cxxgpr::ConstantKernel::create(1.0).value())
+                * cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.05).value());
+            const cxxgpr::MatrixRef<double> x_ps_ref(x_ps.data(), n_ps, d_ps, n_ps);
+            const cxxgpr::MatrixRef<double> xq_ps_ref(xq_ps.data(), m_ps, d_ps, m_ps);
+
+            const auto ref_ps =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed>(ps_kernel).with_noise_variance(1e-2)->factor(x_ps_ref, y_ps);
+            const auto mp_ps =
+                cxxgpr::Gpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>(ps_kernel)
+                    .with_noise_variance(1e-2)
+                    ->factor(x_ps_ref, y_ps);
+            ASSERT_TRUE(ref_ps.has_value());
+            ASSERT_TRUE(mp_ps.has_value());
+            verify_fitted_f64_fallback(*mp_ps, *ref_ps, xq_ps_ref);
         }
     }
 

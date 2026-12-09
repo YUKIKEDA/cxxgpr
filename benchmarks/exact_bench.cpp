@@ -568,6 +568,52 @@ namespace
         state.counters["fallback"] = fallback;
     }
 
+    /// @brief Times fixed-parameter training under an ill-conditioned low-noise kernel for policy P.
+    /// @details Uses 4D inputs with unit lengthscale and noise variance 1e-10 so mixed-precision float
+    /// Cholesky triggers its double RFP fallback cleanly while reporting corrections and fallback status.
+    /// @tparam P Precision policy type.
+    /// @param[in,out] state Benchmark state with the training size.
+    template <cxxgpr::PrecisionPolicyConcept P> void bm_factor_precision_policy_ill_conditioned(benchmark::State& state)
+    {
+        const ArdSphereDataset data(static_cast<std::size_t>(state.range(0)), 4U);
+        const cxxgpr::MatrixRef<double> x(data.x_train.data(), data.n, data.d, data.n);
+        const auto spec = cxxgpr::KernelSpec(cxxgpr::ConstantKernel::create(1.0).value())
+            * cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(1.0).value());
+        const auto bounds = cxxgpr::Interval::positive(1e-12, 1e5);
+        if (!bounds.has_value())
+        {
+            state.SkipWithError("invalid noise interval");
+            return;
+        }
+        const auto likelihood = cxxgpr::GaussianLikelihood::create(1e-10, *bounds);
+        if (!likelihood.has_value())
+        {
+            state.SkipWithError("invalid small noise likelihood");
+            return;
+        }
+        const auto trainer = cxxgpr::Gpr<cxxgpr::optimizer::Fixed, P>(spec).with_likelihood(*likelihood);
+
+        double corrections = 0.0;
+        double fallback = 0.0;
+        for (auto _ : state)
+        {
+            auto model = trainer.factor(x, data.y_train);
+            if (!model)
+            {
+                state.SkipWithError("factor failed");
+                break;
+            }
+            if (const auto& summary = model->refinement_summary(); summary.has_value())
+            {
+                corrections = static_cast<double>(summary->iterations);
+                fallback = summary->used_fallback() ? 1.0 : 0.0;
+            }
+            benchmark::DoNotOptimize(model);
+        }
+        state.counters["corrections"] = corrections;
+        state.counters["fallback"] = fallback;
+    }
+
     /// @brief Benchmarks coordinate-based RbfArd + Matern-5/2 lower-triangle Gram evaluation.
     /// @param[in,out] state Google Benchmark iteration state.
     void bm_coord_apply_points_double(benchmark::State& state)
@@ -1478,6 +1524,16 @@ namespace
         ->Arg(2000)
         ->Arg(4000)
         ->Arg(6000)
+        ->Unit(benchmark::kMillisecond)
+        ->UseRealTime();
+    BENCHMARK_TEMPLATE(bm_factor_precision_policy_ill_conditioned, cxxgpr::DoublePrecision)
+        ->Arg(2000)
+        ->Arg(4000)
+        ->Unit(benchmark::kMillisecond)
+        ->UseRealTime();
+    BENCHMARK_TEMPLATE(bm_factor_precision_policy_ill_conditioned, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>)
+        ->Arg(2000)
+        ->Arg(4000)
         ->Unit(benchmark::kMillisecond)
         ->UseRealTime();
     BENCHMARK(bm_distance_supply_apply_double);

@@ -113,6 +113,12 @@ cxxgpr_add_test(linalg.cholesky
     LABELS unit property negative
 )
 
+cxxgpr_add_test(linalg.rfp
+    SOURCES linalg/rfp_test.cpp
+    LABELS unit property negative
+)
+target_include_directories(cxxgpr_test_linalg_rfp PRIVATE "${CMAKE_SOURCE_DIR}/src")
+
 cxxgpr_add_test(linalg.parallel
     SOURCES linalg/parallel_test.cpp
     LABELS unit property negative

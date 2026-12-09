@@ -724,6 +724,7 @@ namespace
         }
     }
 
+#ifdef __linux__
     /// @brief Overwrites, in place and without truncating, one double of a named tensor of model.safetensors.
     /// @details Unlike patch_tensor(), the file keeps its inode and size, so a live read-only mapping observes the
     /// change (Linux shows file writes through unmodified MAP_PRIVATE pages).
@@ -757,6 +758,7 @@ namespace
         io.write(reinterpret_cast<const char*>(&value), sizeof(value));
         return static_cast<bool>(io);
     }
+#endif
 
     /// @brief The double factor of a save_with_factor checkpoint is memory-mapped; into_fitted copies it.
     /// @details has_mmap_factor() is true only for a stored double factor. Writing a NaN onto the stored diagonal
@@ -1574,8 +1576,8 @@ namespace
             FAIL() << "mixed-precision refinement summary is missing";
             return;
         }
-        EXPECT_GT(summary->preconditioner_shift, 0.0);
-        EXPECT_TRUE(summary->used_krylov);
+        EXPECT_EQ(summary->status, cxxgpr::RefinementStatus::FloatFactorFailed);
+        EXPECT_TRUE(summary->used_fallback());
 
         const auto ref_pred = ref_f64->predict(cross_src);
         const auto orig_pred = mp->predict(cross_src);
@@ -1612,6 +1614,503 @@ namespace
         }
         EXPECT_LT(max_nf_diff, 1e-10);
         EXPECT_EQ(loaded_nf->factor_jitter(), 0.0);
+    }
+
+    /// @brief Rewrites `config.json` and converts `model.safetensors` `l` tensor to legacy 2D `[n, n]` dense format.
+    /// @tparam Storage Scalar storage type (`double` or `float`).
+    /// @param[in] dir Checkpoint directory to modify in place.
+    /// @param[in] n Matrix order of the training Gram factor.
+    /// @param[in] l_rfp Read-only view of the factor in normal lower RFP order.
+    /// @param[in] strip_layout True to delete `factor_layout` from `config.json`, false to write `"dense"`.
+    template <typename Storage>
+    void rewrite_distance_l_to_dense(
+        const std::filesystem::path& dir, std::size_t n, cxxgpr::RfpRef<Storage> l_rfp, bool strip_layout
+    )
+    {
+        std::string cfg = slurp(dir / "config.json");
+        if (strip_layout)
+        {
+            const std::size_t key_pos = cfg.find("\"factor_layout\":");
+            ASSERT_NE(key_pos, std::string::npos);
+            const std::size_t line_start = cfg.rfind('\n', key_pos);
+            const std::size_t line_end = cfg.find('\n', key_pos);
+            const bool has_comma = (line_end != std::string::npos && cfg[line_end - 1U] == ',');
+            if (line_end != std::string::npos)
+            {
+                cfg.erase(line_start, line_end - line_start);
+            }
+            if (!has_comma && line_start != std::string::npos && line_start > 0U && cfg[line_start - 1U] == ',')
+            {
+                cfg.erase(line_start - 1U, 1U);
+            }
+        }
+        else
+        {
+            const std::size_t pos = cfg.find(R"("factor_layout": "rfp")");
+            ASSERT_NE(pos, std::string::npos);
+            cfg.replace(pos, std::string_view(R"("factor_layout": "rfp")").size(), R"("factor_layout": "dense")");
+        }
+        {
+            std::ofstream ofs(dir / "config.json", std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(ofs.good());
+            ofs.write(cfg.data(), static_cast<std::streamsize>(cfg.size()));
+            ASSERT_TRUE(ofs.good());
+        }
+
+        const std::string raw = slurp(dir / "model.safetensors");
+        ASSERT_GE(raw.size(), 8U);
+        std::uint64_t hlen = 0U;
+        std::memcpy(&hlen, raw.data(), sizeof(hlen));
+        const std::string hdr = raw.substr(8U, static_cast<std::size_t>(hlen));
+        const char* const data_base = raw.data() + 8U + hlen;
+
+        struct Entry
+        {
+            std::string name;
+            std::string dtype;
+            std::string shape_json;
+            std::string bytes;
+        };
+
+        std::optional<std::string> meta_json;
+        std::vector<Entry> entries;
+        auto skip_ws = [&](std::size_t& p)
+        {
+            while (p < hdr.size() && (hdr[p] == ' ' || hdr[p] == '\t' || hdr[p] == '\r' || hdr[p] == '\n'))
+            {
+                ++p;
+            }
+        };
+        auto read_json_string = [&](std::size_t& p) -> std::string
+        {
+            ++p;
+            std::string out;
+            while (p < hdr.size() && hdr[p] != '"')
+            {
+                if (hdr[p] == '\\' && p + 1U < hdr.size())
+                {
+                    out.push_back(hdr[p]);
+                    out.push_back(hdr[p + 1U]);
+                    p += 2U;
+                }
+                else
+                {
+                    out.push_back(hdr[p]);
+                    ++p;
+                }
+            }
+            if (p < hdr.size())
+            {
+                ++p;
+            }
+            return out;
+        };
+        std::size_t p = hdr.find('{');
+        ASSERT_NE(p, std::string::npos);
+        ++p;
+        while (p < hdr.size())
+        {
+            skip_ws(p);
+            if (p < hdr.size() && hdr[p] == ',')
+            {
+                ++p;
+                skip_ws(p);
+            }
+            if (p >= hdr.size() || hdr[p] == '}')
+            {
+                break;
+            }
+            const std::string key = read_json_string(p);
+            skip_ws(p);
+            ASSERT_EQ(hdr[p], ':');
+            ++p;
+            skip_ws(p);
+            const std::size_t val_start = p;
+            int depth = 0;
+            bool in_str = false;
+            while (p < hdr.size())
+            {
+                const char ch = hdr[p];
+                if (in_str)
+                {
+                    if (ch == '\\' && p + 1U < hdr.size())
+                    {
+                        p += 2U;
+                        continue;
+                    }
+                    if (ch == '"')
+                    {
+                        in_str = false;
+                    }
+                }
+                else
+                {
+                    if (ch == '"')
+                    {
+                        in_str = true;
+                    }
+                    else if (ch == '{')
+                    {
+                        ++depth;
+                    }
+                    else if (ch == '}')
+                    {
+                        --depth;
+                        if (depth == 0)
+                        {
+                            ++p;
+                            break;
+                        }
+                    }
+                }
+                ++p;
+            }
+            const std::string val = hdr.substr(val_start, p - val_start);
+            if (key == "__metadata__")
+            {
+                meta_json = val;
+                continue;
+            }
+            const std::size_t dt_pos = val.find(R"("dtype":")");
+            ASSERT_NE(dt_pos, std::string::npos);
+            const std::size_t dt_end = val.find('"', dt_pos + 9U);
+            const std::string dtype = val.substr(dt_pos + 9U, dt_end - (dt_pos + 9U));
+            const std::size_t sh_pos = val.find("\"shape\":[");
+            ASSERT_NE(sh_pos, std::string::npos);
+            const std::size_t sh_end = val.find(']', sh_pos + 8U);
+            const std::string shape_json = val.substr(sh_pos + 8U, sh_end - (sh_pos + 8U) + 1U);
+            const std::size_t off_pos = val.find("\"data_offsets\":[");
+            ASSERT_NE(off_pos, std::string::npos);
+            const std::size_t comma = val.find(',', off_pos + 16U);
+            const std::size_t off_end = val.find(']', comma);
+            const std::size_t b_off = std::stoull(val.substr(off_pos + 16U, comma - (off_pos + 16U)));
+            const std::size_t e_off = std::stoull(val.substr(comma + 1U, off_end - (comma + 1U)));
+
+            if (key == "l")
+            {
+                std::vector<Storage> dense(n * n, Storage{0});
+                for (std::size_t col = 0U; col < n; ++col)
+                {
+                    for (std::size_t row = col; row < n; ++row)
+                    {
+                        dense[(col * n) + row] = l_rfp(row, col);
+                    }
+                }
+                std::string dense_bytes(dense.size() * sizeof(Storage), '\0');
+                std::memcpy(dense_bytes.data(), dense.data(), dense_bytes.size());
+                entries.push_back(
+                    Entry{
+                        .name = "l",
+                        .dtype = std::same_as<Storage, double> ? "F64" : "F32",
+                        .shape_json = "[" + std::to_string(n) + "," + std::to_string(n) + "]",
+                        .bytes = std::move(dense_bytes),
+                    }
+                );
+            }
+            else
+            {
+                entries.push_back(
+                    Entry{
+                        .name = key,
+                        .dtype = dtype,
+                        .shape_json = shape_json,
+                        .bytes = std::string(data_base + b_off, data_base + e_off),
+                    }
+                );
+            }
+        }
+
+        std::string new_hdr = "{";
+        bool first = true;
+        if (meta_json.has_value())
+        {
+            new_hdr += "\"__metadata__\":" + *meta_json;
+            first = false;
+        }
+        std::string new_data;
+        for (const auto& e : entries)
+        {
+            while ((new_data.size() % 8U) != 0U)
+            {
+                new_data.push_back('\0');
+            }
+            const std::size_t b = new_data.size();
+            new_data.append(e.bytes);
+            const std::size_t end = new_data.size();
+            if (!first)
+            {
+                new_hdr.push_back(',');
+            }
+            first = false;
+            new_hdr += "\"" + e.name + R"(":{"data_offsets":[)" + std::to_string(b) + "," + std::to_string(end)
+                + R"(],"dtype":")" + e.dtype + R"(","shape":)" + e.shape_json + "}";
+        }
+        new_hdr.push_back('}');
+        while ((new_hdr.size() % 8U) != 0U)
+        {
+            new_hdr.push_back(' ');
+        }
+        const auto new_hlen = static_cast<std::uint64_t>(new_hdr.size());
+        std::ofstream ofs(dir / "model.safetensors", std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(ofs.good());
+        ofs.write(reinterpret_cast<const char*>(&new_hlen), sizeof(new_hlen));
+        ofs.write(new_hdr.data(), static_cast<std::streamsize>(new_hdr.size()));
+        ofs.write(new_data.data(), static_cast<std::streamsize>(new_data.size()));
+        ASSERT_TRUE(ofs.good());
+    }
+
+    /// @brief Verifies distance model factor_layout RFP emission, legacy dense fallback, and invalid config/tensor
+    /// rejection.
+    TEST(DistancePersistTest, FactorLayoutRfpEmissionLegacyDenseFallbackAndNegativeValidation)
+    {
+        // Spec: FMT-03, FMT-04, FMT-05, FMT-07, FMT-08
+        const Fixture f = make_fixture(11, 3);
+        const auto m_do = fit_model<cxxgpr::DoublePrecision, cxxgpr::DistanceOnly>(f);
+        ASSERT_TRUE(m_do.has_value());
+
+        const TempDir dir_nf("dist_layout_nf");
+        const TempDir dir_wf("dist_layout_wf");
+        ASSERT_TRUE(cxxgpr::persist::save(*m_do, dir_nf.path).has_value());
+        ASSERT_TRUE(cxxgpr::persist::save_with_factor(*m_do, dir_wf.path).has_value());
+        EXPECT_EQ(slurp(dir_nf.path / "config.json").find("\"factor_layout\""), std::string::npos);
+        EXPECT_NE(slurp(dir_wf.path / "config.json").find("\"factor_layout\": \"rfp\""), std::string::npos);
+
+        const Binder cross_orig(f, 1, m_do->kernel().slots());
+        const auto ref_pred = m_do->predict(cross_orig.source());
+        ASSERT_TRUE(ref_pred.has_value());
+
+        for (const bool omit_layout : {true, false})
+        {
+            const TempDir dir_leg(omit_layout ? "dist_legacy_omit" : "dist_legacy_explicit");
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*m_do, dir_leg.path).has_value());
+            rewrite_distance_l_to_dense(dir_leg.path, f.n, m_do->l_factor(), omit_layout);
+            const auto loaded = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::DistanceOnly>::load(dir_leg.path);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+            EXPECT_TRUE(loaded->has_factor());
+            EXPECT_FALSE(loaded->has_mmap_factor());
+            const Binder cross_ld(f, 1, loaded->kernel().slots());
+            const auto pred = loaded->predict(cross_ld.source());
+            ASSERT_TRUE(pred.has_value());
+            EXPECT_TRUE(identical(pred->mean, ref_pred->mean));
+            EXPECT_TRUE(identical(pred->variance, ref_pred->variance));
+        }
+
+        // Negative: unsupported factor_layout -> PersistFailed(Config).
+        {
+            const TempDir dir_bad("dist_bad_layout");
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*m_do, dir_bad.path).has_value());
+            std::string cfg = slurp(dir_bad.path / "config.json");
+            const std::size_t pos = cfg.find(R"("factor_layout": "rfp")");
+            ASSERT_NE(pos, std::string::npos);
+            cfg.replace(pos, std::string_view(R"("factor_layout": "rfp")").size(), R"("factor_layout": "packed")");
+            std::ofstream ofs(dir_bad.path / "config.json", std::ios::binary | std::ios::trunc);
+            ofs << cfg;
+            ofs.close();
+            const auto err = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::DistanceOnly>::load(dir_bad.path);
+            ASSERT_FALSE(err.has_value());
+            EXPECT_EQ(err.error().persist_error_kind(), cxxgpr::PersistErrorKind::Config);
+        }
+        // Negative: "dense" with 1D RFP `l` -> PersistFailed(Tensor).
+        {
+            const TempDir dir_mis("dist_layout_mismatch");
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*m_do, dir_mis.path).has_value());
+            std::string cfg = slurp(dir_mis.path / "config.json");
+            const std::size_t pos = cfg.find(R"("factor_layout": "rfp")");
+            ASSERT_NE(pos, std::string::npos);
+            cfg.replace(pos, std::string_view(R"("factor_layout": "rfp")").size(), R"("factor_layout": "dense")");
+            std::ofstream ofs(dir_mis.path / "config.json", std::ios::binary | std::ios::trunc);
+            ofs << cfg;
+            ofs.close();
+            const auto err = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::DistanceOnly>::load(dir_mis.path);
+            ASSERT_FALSE(err.has_value());
+            EXPECT_EQ(err.error().persist_error_kind(), cxxgpr::PersistErrorKind::Tensor);
+        }
+    }
+
+    /// @brief Verifies MixedPrecision F64 fallback checkpoints for DistanceGpr emit F64 l tensor, mmap directly on
+    /// load, and detach cleanly in into_fitted().
+    TEST(DistancePersistTest, MixedPrecisionF64FallbackRoundTripMmapAndIntoFitted)
+    {
+        // Spec: FMT-04, FMT-05, FMT-07, DES-05, DES-21
+        constexpr std::size_t n = 48U;
+        constexpr std::size_t m = 8U;
+        constexpr std::size_t d = 1U;
+        std::vector<double> x(n);
+        std::vector<double> y(n);
+        for (std::size_t i = 0U; i < n; ++i)
+        {
+            const double xi = static_cast<double>(i) / static_cast<double>(n - 1U);
+            x[i] = xi;
+            y[i] = std::sin(6.283185307179586 * xi) + (0.25 * std::cos(12.566370614359172 * xi));
+        }
+        std::vector<double> q(m);
+        for (std::size_t j = 0U; j < m; ++j)
+        {
+            q[j] = (static_cast<double>(j) + 0.35) / static_cast<double>(m);
+        }
+        const std::vector<double> d2_train = make_table(x, n, x, n, 1U, d);
+        const std::vector<double> d2_cross = make_table(x, n, q, m, 1U, d);
+        const std::vector<double> d2_query = make_table(q, m, q, m, 1U, d);
+
+        auto lik = cxxgpr::GaussianLikelihood::create(1e-4)
+                       .value()
+                       .with_bounds(cxxgpr::Interval::create(1e-20, 1e5).value())
+                       .value();
+        ASSERT_TRUE(lik.set_params(std::array<double, 1>{std::log(1e-10)}).has_value());
+        const auto zero_jitter = cxxgpr::JitterPolicy::fixed(0.0).value();
+
+        // 1. DistanceOnly MixedPrecision<ReevaluateKernel> fallback checkpoint.
+        {
+            const cxxgpr::ScalarDistance slot;
+            const auto dk = slot.rbf(cxxgpr::RbfKernel::create(0.25).value());
+            cxxgpr::DistanceSource train_src;
+            train_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(d2_train.data(), n, n)).assume_valid(true);
+            cxxgpr::DistanceSource cross_src;
+            cross_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(d2_cross.data(), n, m)).assume_valid(true);
+            cxxgpr::DistanceSource query_src;
+            query_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(d2_query.data(), m, m)).assume_valid(true);
+
+            const auto fit =
+                cxxgpr::DistanceGpr<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>(dk)
+                    .with_likelihood(lik)
+                    .with_jitter(zero_jitter)
+                    .factor(train_src, y);
+            ASSERT_TRUE(fit.has_value()) << fit.error().message();
+            ASSERT_TRUE(fit->uses_f64_factor());
+
+            const auto orig_pred = fit->predict(cross_src);
+            const auto orig_cov = fit->predict_covariance(cross_src, query_src);
+            const auto orig_draws = fit->sample(cross_src, query_src, 3U, 51U);
+            const auto orig_loo = fit->loo_predict();
+            ASSERT_TRUE(orig_pred.has_value());
+            ASSERT_TRUE(orig_cov.has_value());
+            ASSERT_TRUE(orig_draws.has_value());
+            ASSERT_TRUE(orig_loo.has_value());
+
+            const TempDir dir("dist_mp_f64_do");
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*fit, dir.path).has_value());
+            const std::string st = slurp(dir.path / "model.safetensors");
+            const std::size_t l_pos = st.find(R"("l":{)");
+            ASSERT_NE(l_pos, std::string::npos);
+            const std::size_t close_brace = st.find('}', l_pos);
+            ASSERT_NE(close_brace, std::string::npos);
+            EXPECT_NE(st.substr(l_pos, close_brace - l_pos).find(R"("dtype":"F64")"), std::string::npos);
+
+            std::optional<cxxgpr::FittedDistanceGpr<
+                cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>, cxxgpr::DistanceOnly>>
+                extracted;
+            {
+                auto loaded = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::DistanceOnly>::load(dir.path);
+                ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+                EXPECT_TRUE(loaded->has_factor());
+                EXPECT_TRUE(loaded->has_mmap_factor());
+
+                cxxgpr::DistanceSource ld_cross;
+                ld_cross.bind_scalar(loaded->kernel().slots()[0].id, cxxgpr::MatrixRef<double>(d2_cross.data(), n, m))
+                    .assume_valid(true);
+                cxxgpr::DistanceSource ld_query;
+                ld_query.bind_scalar(loaded->kernel().slots()[0].id, cxxgpr::MatrixRef<double>(d2_query.data(), m, m))
+                    .assume_valid(true);
+
+                const auto ld_pred = loaded->predict(ld_cross);
+                const auto ld_cov = loaded->predict_covariance(ld_cross, ld_query);
+                const auto ld_draws = loaded->sample(ld_cross, ld_query, 3U, 51U);
+                const auto ld_loo = loaded->loo_predict();
+                ASSERT_TRUE(ld_pred.has_value());
+                ASSERT_TRUE(ld_cov.has_value());
+                ASSERT_TRUE(ld_draws.has_value());
+                ASSERT_TRUE(ld_loo.has_value());
+                EXPECT_TRUE(identical(ld_pred->mean, orig_pred->mean));
+                EXPECT_TRUE(identical(ld_pred->variance, orig_pred->variance));
+                EXPECT_TRUE(identical(ld_cov->covariance, orig_cov->covariance));
+                EXPECT_TRUE(identical(*ld_draws, *orig_draws));
+                EXPECT_TRUE(identical(ld_loo->mean, orig_loo->mean));
+                EXPECT_TRUE(identical(ld_loo->variance, orig_loo->variance));
+
+                auto ext_res =
+                    loaded->into_fitted<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::ReevaluateKernel>>();
+                ASSERT_TRUE(ext_res.has_value());
+                extracted.emplace(std::move(*ext_res));
+            }
+            EXPECT_TRUE(extracted->uses_f64_factor());
+            EXPECT_EQ(extracted->l_factor().order(), 0U);
+            EXPECT_EQ(extracted->l_factor_f64().order(), n);
+            std::error_code ec;
+            std::filesystem::remove_all(dir.path, ec);
+            EXPECT_FALSE(ec);
+
+            cxxgpr::DistanceSource ext_cross;
+            ext_cross.bind_scalar(extracted->kernel().slots()[0].id, cxxgpr::MatrixRef<double>(d2_cross.data(), n, m))
+                .assume_valid(true);
+            const auto ext_pred = extracted->predict(ext_cross);
+            ASSERT_TRUE(ext_pred.has_value());
+            EXPECT_TRUE(identical(ext_pred->mean, orig_pred->mean));
+            EXPECT_TRUE(identical(ext_pred->variance, orig_pred->variance));
+        }
+
+        // 2. WithPoints MixedPrecision<PromoteStorage> fallback checkpoint (RejectedByAccept via quantized x).
+        {
+            constexpr std::size_t n_ps = 64U;
+            constexpr std::size_t m_ps = 10U;
+            std::vector<double> x_ps(n_ps);
+            std::vector<double> y_ps(n_ps);
+            std::vector<double> q_ps(m_ps);
+            cxxgpr::Xoshiro256PlusPlus rng(31);
+            for (double& v : x_ps)
+            {
+                v = 1000.0 + rng.unit();
+            }
+            for (std::size_t i = 0U; i < n_ps; ++i)
+            {
+                y_ps[i] = std::sin(3.0 * (x_ps[i] - 1000.0)) + (0.05 * rng.unit_normal());
+            }
+            for (double& v : q_ps)
+            {
+                v = 1000.0 + rng.unit();
+            }
+            const std::vector<double> d2_tr = make_table(x_ps, n_ps, x_ps, n_ps, 1U, 1U);
+            const std::vector<double> d2_cr = make_table(x_ps, n_ps, q_ps, m_ps, 1U, 1U);
+
+            const cxxgpr::ScalarDistance slot;
+            const auto wp_dk = slot.rbf(cxxgpr::RbfKernel::create(1.0).value()).with_points()
+                * cxxgpr::KernelSpec(cxxgpr::RbfKernel::create(0.05).value());
+            cxxgpr::DistanceSource train_src;
+            train_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(d2_tr.data(), n_ps, n_ps)).assume_valid(true);
+            cxxgpr::DistanceSource cross_src;
+            cross_src.bind_scalar(slot.slot(), cxxgpr::MatrixRef<double>(d2_cr.data(), n_ps, m_ps)).assume_valid(true);
+            const cxxgpr::MatrixRef<double> x_ps_ref(x_ps.data(), n_ps, 1U, n_ps);
+            const cxxgpr::MatrixRef<double> q_ps_ref(q_ps.data(), m_ps, 1U, m_ps);
+
+            const auto fit_wp = cxxgpr::DistanceGpr<
+                cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>, cxxgpr::WithPoints>(wp_dk)
+                                    .with_noise_variance(1e-2)
+                                    ->factor(train_src, x_ps_ref, y_ps);
+            ASSERT_TRUE(fit_wp.has_value()) << fit_wp.error().message();
+            ASSERT_TRUE(fit_wp->uses_f64_factor());
+
+            const auto orig_pred = fit_wp->predict(cross_src, q_ps_ref);
+            ASSERT_TRUE(orig_pred.has_value());
+
+            const TempDir dir_wp("dist_mp_f64_wp");
+            ASSERT_TRUE(cxxgpr::persist::save_with_factor(*fit_wp, dir_wp.path).has_value());
+            auto loaded_wp = cxxgpr::persist::LoadedDistanceGpr<cxxgpr::WithPoints>::load(dir_wp.path);
+            ASSERT_TRUE(loaded_wp.has_value()) << loaded_wp.error().message();
+            EXPECT_TRUE(loaded_wp->has_mmap_factor());
+
+            cxxgpr::DistanceSource ld_cross;
+            ld_cross.bind_scalar(loaded_wp->kernel().slots()[0].id, cxxgpr::MatrixRef<double>(d2_cr.data(), n_ps, m_ps))
+                .assume_valid(true);
+            const auto ld_pred = loaded_wp->predict(ld_cross, q_ps_ref);
+            ASSERT_TRUE(ld_pred.has_value());
+            EXPECT_TRUE(identical(ld_pred->mean, orig_pred->mean));
+            EXPECT_TRUE(identical(ld_pred->variance, orig_pred->variance));
+
+            const auto extracted_wp =
+                loaded_wp->into_fitted<cxxgpr::optimizer::Fixed, cxxgpr::MixedPrecision<cxxgpr::PromoteStorage>>();
+            ASSERT_TRUE(extracted_wp.has_value());
+            EXPECT_TRUE(extracted_wp->uses_f64_factor());
+            EXPECT_EQ(extracted_wp->l_factor_f64().order(), n_ps);
+        }
     }
 
 }  // namespace

@@ -100,6 +100,17 @@ default view: is_empty = true, is_square = true
 `operator()` は内側のループで使われるため、意図して検査していない。添字が外部から来る場合は、列の添字を検査する `col(j)` を使う。
 :::
 
+### パック済み下三角 RFP ビュー（`RfpRef` と `RfpMut`）
+
+モデルのコレスキー因子（`l_factor()`）は、BLAS/LAPACK の normal lower Rectangular Full Packed 順（`TRANSR='N'`、`UPLO='L'`）に並んだ $n(n+1)/2$ 個のスカラーに対するビュー `RfpRef<T>` と `RfpMut<T>` を用い、密行列の半分の記憶域で保持する。
+
+| メンバ / ヘルパー | 意味 |
+|---|---|
+| `rfp_size(n)`、`checked_rfp_size(n)` | $n(n+1)/2$ を返す（`checked_rfp_size` は `std::size_t` あふれ時に `SizeOverflow` を返す）。 |
+| `RfpRef()` / `RfpMut()`、`from_span(span, order)` | 空ビューの構築、または `span.size() == rfp_size(order)` を検証するファクトリ。 |
+| `data()`、`order()`、`size()`、`is_empty()`、`as_span()`、`as_ref()` | ポインタ、行列の次数 $n$、要素数 `rfp_size(order())`、空判定、連続スパン、および読み取り専用ビューへの変換（`RfpMut`）。 |
+| `operator()(row, col)`、`symmetric(row, col)` | 下三角要素（`row >= col`）へのアクセス、および両三角にわたる対称アクセス。 |
+
 ## 結果とオプションの型を選ぶ
 
 `FittedGpr` と `LoadedGpr` の予測関数は、`views.hpp` の次の型を使う。
@@ -147,6 +158,7 @@ checked_mul(max, 2): size overflows std::size_t
 | `checked_mul(a, b)` | $a \cdot b$。あふれたら `SizeOverflow`。どちらかが 0 なら即座に 0 を返す。 |
 | `column_major_len(n_rows, n_cols)` | 空でない行列の $n_\text{rows} \cdot n_\text{cols}$。どちらかが 0 なら `EmptyInput`、あふれたら `SizeOverflow`。 |
 | `packed_len(n)` | 下三角を詰めた長さ $n(n+1)/2$。途中の偽のオーバーフローを避けて計算する。 |
+| `checked_rfp_size(n)` | `RfpRef` / `RfpMut` バッファ向けに $n(n+1)/2$ を検査付きで計算する。 |
 
 ## 入力を自分で検査する
 
@@ -220,9 +232,9 @@ validate_query(d = 2 expected): input dimension mismatch: X.ncols()=1, expected 
 
 | シンボル | ヘッダ | 節 |
 |---|---|---|
-| `MatrixRef`、`MatrixMut` | `core/views.hpp` | `MatrixRef` と `MatrixMut` を使う |
+| `MatrixRef`、`MatrixMut`、`RfpRef`、`RfpMut`、`rfp_size` | `core/views.hpp` | `MatrixRef` と `MatrixMut` を使う |
 | `Triangle`、`VarianceKind`、`PredictOptions`、`Prediction`、`PredictiveCovariance` | `core/views.hpp` | 結果とオプションの型を選ぶ |
-| `checked_add`、`checked_mul`、`column_major_len`、`packed_len` | `core/checked.hpp` | 検査付き演算でオーバーフローを防ぐ |
+| `checked_add`、`checked_mul`、`column_major_len`、`packed_len`、`checked_rfp_size` | `core/checked.hpp` | 検査付き演算でオーバーフローを防ぐ |
 | `require_nonempty`、`require_count`、`require_finite`、`validate_matrix`、`validate_training`、`validate_distance_targets`、`validate_query` | `core/checked.hpp` | 入力を自分で検査する |
 | `DependencyVersion`、`BuildInfo`、`build_info`、`build_info_json` | `core/build_info.hpp` | 実行時にビルド情報を読む |
 

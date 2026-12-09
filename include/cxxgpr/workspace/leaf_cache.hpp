@@ -92,6 +92,16 @@ namespace cxxgpr
             std::size_t n_leaves, std::size_t n, std::span<const std::size_t> ard_dims_per_leaf = {}
         );
 
+        /// @brief Sizes internal storage for `n_leaves` normal lower RFP leaf matrices of order `n`.
+        /// @details Preserves capacity and primed state whenever layout, shape, and ARD capacities already suffice.
+        /// @param[in] n_leaves Number of compiled kernel leaves.
+        /// @param[in] n Matrix order (number of training samples).
+        /// @param[in] ard_dims_per_leaf Optional per-leaf ARD dimension counts (`0` for non-ARD leaves).
+        /// @return Empty expected on success or GprError on overflow or metadata length mismatch.
+        [[nodiscard]] std::expected<void, GprError> resize_rfp(
+            std::size_t n_leaves, std::size_t n, std::span<const std::size_t> ard_dims_per_leaf = {}
+        );
+
         /// @brief Validates params against change_indices using bit-exact comparison and marks dirty leaves.
         /// @details Verifies params.size() == total_params and validates change_indices; if primed, checks
         /// every coordinate via bit_cast equality against last_params_ so undeclared changes fail cleanly,
@@ -186,6 +196,52 @@ namespace cxxgpr
             NestedBuffers<T>& nested
         );
 
+        /// @brief Recomputes only dirty leaves and combines all leaf RFP Grams into `out` without heap allocation.
+        /// @details Sizes internal RFP storage if needed, validates parameters against `change_indices`, updates
+        /// dirty leaves incrementally in RFP order, and combines them into normal lower RFP output `out`.
+        /// @param[in] kernel Compiled execution-layer kernel tree.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[in] dist_cache Optional precomputed DistanceCache pointer, or nullptr.
+        /// @param[in] params Candidate full log-space parameter vector of length `total_params`.
+        /// @param[in] change_indices Non-empty duplicate-free span of changed parameter indices.
+        /// @param[in] total_params Expected length of `params`.
+        /// @param[out] out Normal lower RFP destination composite Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @param[in,out] nested Pre-allocated RFP nested buffer pool.
+        /// @param[in] commit_immediately True to commit baseline immediately; false for non-destructive trials.
+        /// @return Empty expected on success or GprError on validation, evaluation, or combine failure.
+        [[nodiscard]] std::expected<void, GprError> evaluate_incremental(
+            const CompiledKernel<T>& kernel,
+            MatrixRef<T> x,
+            const DistanceCache<T>* dist_cache,
+            std::span<const double> params,
+            std::span<const std::size_t> change_indices,
+            std::size_t total_params,
+            RfpMut<T> out,
+            RfpMut<T> scratch,
+            NestedBuffers<T>& nested,
+            bool commit_immediately = true
+        );
+
+        /// @brief Evaluates all leaf RFP Grams and primes ARD $s^2$ baselines from a full baseline parameter vector.
+        /// @param[in] kernel Compiled execution-layer kernel tree.
+        /// @param[in] x Column-major n x d training coordinate matrix.
+        /// @param[in] dist_cache Optional precomputed DistanceCache pointer, or nullptr.
+        /// @param[in] params Full baseline parameter vector matching `kernel`.
+        /// @param[out] out Normal lower RFP destination composite Gram matrix of order `n`.
+        /// @param[in,out] scratch Non-aliasing RFP scratch view of order `n`.
+        /// @param[in,out] nested Pre-allocated RFP nested buffer pool.
+        /// @return Empty expected on success or GprError on evaluation or combine failure.
+        [[nodiscard]] std::expected<void, GprError> prime(
+            const CompiledKernel<T>& kernel,
+            MatrixRef<T> x,
+            const DistanceCache<T>* dist_cache,
+            std::span<const double> params,
+            RfpMut<T> out,
+            RfpMut<T> scratch,
+            NestedBuffers<T>& nested
+        );
+
         /// @brief Commits or discards the pending non-destructive trial staged by evaluate_incremental().
         /// @details When accepted is true, commits accepted ARD $s^2$ updates in $O(n^2)$ per changed dim (or rebuilds
         /// cleanly on step saturation) and advances last_params(); when accepted is false, discards in $O(1)$ while
@@ -232,6 +288,18 @@ namespace cxxgpr
         /// @return Immutable n x n column-major view of leaf_idx storage.
         [[nodiscard]] MatrixRef<T> leaf_gram(std::size_t leaf_idx) const noexcept;
 
+        /// @brief Returns a mutable normal lower RFP view of the cached Gram matrix for `leaf_idx`.
+        /// @details Returns an empty `RfpMut<T>` when `leaf_idx >= num_leaves()` or the cache is not in RFP mode.
+        /// @param[in] leaf_idx Zero-based leaf index in `[0, num_leaves())`.
+        /// @return Mutable RFP view of `leaf_idx` storage.
+        [[nodiscard]] RfpMut<T> leaf_gram_rfp_mut(std::size_t leaf_idx) noexcept;
+
+        /// @brief Returns an immutable normal lower RFP view of the cached Gram matrix for `leaf_idx`.
+        /// @details Returns an empty `RfpRef<T>` when `leaf_idx >= num_leaves()` or the cache is not in RFP mode.
+        /// @param[in] leaf_idx Zero-based leaf index in `[0, num_leaves())`.
+        /// @return Immutable RFP view of `leaf_idx` storage.
+        [[nodiscard]] RfpRef<T> leaf_gram_rfp(std::size_t leaf_idx) const noexcept;
+
         /// @brief Returns the baseline parameter vector recorded on the last successful step.
         /// @details Empty prior to the first successful record() call.
         /// @return Immutable span over the recorded parameter vector.
@@ -250,8 +318,20 @@ namespace cxxgpr
         std::size_t ard_per_dim_ = 0;
         /// @brief Contiguous column-major storage for all n_leaves_ n x n leaf Gram matrices.
         std::vector<T> storage_;
+        /// @brief Resizes leaf storage in dense or RFP mode, preserving existing allocations when compatible.
+        /// @param[in] n_leaves Number of leaf Gram slots.
+        /// @param[in] n Matrix order.
+        /// @param[in] ard_dims_per_leaf Per-leaf ARD dimension counts.
+        /// @param[in] rfp_mode True to store normal lower RFP views, false for dense column-major views.
+        /// @return Empty expected on success, or GprError on overflow or dimension mismatch.
+        [[nodiscard]] std::expected<void, GprError> resize_impl(
+            std::size_t n_leaves, std::size_t n, std::span<const std::size_t> ard_dims_per_leaf, bool rfp_mode
+        );
+
         /// @brief Pre-built immutable MatrixRef views into each leaf slice of storage_.
         std::vector<MatrixRef<T>> gram_views_;
+        /// @brief Pre-built immutable RfpRef views into each leaf slice of storage_ when in RFP mode.
+        std::vector<RfpRef<T>> rfp_views_;
         /// @brief Per-leaf dirty flags (1 = needs recomputation, 0 = clean).
         std::vector<std::uint8_t> dirty_;
         /// @brief Baseline accepted log-space parameters corresponding to the accepted baseline.
@@ -280,6 +360,8 @@ namespace cxxgpr
         std::vector<std::size_t> ard_inc_steps_;
         /// @brief True once at least one accepted baseline has been recorded.
         bool primed_ = false;
+        /// @brief True when storage_ and ARD s^2 buffers use normal lower RFP layout instead of dense (n, n).
+        bool rfp_mode_ = false;
         /// @brief True when a non-destructive trial evaluation is awaiting commit_candidate().
         bool has_pending_ = false;
     };

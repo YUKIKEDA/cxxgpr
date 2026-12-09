@@ -20,6 +20,8 @@
 #include <utility>
 
 #include "kernel/exp_simd.hpp"
+#include "kernel/rfp_ops.hpp"
+#include "linalg/rfp.hpp"
 
 #ifdef _OPENMP
 #    include <omp.h>
@@ -321,7 +323,8 @@ namespace cxxgpr::detail
         /// @brief Validates dimensions and optional finiteness of a square squared-distance matrix and output view.
         /// @details Enforces empty-input, squareness, shape-match, and optional active-triangle finiteness checks in
         /// deterministic order before leaf evaluation.
-        /// @tparam T Storage floating-point scalar type.
+        /// @tparam DistT Distance scalar type (`double` or `float`).
+        /// @tparam OutT Target matrix floating-point scalar type (`double` or `float`).
         /// @param[in] dist Input squared Euclidean distance matrix.
         /// @param[in] out Target output matrix view.
         /// @param[in] uplo Triangle of `dist` and `out` that will be read and written.
@@ -330,9 +333,9 @@ namespace cxxgpr::detail
         /// @retval GprErrorCode::EmptyInput If `dist` has zero rows or columns.
         /// @retval GprErrorCode::LengthMismatch If `dist` is non-square or `out` has a different shape.
         /// @retval GprErrorCode::NonFiniteInput If `validate_entries` is true and an active entry is non-finite.
-        template <KernelScalarConcept T>
+        template <typename DistT, KernelScalarConcept OutT>
         [[nodiscard]] std::expected<void, GprError> validate_square_dist(
-            MatrixRef<T> dist, MatrixMut<T> out, Triangle uplo, bool validate_entries = true
+            MatrixRef<DistT> dist, MatrixMut<OutT> out, Triangle uplo, bool validate_entries = true
         )
         {
             // Enforce deterministic validation order: empty -> squareness -> output shape -> finiteness.
@@ -381,10 +384,12 @@ namespace cxxgpr::detail
         /// @tparam T Storage floating-point scalar type.
         template <KernelScalarConcept T> struct SquareDistView
         {
-            /// @brief Dense column-major square view when `packed` is empty.
-            MatrixRef<T> dense{};
+            /// @brief Dense column-major square view when `packed` and `dense_f64` are empty.
+            MatrixRef<T> dense;
             /// @brief Packed lower-triangular scalar span when non-empty.
-            std::span<const T> packed{};
+            std::span<const T> packed;
+            /// @brief Borrowed double column-major square view narrowed on the fly when non-empty.
+            MatrixRef<double> dense_f64;
             /// @brief Square matrix order `n`.
             std::size_t n{0U};
 
@@ -400,6 +405,10 @@ namespace cxxgpr::detail
             {
                 if (!is_packed())
                 {
+                    if (!dense_f64.is_empty())
+                    {
+                        return static_cast<T>(dense_f64(row, col));
+                    }
                     return dense(row, col);
                 }
                 if (row < col)
@@ -419,6 +428,15 @@ namespace cxxgpr::detail
                 const std::size_t len = row_end - row_begin;
                 if (!is_packed())
                 {
+                    if (!dense_f64.is_empty())
+                    {
+                        const double* src = &dense_f64(row_begin, col);
+                        for (std::size_t k = 0U; k < len; ++k)
+                        {
+                            dst[k] = static_cast<T>(src[k]);
+                        }
+                        return;
+                    }
                     std::copy_n(&dense(row_begin, col), len, dst);
                     return;
                 }
@@ -474,7 +492,8 @@ namespace cxxgpr::detail
         /// output view.
         /// @details Checks non-emptiness, exact shape agreement with `out`, and optional finiteness of all entries in
         /// `dist`.
-        /// @tparam T Storage floating-point scalar type.
+        /// @tparam DistT Distance scalar type (`double` or `float`).
+        /// @tparam OutT Target matrix floating-point scalar type (`double` or `float`).
         /// @param[in] dist Input rectangular squared-distance matrix.
         /// @param[in] out Target cross-covariance output matrix view.
         /// @param[in] validate_entries When true, verifies all entries of `dist` are finite.
@@ -482,9 +501,9 @@ namespace cxxgpr::detail
         /// @retval GprErrorCode::EmptyInput If `dist` has zero rows or columns.
         /// @retval GprErrorCode::LengthMismatch If `out` shape differs from `dist`.
         /// @retval GprErrorCode::NonFiniteInput If `validate_entries` is true and any entry of `dist` is non-finite.
-        template <KernelScalarConcept T>
+        template <typename DistT, KernelScalarConcept OutT>
         [[nodiscard]] std::expected<void, GprError> validate_cross_dist(
-            MatrixRef<T> dist, MatrixMut<T> out, bool validate_entries = true
+            MatrixRef<DistT> dist, MatrixMut<OutT> out, bool validate_entries = true
         )
         {
             // Check empty input and shape match before scanning every matrix entry for finiteness.
@@ -860,7 +879,7 @@ namespace cxxgpr::detail
             {
                 // Closed-form radial derivatives under theta = log(ell) where du/dtheta = -u:
                 // g1 = -u*k'(u), iso_hess = u*k'(u) + u^2*k''(u), ard_cross = u^2*k''(u) - u*k'(u).
-                const T e = std::exp(-u);
+                const T e = eval_kernel_exp(-u, KernelExp::Accurate);
                 switch (nu)
                 {
                     case MaternNu::OneHalf:
@@ -1036,7 +1055,7 @@ namespace cxxgpr::detail
         void write_square_dist(MatrixRef<T> dist, MatrixMut<T> out, Triangle uplo, ElemFn&& elem_fn)
         {
             write_square_dist(
-                SquareDistView<T>{.dense = dist, .packed = {}, .n = dist.rows()}, out, uplo,
+                SquareDistView<T>{.dense = dist, .packed = {}, .dense_f64 = {}, .n = dist.rows()}, out, uplo,
                 std::forward<ElemFn>(elem_fn)
             );
         }
@@ -1301,7 +1320,7 @@ namespace cxxgpr::detail
                 }
                 else if constexpr (std::is_same_v<LeafT, CustomKernel>)
                 {
-                    if (dist_view.is_packed())
+                    if (dist_view.is_packed() || !dist_view.dense_f64.is_empty())
                     {
                         return std::unexpected(
                             GprError::unsupported_kernel_operation("CustomKernel requires dense distance matrix")
@@ -1331,6 +1350,7 @@ namespace cxxgpr::detail
         /// @param[in] uplo Active matrix triangle to fill.
         /// @param[in] exp_mode Exponential evaluation backend.
         /// @param[in] validate_entries When true, verifies active entries of `dist` are finite.
+        /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
         /// @return Empty expected on success, or validation/operation error.
         /// @retval GprErrorCode::UnsupportedKernelOperation If `leaf` requires point coordinates.
         template <KernelScalarConcept T>
@@ -1340,15 +1360,28 @@ namespace cxxgpr::detail
             MatrixMut<T> out,
             Triangle uplo,
             KernelExp exp_mode,
-            bool validate_entries
+            bool validate_entries,
+            MatrixRef<double> dist_f64 = {}
         )
         {
+            if (!dist_f64.is_empty())
+            {
+                if (auto v = validate_square_dist(dist_f64, out, uplo, validate_entries); !v.has_value())
+                {
+                    return v;
+                }
+                return eval_leaf_dist_view(
+                    leaf, SquareDistView<T>{.dense = {}, .packed = {}, .dense_f64 = dist_f64, .n = dist_f64.rows()},
+                    out, uplo, exp_mode
+                );
+            }
             if (auto v = validate_square_dist(dist, out, uplo, validate_entries); !v.has_value())
             {
                 return v;
             }
             return eval_leaf_dist_view(
-                leaf, SquareDistView<T>{.dense = dist, .packed = {}, .n = dist.rows()}, out, uplo, exp_mode
+                leaf, SquareDistView<T>{.dense = dist, .packed = {}, .dense_f64 = {}, .n = dist.rows()}, out, uplo,
+                exp_mode
             );
         }
 
@@ -1378,7 +1411,8 @@ namespace cxxgpr::detail
                 return v;
             }
             return eval_leaf_dist_view(
-                leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .n = n}, out, uplo, exp_mode
+                leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .dense_f64 = {}, .n = n}, out, uplo,
+                exp_mode
             );
         }
 
@@ -1595,18 +1629,48 @@ namespace cxxgpr::detail
         /// @param[out] out Target cross-covariance matrix of shape `(n1, n2)`.
         /// @param[in] exp_mode Exponential evaluation backend.
         /// @param[in] validate_entries When true, verifies all entries of `dist` are finite before evaluation.
+        /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
         /// @return Empty expected on success, or validation/operation error.
         /// @retval GprErrorCode::UnsupportedKernelOperation If `leaf` requires point coordinates.
         template <KernelScalarConcept T>
         [[nodiscard]] std::expected<void, GprError> eval_leaf_cross_dist(
-            const KernelLeaf& leaf, MatrixRef<T> dist, MatrixMut<T> out, KernelExp exp_mode, bool validate_entries
+            const KernelLeaf& leaf,
+            MatrixRef<T> dist,
+            MatrixMut<T> out,
+            KernelExp exp_mode,
+            bool validate_entries,
+            MatrixRef<double> dist_f64 = {}
         )
         {
+            const bool use_f64 = !dist_f64.is_empty();
             // Validate rectangular cross distance matrix and output shape.
-            if (auto v = validate_cross_dist(dist, out, validate_entries); !v.has_value())
+            if (use_f64)
+            {
+                if (auto v = validate_cross_dist(dist_f64, out, validate_entries); !v.has_value())
+                {
+                    return v;
+                }
+            }
+            else if (auto v = validate_cross_dist(dist, out, validate_entries); !v.has_value())
             {
                 return v;
             }
+            const std::size_t n_rows = use_f64 ? dist_f64.rows() : dist.rows();
+            const std::size_t n_cols = use_f64 ? dist_f64.cols() : dist.cols();
+            auto copy_cross_col = [&](std::size_t col) noexcept
+            {
+                T* const dst = &out(0U, col);
+                if (use_f64)
+                {
+                    const double* const src = &dist_f64(0U, col);
+                    for (std::size_t r = 0U; r < n_rows; ++r)
+                    {
+                        dst[r] = static_cast<T>(src[r]);
+                    }
+                    return;
+                }
+                std::copy_n(&dist(0U, col), n_rows, dst);
+            };
             return std::visit(
                 [&](const auto& k) -> std::expected<void, GprError>
             {
@@ -1615,15 +1679,14 @@ namespace cxxgpr::detail
                 {
                     const T ell = static_cast<T>(k.lengthscale());
                     const T neg_inv_2l2 = -T{1} / (T{2} * ell * ell);
-                    const std::size_t n_rows = dist.rows();
-                    const auto cols_s = static_cast<std::ptrdiff_t>(dist.cols());
+                    const auto cols_s = static_cast<std::ptrdiff_t>(n_cols);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if ((n_rows * dist.cols()) >= 65536U)
+#    pragma omp parallel for schedule(static) if ((n_rows * n_cols) >= 65536U)
 #endif
                     for (std::ptrdiff_t col_s = 0; col_s < cols_s; ++col_s)
                     {
                         const auto col = static_cast<std::size_t>(col_s);
-                        std::copy_n(&dist(0U, col), n_rows, &out(0U, col));
+                        copy_cross_col(col);
                         detail::exp_scaled_nonpos_in_place(&out(0U, col), n_rows, neg_inv_2l2, exp_mode);
                     }
                     return {};
@@ -1632,15 +1695,14 @@ namespace cxxgpr::detail
                 {
                     const T scale_sq = matern_scale_sq<T>(k.nu()) / static_cast<T>(k.lengthscale() * k.lengthscale());
                     const MaternNu nu = k.nu();
-                    const std::size_t n_rows = dist.rows();
-                    const auto cols_s = static_cast<std::ptrdiff_t>(dist.cols());
+                    const auto cols_s = static_cast<std::ptrdiff_t>(n_cols);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if ((n_rows * dist.cols()) >= 65536U)
+#    pragma omp parallel for schedule(static) if ((n_rows * n_cols) >= 65536U)
 #endif
                     for (std::ptrdiff_t col_s = 0; col_s < cols_s; ++col_s)
                     {
                         const auto col = static_cast<std::size_t>(col_s);
-                        std::copy_n(&dist(0U, col), n_rows, &out(0U, col));
+                        copy_cross_col(col);
                         detail::matern_s2_in_place(&out(0U, col), n_rows, scale_sq, nu, exp_mode);
                     }
                     return {};
@@ -1651,15 +1713,14 @@ namespace cxxgpr::detail
                     const T period = static_cast<T>(k.period());
                     const T neg_coeff = -T{2} / (ell * ell);
                     const T pi_p = std::numbers::pi_v<T> / period;
-                    const std::size_t n_rows = dist.rows();
-                    const auto cols_s = static_cast<std::ptrdiff_t>(dist.cols());
+                    const auto cols_s = static_cast<std::ptrdiff_t>(n_cols);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if ((n_rows * dist.cols()) >= 65536U)
+#    pragma omp parallel for schedule(static) if ((n_rows * n_cols) >= 65536U)
 #endif
                     for (std::ptrdiff_t col_s = 0; col_s < cols_s; ++col_s)
                     {
                         const auto col = static_cast<std::size_t>(col_s);
-                        std::copy_n(&dist(0U, col), n_rows, &out(0U, col));
+                        copy_cross_col(col);
                         transform_periodic_d2_slice_in_place(&out(0U, col), n_rows, neg_coeff, pi_p, exp_mode);
                     }
                     return {};
@@ -1669,15 +1730,14 @@ namespace cxxgpr::detail
                     const T ell = static_cast<T>(k.lengthscale());
                     const T alpha = static_cast<T>(k.alpha());
                     const T w_scale = T{1} / (T{2} * alpha * ell * ell);
-                    const std::size_t n_rows = dist.rows();
-                    const auto cols_s = static_cast<std::ptrdiff_t>(dist.cols());
+                    const auto cols_s = static_cast<std::ptrdiff_t>(n_cols);
 #ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if ((n_rows * dist.cols()) >= 65536U)
+#    pragma omp parallel for schedule(static) if ((n_rows * n_cols) >= 65536U)
 #endif
                     for (std::ptrdiff_t col_s = 0; col_s < cols_s; ++col_s)
                     {
                         const auto col = static_cast<std::size_t>(col_s);
-                        std::copy_n(&dist(0U, col), n_rows, &out(0U, col));
+                        copy_cross_col(col);
                         transform_rq_slice_in_place(&out(0U, col), n_rows, w_scale, alpha, exp_mode);
                     }
                     return {};
@@ -1685,17 +1745,25 @@ namespace cxxgpr::detail
                 else if constexpr (std::is_same_v<LeafT, ConstantKernel>)
                 {
                     const T c = static_cast<T>(k.constant());
-                    write_cross_dist(dist, out, [c](T, std::size_t, std::size_t) { return c; });
+                    const MatrixRef<T> shape_ref = use_f64 ? out.as_ref() : dist;
+                    write_cross_dist(shape_ref, out, [c](T, std::size_t, std::size_t) { return c; });
                     return {};
                 }
                 else if constexpr (std::is_same_v<LeafT, WhiteKernel>)
                 {
                     // Cross-covariance between distinct training and query observations has zero white noise.
-                    write_cross_dist(dist, out, [](T, std::size_t, std::size_t) { return T{0}; });
+                    const MatrixRef<T> shape_ref = use_f64 ? out.as_ref() : dist;
+                    write_cross_dist(shape_ref, out, [](T, std::size_t, std::size_t) { return T{0}; });
                     return {};
                 }
                 else if constexpr (std::is_same_v<LeafT, CustomKernel>)
                 {
+                    if (use_f64)
+                    {
+                        return std::unexpected(
+                            GprError::unsupported_kernel_operation("CustomKernel requires storage-precision distances")
+                        );
+                    }
                     return k.template term<T>().apply_cross(dist, out);
                 }
                 else
@@ -2361,6 +2429,7 @@ namespace cxxgpr::detail
     /// @param[in] uplo Active matrix triangle to fill.
     /// @param[in] exp_mode Exponential evaluation backend.
     /// @param[in] validate_entries When true, checks that active entries of `dist` are finite.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return Empty expected on success, or validation/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_apply_dist(
@@ -2369,10 +2438,11 @@ namespace cxxgpr::detail
         MatrixMut<T> out,
         Triangle uplo,
         KernelExp exp_mode,
-        bool validate_entries
+        bool validate_entries,
+        MatrixRef<double> dist_f64
     )
     {
-        return eval_leaf_dist(leaf, dist, out, uplo, exp_mode, validate_entries);
+        return eval_leaf_dist(leaf, dist, out, uplo, exp_mode, validate_entries, dist_f64);
     }
 
     /// @brief Evaluates a square Gram matrix triangle for `leaf` from packed lower-triangular squared distances.
@@ -2433,13 +2503,19 @@ namespace cxxgpr::detail
     /// @param[out] out Output cross-covariance matrix.
     /// @param[in] exp_mode Exponential evaluation backend.
     /// @param[in] validate_entries When true, checks that all entries of `dist` are finite.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return Empty expected on success, or validation/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_apply_cross_dist(
-        const KernelLeaf& leaf, MatrixRef<T> dist, MatrixMut<T> out, KernelExp exp_mode, bool validate_entries
+        const KernelLeaf& leaf,
+        MatrixRef<T> dist,
+        MatrixMut<T> out,
+        KernelExp exp_mode,
+        bool validate_entries,
+        MatrixRef<double> dist_f64
     )
     {
-        return eval_leaf_cross_dist(leaf, dist, out, exp_mode, validate_entries);
+        return eval_leaf_cross_dist(leaf, dist, out, exp_mode, validate_entries, dist_f64);
     }
 
     /// @brief Evaluates a rectangular cross-covariance matrix for `leaf` from point coordinates.
@@ -2666,6 +2742,7 @@ namespace cxxgpr::detail
     /// @param[in] param_idx Local hyperparameter index within `leaf`.
     /// @param[in] uplo Active matrix triangle to write.
     /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return Empty expected on success, or validation/index/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_grad_dist(
@@ -2674,15 +2751,28 @@ namespace cxxgpr::detail
         MatrixMut<T> d_k,
         std::size_t param_idx,
         Triangle uplo,
-        KernelExp exp_mode
+        KernelExp exp_mode,
+        MatrixRef<double> dist_f64
     )
     {
+        if (!dist_f64.is_empty())
+        {
+            if (auto v = validate_square_dist(dist_f64, d_k, uplo); !v.has_value())
+            {
+                return v;
+            }
+            return leaf_grad_dist_view(
+                leaf, SquareDistView<T>{.dense = {}, .packed = {}, .dense_f64 = dist_f64, .n = dist_f64.rows()}, d_k,
+                param_idx, uplo, exp_mode
+            );
+        }
         if (auto v = validate_square_dist(dist, d_k, uplo); !v.has_value())
         {
             return v;
         }
         return leaf_grad_dist_view(
-            leaf, SquareDistView<T>{.dense = dist, .packed = {}, .n = dist.rows()}, d_k, param_idx, uplo, exp_mode
+            leaf, SquareDistView<T>{.dense = dist, .packed = {}, .dense_f64 = {}, .n = dist.rows()}, d_k, param_idx,
+            uplo, exp_mode
         );
     }
 
@@ -2712,7 +2802,8 @@ namespace cxxgpr::detail
             return v;
         }
         return leaf_grad_dist_view(
-            leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .n = n}, d_k, param_idx, uplo, exp_mode
+            leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .dense_f64 = {}, .n = n}, d_k, param_idx, uplo,
+            exp_mode
         );
     }
 
@@ -3067,6 +3158,7 @@ namespace cxxgpr::detail
     /// @param[in] j Second local hyperparameter index within `leaf`.
     /// @param[in] uplo Active matrix triangle to write.
     /// @param[in] exp_mode Exponential evaluation backend.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return Empty expected on success, or validation/index/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_hess_dist(
@@ -3076,15 +3168,28 @@ namespace cxxgpr::detail
         std::size_t i,
         std::size_t j,
         Triangle uplo,
-        KernelExp exp_mode
+        KernelExp exp_mode,
+        MatrixRef<double> dist_f64
     )
     {
+        if (!dist_f64.is_empty())
+        {
+            if (auto v = validate_square_dist(dist_f64, d2_k, uplo); !v.has_value())
+            {
+                return v;
+            }
+            return leaf_hess_dist_view(
+                leaf, SquareDistView<T>{.dense = {}, .packed = {}, .dense_f64 = dist_f64, .n = dist_f64.rows()}, d2_k,
+                i, j, uplo, exp_mode
+            );
+        }
         if (auto v = validate_square_dist(dist, d2_k, uplo); !v.has_value())
         {
             return v;
         }
         return leaf_hess_dist_view(
-            leaf, SquareDistView<T>{.dense = dist, .packed = {}, .n = dist.rows()}, d2_k, i, j, uplo, exp_mode
+            leaf, SquareDistView<T>{.dense = dist, .packed = {}, .dense_f64 = {}, .n = dist.rows()}, d2_k, i, j, uplo,
+            exp_mode
         );
     }
 
@@ -3116,7 +3221,8 @@ namespace cxxgpr::detail
             return v;
         }
         return leaf_hess_dist_view(
-            leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .n = n}, d2_k, i, j, uplo, exp_mode
+            leaf, SquareDistView<T>{.dense = {}, .packed = packed_lower, .dense_f64 = {}, .n = n}, d2_k, i, j, uplo,
+            exp_mode
         );
     }
 
@@ -3363,10 +3469,10 @@ namespace cxxgpr::detail
     }
 
     template std::expected<void, GprError> leaf_apply_dist<double>(
-        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, Triangle, KernelExp, bool
+        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, Triangle, KernelExp, bool, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_apply_dist<float>(
-        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, Triangle, KernelExp, bool
+        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, Triangle, KernelExp, bool, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_apply_dist_packed<double>(
         const KernelLeaf&, std::span<const double>, std::size_t, MatrixMut<double>, Triangle, KernelExp, bool
@@ -3393,10 +3499,10 @@ namespace cxxgpr::detail
         std::span<float>
     );
     template std::expected<void, GprError> leaf_apply_cross_dist<double>(
-        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, KernelExp, bool
+        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, KernelExp, bool, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_apply_cross_dist<float>(
-        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, KernelExp, bool
+        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, KernelExp, bool, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_apply_cross_points<double>(
         const KernelLeaf&,
@@ -3423,10 +3529,10 @@ namespace cxxgpr::detail
         const KernelLeaf&, MatrixRef<float>, std::span<float>, std::span<const double>
     );
     template std::expected<void, GprError> leaf_grad_dist<double>(
-        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, std::size_t, Triangle, KernelExp
+        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, std::size_t, Triangle, KernelExp, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_grad_dist<float>(
-        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, std::size_t, Triangle, KernelExp
+        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, std::size_t, Triangle, KernelExp, MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_grad_dist_packed<double>(
         const KernelLeaf&, std::span<const double>, std::size_t, MatrixMut<double>, std::size_t, Triangle, KernelExp
@@ -3447,10 +3553,24 @@ namespace cxxgpr::detail
         const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, std::size_t, Triangle, KernelExp, std::span<const double>
     );
     template std::expected<void, GprError> leaf_hess_dist<double>(
-        const KernelLeaf&, MatrixRef<double>, MatrixMut<double>, std::size_t, std::size_t, Triangle, KernelExp
+        const KernelLeaf&,
+        MatrixRef<double>,
+        MatrixMut<double>,
+        std::size_t,
+        std::size_t,
+        Triangle,
+        KernelExp,
+        MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_hess_dist<float>(
-        const KernelLeaf&, MatrixRef<float>, MatrixMut<float>, std::size_t, std::size_t, Triangle, KernelExp
+        const KernelLeaf&,
+        MatrixRef<float>,
+        MatrixMut<float>,
+        std::size_t,
+        std::size_t,
+        Triangle,
+        KernelExp,
+        MatrixRef<double>
     );
     template std::expected<void, GprError> leaf_hess_dist_packed<double>(
         const KernelLeaf&,
@@ -3527,21 +3647,26 @@ namespace cxxgpr::detail
         template <KernelScalarConcept T> struct ArdSquareView
         {
             /// @brief Packed lower-triangular `(dx_d)^2` buffer when non-empty.
-            std::span<const T> packed{};
+            std::span<const T> packed;
             /// @brief Borrowed per-dimension column-major `(n, n)` views when non-empty.
-            std::span<const MatrixRef<T>> borrowed{};
+            std::span<const MatrixRef<T>> borrowed;
+            /// @brief Borrowed double per-dimension `(n, n)` views narrowed on the fly when non-empty.
+            std::span<const MatrixRef<double>> borrowed_f64;
             /// @brief Square matrix order `n`.
             std::size_t n{0U};
             /// @brief Lower-triangle entry count per dimension `n * (n + 1) / 2`.
             std::size_t per_dim{0U};
 
             /// @brief Reports whether the view reads borrowed caller matrices directly.
-            /// @return True when @c borrowed is non-empty.
-            [[nodiscard]] bool is_borrowed() const noexcept { return !borrowed.empty(); }
+            /// @return True when @c borrowed or @c borrowed_f64 is non-empty.
+            [[nodiscard]] bool is_borrowed() const noexcept { return !borrowed.empty() || !borrowed_f64.empty(); }
 
             /// @brief Reports whether any ARD table supply is bound.
-            /// @return True when neither @c packed nor @c borrowed is populated.
-            [[nodiscard]] bool empty() const noexcept { return packed.empty() && borrowed.empty(); }
+            /// @return True when neither @c packed nor borrowed views are populated.
+            [[nodiscard]] bool empty() const noexcept
+            {
+                return packed.empty() && borrowed.empty() && borrowed_f64.empty();
+            }
 
             /// @brief Reads symmetric squared difference for dimension `dim` and pair `(row, col)`.
             /// @param[in] dim Zero-based feature dimension index.
@@ -3550,13 +3675,21 @@ namespace cxxgpr::detail
             /// @return Stored `(x_{row, dim} - x_{col, dim})^2` entry.
             [[nodiscard]] T at(std::size_t dim, std::size_t row, std::size_t col) const noexcept
             {
-                if (is_borrowed())
+                if (!borrowed.empty())
                 {
                     if (row < col)
                     {
                         std::swap(row, col);
                     }
                     return borrowed[dim](row, col);
+                }
+                if (!borrowed_f64.empty())
+                {
+                    if (row < col)
+                    {
+                        std::swap(row, col);
+                    }
+                    return static_cast<T>(borrowed_f64[dim](row, col));
                 }
                 return packed[(dim * per_dim) + packed_lower_index(n, row, col)];
             }
@@ -3568,12 +3701,88 @@ namespace cxxgpr::detail
             /// @return Pointer to contiguous column entries `[row_begin .. n - 1]`.
             [[nodiscard]] const T* lower_col_ptr(std::size_t dim, std::size_t col, std::size_t row_begin) const noexcept
             {
-                if (is_borrowed())
+                if (!borrowed.empty())
                 {
                     return &borrowed[dim](row_begin, col);
                 }
                 const std::size_t col_packed_base = ((col * ((2U * n) - col - 1U)) / 2U) + row_begin;
                 return &packed[(dim * per_dim) + col_packed_base];
+            }
+
+            /// @brief Accumulates weighted lower-triangular column slice `[row_begin .. row_begin + len)` into `dst`.
+            /// @param[out] dst Destination slice receiving weighted squared distances.
+            /// @param[in] col Zero-based column index.
+            /// @param[in] row_begin Starting row index (`row_begin >= col`).
+            /// @param[in] weights Precomputed per-dimension inverse lengthscale squared weights.
+            /// @param[in] len Number of contiguous elements in the slice.
+            void accum_lower_col(
+                T* dst, std::size_t col, std::size_t row_begin, ArdWeightView<T> weights, std::size_t len
+            ) const noexcept
+            {
+                if (!borrowed_f64.empty())
+                {
+                    detail::scale_set_slice_from_f64(dst, &borrowed_f64[0U](row_begin, col), weights[0U], len);
+                    for (std::size_t dim = 1U; dim < weights.size(); ++dim)
+                    {
+                        detail::axpy_slice_from_f64(dst, &borrowed_f64[dim](row_begin, col), weights[dim], len);
+                    }
+                    return;
+                }
+                detail::scale_set_slice(dst, lower_col_ptr(0U, col, row_begin), weights[0U], len);
+                for (std::size_t dim = 1U; dim < weights.size(); ++dim)
+                {
+                    detail::axpy_slice(dst, lower_col_ptr(dim, col, row_begin), weights[dim], len);
+                }
+            }
+
+            /// @brief Adds scaled lower-triangular slice for dimension `dim` into `dst`.
+            /// @param[in,out] dst Destination slice updated in place.
+            /// @param[in] dim Zero-based feature dimension index.
+            /// @param[in] col Zero-based column index.
+            /// @param[in] row_begin Starting row index (`row_begin >= col`).
+            /// @param[in] delta_w Incremental weight change applied to dimension `dim`.
+            /// @param[in] len Number of contiguous elements in the slice.
+            void axpy_lower_col(
+                T* dst, std::size_t dim, std::size_t col, std::size_t row_begin, T delta_w, std::size_t len
+            ) const noexcept
+            {
+                if (!borrowed_f64.empty())
+                {
+                    detail::axpy_slice_from_f64(dst, &borrowed_f64[dim](row_begin, col), delta_w, len);
+                    return;
+                }
+                detail::axpy_slice(dst, lower_col_ptr(dim, col, row_begin), delta_w, len);
+            }
+
+            /// @brief Contracts radial weights `rad_ptr` against dimension `dim` lower slice `[row_begin .. row_begin
+            /// + len)`.
+            /// @param[in] rad_ptr Radial derivative weight slice pointer.
+            /// @param[in] dim Zero-based feature dimension index.
+            /// @param[in] col Zero-based column index.
+            /// @param[in] row_begin Starting row index (`row_begin >= col`).
+            /// @param[in] len Number of contiguous elements in the slice.
+            /// @param[in] inv_l2 Inverse squared lengthscale `1 / l_{dim}^2`.
+            /// @return Dot product of radial weights and scaled squared distance slice.
+            [[nodiscard]] double dot_lower_col(
+                const T* rad_ptr, std::size_t dim, std::size_t col, std::size_t row_begin, std::size_t len, T inv_l2
+            ) const noexcept
+            {
+                double acc = 0.0;
+                if (!borrowed_f64.empty())
+                {
+                    const double* dm = &borrowed_f64[dim](row_begin, col);
+                    for (std::size_t k = 0U; k < len; ++k)
+                    {
+                        acc += static_cast<double>(rad_ptr[k]) * static_cast<double>(static_cast<T>(dm[k]) * inv_l2);
+                    }
+                    return acc;
+                }
+                const T* const dim_col = lower_col_ptr(dim, col, row_begin);
+                for (std::size_t k = 0U; k < len; ++k)
+                {
+                    acc += static_cast<double>(rad_ptr[k]) * static_cast<double>(dim_col[k] * inv_l2);
+                }
+                return acc;
             }
         };
 
@@ -3636,11 +3845,7 @@ namespace cxxgpr::detail
                 }
                 const std::size_t col_packed_base = ((col * ((2U * n) - col - 1U)) / 2U) + row_begin;
                 T* col_ptr = &out(row_begin, col);
-                detail::scale_set_slice(col_ptr, ard.lower_col_ptr(0U, col, row_begin), weights[0U], len);
-                for (std::size_t dim = 1U; dim < weights.size(); ++dim)
-                {
-                    detail::axpy_slice(col_ptr, ard.lower_col_ptr(dim, col, row_begin), weights[dim], len);
-                }
+                ard.accum_lower_col(col_ptr, col, row_begin, weights, len);
                 out(col, col) = T{0};
                 if (capture_s2)
                 {
@@ -3857,14 +4062,14 @@ namespace cxxgpr::detail
         };
 
         /// @brief Validates borrowed per-dimension square matrices against dimension count and order `n`.
-        /// @tparam T Storage floating-point scalar type.
+        /// @tparam SrcT Element scalar type of the borrowed per-dimension matrices (`double` or `float`).
         /// @param[in] ard_borrowed Borrowed per-dimension views.
         /// @param[in] expected_dims Expected feature dimension count.
         /// @param[in] n Expected square matrix order.
         /// @return Empty expected on success, or EmptyInput / LengthMismatch.
-        template <KernelScalarConcept T>
+        template <typename SrcT>
         [[nodiscard]] std::expected<void, GprError> validate_ard_borrowed_views(
-            std::span<const MatrixRef<T>> ard_borrowed, std::size_t expected_dims, std::size_t n
+            std::span<const MatrixRef<SrcT>> ard_borrowed, std::size_t expected_dims, std::size_t n
         )
         {
             if (ard_borrowed.size() != expected_dims)
@@ -3892,6 +4097,7 @@ namespace cxxgpr::detail
         /// @param[in] x Coordinate matrix used when neither @p ard_packed nor @p ard_borrowed is supplied.
         /// @param[in] ard_packed Packed lower-triangular differences.
         /// @param[in] ard_borrowed Borrowed per-dimension square views.
+        /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension square views narrowed on the fly.
         /// @param[in] n Expected point count.
         /// @return Resolved `ArdInputMode`, or `GprError`.
         template <KernelScalarConcept T>
@@ -3901,6 +4107,7 @@ namespace cxxgpr::detail
             MatrixRef<T> x,
             std::span<const T> ard_packed,
             std::span<const MatrixRef<T>> ard_borrowed,
+            std::span<const MatrixRef<double>> ard_borrowed_f64,
             std::size_t n
         )
         {
@@ -3916,6 +4123,14 @@ namespace cxxgpr::detail
             if (!ard_borrowed.empty())
             {
                 if (auto ok = validate_ard_borrowed_views(ard_borrowed, ls.size(), n); !ok.has_value())
+                {
+                    return std::unexpected(std::move(ok).error());
+                }
+                return ArdInputMode{.use_supplied = true, .use_borrowed = true};
+            }
+            if (!ard_borrowed_f64.empty())
+            {
+                if (auto ok = validate_ard_borrowed_views(ard_borrowed_f64, ls.size(), n); !ok.has_value())
                 {
                     return std::unexpected(std::move(ok).error());
                 }
@@ -4079,7 +4294,7 @@ namespace cxxgpr::detail
                 }
                 if (use_supplied)
                 {
-                    detail::axpy_slice(dst_col, ard.lower_col_ptr(dim, col, col), delta_w, len);
+                    ard.axpy_lower_col(dst_col, dim, col, col, delta_w, len);
                 }
                 else
                 {
@@ -4147,11 +4362,7 @@ namespace cxxgpr::detail
                         T* s2_ptr = &ard_s2_cache[col_packed_base];
                         if (use_supplied)
                         {
-                            detail::scale_set_slice(s2_ptr, ard.lower_col_ptr(0U, col, col), weights[0U], len);
-                            for (std::size_t dim = 1U; dim < weights.size(); ++dim)
-                            {
-                                detail::axpy_slice(s2_ptr, ard.lower_col_ptr(dim, col, col), weights[dim], len);
-                            }
+                            ard.accum_lower_col(s2_ptr, col, col, weights, len);
                         }
                         else
                         {
@@ -4201,7 +4412,8 @@ namespace cxxgpr::detail
     /// @param[in] uplo Active matrix region to write.
     /// @param[in] exp_mode Exponential evaluation backend.
     /// @param[out] out_ard_s2 Optional lower-packed buffer receiving unscaled ARD $s^2$ when sized `n * (n + 1) / 2`.
-    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views used when @p ard_packed is empty.
+    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views used when `ard_packed` is empty.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return Empty expected on success, or validation/shape/operation error.
     /// @retval GprErrorCode::EmptyInput If `n == 0`, `ls.empty()`, or a borrowed matrix is empty or null.
     /// @retval GprErrorCode::LengthMismatch If `out` is not `(n, n)` or `ard_packed`/`ard_borrowed` size mismatches.
@@ -4216,7 +4428,8 @@ namespace cxxgpr::detail
         Triangle uplo,
         KernelExp exp_mode,
         std::span<T> out_ard_s2,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
         // Validate non-empty inputs, square output dimensions, and packed/borrowed ARD buffer sizes.
@@ -4236,6 +4449,13 @@ namespace cxxgpr::detail
                 return std::unexpected(std::move(ok).error());
             }
         }
+        else if (!ard_borrowed_f64.empty())
+        {
+            if (auto ok = validate_ard_borrowed_views(ard_borrowed_f64, ls.size(), n); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+        }
         else if (ard_packed.size() != ls.size() * per_dim)
         {
             return std::unexpected(GprError::length_mismatch("ARD cache size mismatch"));
@@ -4244,7 +4464,13 @@ namespace cxxgpr::detail
         {
             return std::unexpected(GprError::length_mismatch("ARD s^2 output buffer size mismatch"));
         }
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
         const bool capture_s2 = (out_ard_s2.size() == per_dim);
         if (std::holds_alternative<RbfArdKernel>(leaf))
         {
@@ -4368,7 +4594,8 @@ namespace cxxgpr::detail
     /// @param[in,out] s2_valid True while `ard_s2_cache` corresponds to `prev_ls[0..d-1]`.
     /// @param[in,out] inc_steps Consecutive incremental updates applied since last rebuild.
     /// @param[in] commit_s2 True to commit `ard_s2_cache` state updates; false for non-destructive trial evaluation.
-    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views when @p ard_packed is empty.
+    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views when `ard_packed` is empty.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return Empty expected on success, or validation/shape/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_apply_ard_incremental(
@@ -4385,21 +4612,28 @@ namespace cxxgpr::detail
         bool& s2_valid,
         std::size_t& inc_steps,
         bool commit_s2,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
         if (out.rows() != n || out.cols() != n)
         {
             return std::unexpected(GprError::length_mismatch("output matrix shape mismatch"));
         }
-        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, n);
+        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, ard_borrowed_f64, n);
         if (!mode_res.has_value())
         {
             return std::unexpected(std::move(mode_res).error());
         }
         const ArdInputMode mode = *mode_res;
         const std::size_t per_dim = (n * (n + 1U)) / 2U;
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
 
         if (ard_s2_cache.size() != per_dim || prev_ls.size() < ls.size())
         {
@@ -4409,7 +4643,9 @@ namespace cxxgpr::detail
                 inc_steps = 0U;
             }
             return mode.use_supplied
-                ? leaf_apply_ard_packed(leaf, ls, ard_packed, n, out, uplo, exp_mode, {}, ard_borrowed)
+                ? leaf_apply_ard_packed(
+                      leaf, ls, ard_packed, n, out, uplo, exp_mode, {}, ard_borrowed, ard_borrowed_f64
+                  )
                 : leaf_apply_points(leaf, x, out, uplo, exp_mode, ls);
         }
 
@@ -4605,7 +4841,9 @@ namespace cxxgpr::detail
         if (!commit_s2)
         {
             return mode.use_supplied
-                ? leaf_apply_ard_packed(leaf, ls, ard_packed, n, out, uplo, exp_mode, {}, ard_borrowed)
+                ? leaf_apply_ard_packed(
+                      leaf, ls, ard_packed, n, out, uplo, exp_mode, {}, ard_borrowed, ard_borrowed_f64
+                  )
                 : leaf_apply_points(leaf, x, out, uplo, exp_mode, ls);
         }
 
@@ -4648,7 +4886,8 @@ namespace cxxgpr::detail
     /// @param[in,out] prev_ls Pre-allocated lengthscale snapshot buffer of length at least `ls.size()`.
     /// @param[in,out] s2_valid True while `ard_s2_cache` corresponds to `prev_ls[0..d-1]`.
     /// @param[in,out] inc_steps Consecutive incremental updates applied since last rebuild.
-    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views when @p ard_packed is empty.
+    /// @param[in] ard_borrowed Optional borrowed per-dimension `(n, n)` views when `ard_packed` is empty.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return Empty expected on success, or validation/shape/operation error.
     template <KernelScalarConcept T>
     std::expected<void, GprError> leaf_commit_ard_s2(
@@ -4661,17 +4900,24 @@ namespace cxxgpr::detail
         std::span<double> prev_ls,
         bool& s2_valid,
         std::size_t& inc_steps,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
-        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, n);
+        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, ard_borrowed_f64, n);
         if (!mode_res.has_value())
         {
             return std::unexpected(std::move(mode_res).error());
         }
         const ArdInputMode mode = *mode_res;
         const std::size_t per_dim = (n * (n + 1U)) / 2U;
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
         if (ard_s2_cache.size() != per_dim || prev_ls.size() < ls.size())
         {
             return std::unexpected(GprError::length_mismatch("ARD s^2 baseline buffer size mismatch"));
@@ -4840,7 +5086,9 @@ namespace cxxgpr::detail
         }
         if (std::holds_alternative<RbfArdKernel>(leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For RBF-ARD: dk/d(log ell_p) = (dx_p^2 / ell_p^2) * exp'(-0.5 * s^2).
             return with_ard_inv_ell2<T>(
                 ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
@@ -4860,7 +5108,9 @@ namespace cxxgpr::detail
         }
         if (const auto* mat = std::get_if<MaternArdKernel>(&leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For Matern-ARD: dk/d(log ell_p) = g1(u) * (2*nu * dx_p^2 / ell_p^2) / u^2, with limit 0 at u <= 0.
             const T c = matern_scale_sq<T>(mat->nu());
             const MaternNu nu = mat->nu();
@@ -4887,7 +5137,9 @@ namespace cxxgpr::detail
         }
         if (const auto* rq = std::get_if<RationalQuadraticArdKernel>(&leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For RQ-ARD: indices < ls.size() differentiate wrt log(ell_p); index == ls.size() differentiates alpha.
             const T alpha = static_cast<T>(rq->alpha());
             const std::size_t alpha_idx = ls.size();
@@ -4970,7 +5222,9 @@ namespace cxxgpr::detail
         }
         if (std::holds_alternative<RbfArdKernel>(leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For RBF-ARD: s_i^2 * s_j^2 * d2 - 2 * delta_ij * s_i^2 * d1.
             return with_ard_inv_ell2<T>(
                 ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
@@ -4997,7 +5251,9 @@ namespace cxxgpr::detail
         }
         if (const auto* mat = std::get_if<MaternArdKernel>(&leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For Matern-ARD: ard_cross * w_i * w_j - 2 * delta_ij * g1 * w_i, returning 0 at u <= 0.
             const T c = matern_scale_sq<T>(mat->nu());
             const MaternNu nu = mat->nu();
@@ -5032,7 +5288,9 @@ namespace cxxgpr::detail
         }
         if (const auto* rq = std::get_if<RationalQuadraticArdKernel>(&leaf))
         {
-            const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = {}, .n = n, .per_dim = per_dim};
+            const ArdSquareView<T> ard{
+                .packed = ard_packed, .borrowed = {}, .borrowed_f64 = {}, .n = n, .per_dim = per_dim
+            };
             // For RQ-ARD: evaluate (alpha, alpha), mixed (alpha, ell_k), and (ell_i, ell_j) blocks.
             const T alpha = static_cast<T>(rq->alpha());
             const std::size_t alpha_idx = ls.size();
@@ -5084,6 +5342,7 @@ namespace cxxgpr::detail
         Triangle,
         KernelExp,
         std::span<double>,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_apply_ard_packed<float>(
@@ -5095,7 +5354,8 @@ namespace cxxgpr::detail
         Triangle,
         KernelExp,
         std::span<float>,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_apply_ard_incremental<double>(
         const KernelLeaf&,
@@ -5111,6 +5371,7 @@ namespace cxxgpr::detail
         bool&,
         std::size_t&,
         bool,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_apply_ard_incremental<float>(
@@ -5127,7 +5388,8 @@ namespace cxxgpr::detail
         bool&,
         std::size_t&,
         bool,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_commit_ard_s2<double>(
         const KernelLeaf&,
@@ -5139,6 +5401,7 @@ namespace cxxgpr::detail
         std::span<double>,
         bool&,
         std::size_t&,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_commit_ard_s2<float>(
@@ -5151,7 +5414,8 @@ namespace cxxgpr::detail
         std::span<double>,
         bool&,
         std::size_t&,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
     template std::expected<void, GprError> leaf_grad_ard_packed<double>(
         const KernelLeaf&,
@@ -5214,6 +5478,7 @@ namespace cxxgpr::detail
     /// @param[in] exp_mode Exponential evaluation backend (`Accurate` or `FastApprox`).
     /// @param[in] precomputed_ard_s2 Optional lower-packed $s^2$ cache from forward evaluation.
     /// @param[in] ard_borrowed Optional span of `d` borrowed `n x n` column-major `(dx_d)^2` views.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
     /// @return $\langle \text{weight}, K_{\text{leaf}} \rangle_F$ if `need_value` is true (else `0.0`), or error.
     /// @retval GprErrorCode::UnsupportedKernelOperation When `leaf` is not an ARD leaf.
     /// @retval GprErrorCode::EmptyInput When `ls`, `weight`, or uncached `x` is empty.
@@ -5233,7 +5498,8 @@ namespace cxxgpr::detail
         bool need_value,
         KernelExp exp_mode,
         std::span<const T> precomputed_ard_s2,
-        std::span<const MatrixRef<T>> ard_borrowed
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
     )
     {
         const bool is_rbf = std::holds_alternative<RbfArdKernel>(leaf);
@@ -5262,8 +5528,9 @@ namespace cxxgpr::detail
             return std::unexpected(GprError::length_mismatch("gradient output span length mismatch"));
         }
         const bool use_borrowed = !ard_borrowed.empty();
+        const bool use_borrowed_f64 = !ard_borrowed_f64.empty();
         const bool use_packed = !ard_packed.empty();
-        const bool use_supplied = use_borrowed || use_packed;
+        const bool use_supplied = use_borrowed || use_borrowed_f64 || use_packed;
         const std::size_t per_dim = (n * (n + 1U)) / 2U;
         if (!precomputed_ard_s2.empty() && precomputed_ard_s2.size() != per_dim)
         {
@@ -5273,6 +5540,13 @@ namespace cxxgpr::detail
         if (use_borrowed)
         {
             if (auto ok = validate_ard_borrowed_views(ard_borrowed, ls.size(), n); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+        }
+        else if (use_borrowed_f64)
+        {
+            if (auto ok = validate_ard_borrowed_views(ard_borrowed_f64, ls.size(), n); !ok.has_value())
             {
                 return std::unexpected(std::move(ok).error());
             }
@@ -5299,7 +5573,13 @@ namespace cxxgpr::detail
                 return std::unexpected(d_ok.error());
             }
         }
-        const ArdSquareView<T> ard{.packed = ard_packed, .borrowed = ard_borrowed, .n = n, .per_dim = per_dim};
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
 
         double leaf_val = 0.0;
         auto weight_res = with_ard_inv_ell2<T>(
@@ -5324,11 +5604,7 @@ namespace cxxgpr::detail
                     }
                     else if (use_supplied)
                     {
-                        detail::scale_set_slice(col_ptr, ard.lower_col_ptr(0U, col, col), weights[0U], len);
-                        for (std::size_t dim = 1U; dim < weights.size(); ++dim)
-                        {
-                            detail::axpy_slice(col_ptr, ard.lower_col_ptr(dim, col, col), weights[dim], len);
-                        }
+                        ard.accum_lower_col(col_ptr, col, col, weights, len);
                     }
                     else
                     {
@@ -5451,13 +5727,8 @@ namespace cxxgpr::detail
                         double acc = 0.0;
                         if (use_supplied)
                         {
-                            const T* dim_col = ard.lower_col_ptr(dim, col, col + 1U);
                             const std::size_t len = n - (col + 1U);
-                            for (std::size_t k = 0U; k < len; ++k)
-                            {
-                                acc += static_cast<double>(w_rad_col[col + 1U + k])
-                                    * static_cast<double>(dim_col[k] * inv_l2);
-                            }
+                            acc = ard.dot_lower_col(w_rad_col + col + 1U, dim, col, col + 1U, len, inv_l2);
                         }
                         else
                         {
@@ -5504,11 +5775,11 @@ namespace cxxgpr::detail
             {
                 eval_ard_from_s2_packed<T>(leaf, precomputed_ard_s2, n, scratch, Triangle::Lower, exp_mode);
             }
-            else if (auto ev = use_supplied
-                    ? leaf_apply_ard_packed(
-                          leaf, ls, ard_packed, n, scratch, Triangle::Lower, exp_mode, {}, ard_borrowed
-                      )
-                    : leaf_apply_points(leaf, x, scratch, Triangle::Lower, exp_mode, ls);
+            else if (auto ev = use_supplied ? leaf_apply_ard_packed(
+                                                  leaf, ls, ard_packed, n, scratch, Triangle::Lower, exp_mode, {},
+                                                  ard_borrowed, ard_borrowed_f64
+                                              )
+                                            : leaf_apply_points(leaf, x, scratch, Triangle::Lower, exp_mode, ls);
                 !ev.has_value())
             {
                 return std::unexpected(std::move(ev).error());
@@ -5550,6 +5821,7 @@ namespace cxxgpr::detail
         bool,
         KernelExp,
         std::span<const double>,
+        std::span<const MatrixRef<double>>,
         std::span<const MatrixRef<double>>
     );
     template std::expected<double, GprError> leaf_ard_weighted_grads<float>(
@@ -5564,7 +5836,8 @@ namespace cxxgpr::detail
         bool,
         KernelExp,
         std::span<const float>,
-        std::span<const MatrixRef<float>>
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
     );
 
     /// @brief Evaluates all hyperparameters and optional value contraction of an isotropic or linear leaf in one pass.
@@ -5581,7 +5854,8 @@ namespace cxxgpr::detail
     /// @param[out] out_grads Output span sized to `leaf_num_params(leaf)`.
     /// @param[in] need_value True to also return $\langle \text{weight}, K_{\text{leaf}} \rangle_F$.
     /// @param[in] exp_mode Exponential evaluation backend (`Accurate` or `FastApprox`).
-    /// @param[in] dist_packed Optional packed lower-triangular distances (preferred over @p dist when non-empty).
+    /// @param[in] dist_packed Optional packed lower-triangular distances (preferred over `dist` when non-empty).
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
     /// @return $\langle \text{weight}, K_{\text{leaf}} \rangle_F$ if `need_value`, else `0.0`, or validation error.
     /// @retval GprErrorCode::UnsupportedKernelOperation When `leaf` is not isotropic-distance or `LinearKernel`.
     /// @retval GprErrorCode::EmptyInput When `weight`, required `x`, or supplied `dist` is empty or null.
@@ -5598,7 +5872,8 @@ namespace cxxgpr::detail
         std::span<double> out_grads,
         bool need_value,
         KernelExp exp_mode,
-        std::span<const T> dist_packed
+        std::span<const T> dist_packed,
+        MatrixRef<double> dist_f64
     )
     {
         const auto* rbf = std::get_if<RbfKernel>(&leaf);
@@ -5632,7 +5907,8 @@ namespace cxxgpr::detail
         }
         const bool use_packed = (lin == nullptr) && !dist_packed.empty();
         const bool use_dense = (lin == nullptr) && !use_packed && !dist.is_empty();
-        const bool use_dist = use_packed || use_dense;
+        const bool use_f64 = (lin == nullptr) && !use_packed && !use_dense && !dist_f64.is_empty();
+        const bool use_dist = use_packed || use_dense || use_f64;
         if (use_packed)
         {
             const auto expected_len = packed_len(n);
@@ -5652,6 +5928,17 @@ namespace cxxgpr::detail
                 return std::unexpected(GprError::empty_input());
             }
             if (dist.rows() != n || dist.cols() != n)
+            {
+                return std::unexpected(GprError::length_mismatch("distance matrix dimension mismatch"));
+            }
+        }
+        else if (use_f64)
+        {
+            if (dist_f64.data() == nullptr)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            if (dist_f64.rows() != n || dist_f64.cols() != n)
             {
                 return std::unexpected(GprError::length_mismatch("distance matrix dimension mismatch"));
             }
@@ -5715,6 +6002,16 @@ namespace cxxgpr::detail
             else if (use_dense)
             {
                 d2_lower = &dist(col, col);
+            }
+            else if (use_f64)
+            {
+                T* const dist_slice = &scratch(col, col);
+                const double* const src_col = &dist_f64(col, col);
+                for (std::size_t r = 0U; r < len; ++r)
+                {
+                    dist_slice[r] = static_cast<T>(src_col[r]);
+                }
+                d2_lower = dist_slice;
             }
             else
             {
@@ -5967,7 +6264,8 @@ namespace cxxgpr::detail
         std::span<double>,
         bool,
         KernelExp,
-        std::span<const double>
+        std::span<const double>,
+        MatrixRef<double>
     );
     template std::expected<double, GprError> leaf_iso_weighted_grads<float>(
         const KernelLeaf&,
@@ -5979,7 +6277,2244 @@ namespace cxxgpr::detail
         std::span<double>,
         bool,
         KernelExp,
-        std::span<const float>
+        std::span<const float>,
+        MatrixRef<double>
+    );
+
+    namespace
+    {
+
+        /// @brief Transforms cached ARD weighted squared distances on one RFP slice into kernel values.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @param[in] leaf ARD kernel leaf variant (RBF, Matern, or RationalQuadratic).
+        /// @param[in] s2_ptr Input pointer to ARD weighted squared distances on the slice.
+        /// @param[out] out_ptr Output pointer receiving kernel slice values (may alias @p s2_ptr).
+        /// @param[in] len Number of elements in the RFP slice.
+        /// @param[in] diag_pos Index of the diagonal entry within the slice.
+        /// @param[in] exp_mode Exponential backend mode.
+        template <KernelScalarConcept T>
+        void transform_ard_rfp_slice_from_s2(
+            const KernelLeaf& leaf,
+            const T* s2_ptr,
+            T* out_ptr,
+            std::size_t len,
+            std::size_t diag_pos,
+            KernelExp exp_mode
+        ) noexcept
+        {
+            if (out_ptr != s2_ptr)
+            {
+                std::copy_n(s2_ptr, len, out_ptr);
+            }
+            out_ptr[diag_pos] = T{0};
+            if (std::holds_alternative<RbfArdKernel>(leaf))
+            {
+                detail::exp_scaled_nonpos_in_place(out_ptr, len, T{-0.5}, exp_mode);
+                return;
+            }
+            if (const auto* mat = std::get_if<MaternArdKernel>(&leaf))
+            {
+                detail::matern_s2_in_place(out_ptr, len, matern_scale_sq<T>(mat->nu()), mat->nu(), exp_mode);
+                return;
+            }
+            if (const auto* rq = std::get_if<RationalQuadraticArdKernel>(&leaf))
+            {
+                const T alpha = static_cast<T>(rq->alpha());
+                const T rq_scale = T{1} / (T{2} * alpha);
+                transform_rq_slice_in_place(out_ptr, len, rq_scale, alpha, exp_mode);
+            }
+        }
+
+        /// @brief Validates coordinate matrix dimensions, finiteness, and RFP buffer order.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @param[in] x Input point coordinate matrix.
+        /// @param[in] out Destination square RFP buffer.
+        /// @return Empty expected value on success, or @c GprError on empty, mismatched, or non-finite input.
+        template <KernelScalarConcept T>
+        [[nodiscard]] std::expected<void, GprError> validate_rfp_points(MatrixRef<T> x, RfpMut<T> out)
+        {
+            if (x.is_empty() || x.data() == nullptr || out.is_empty() || out.data() == nullptr)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            if (out.order() != x.rows())
+            {
+                return std::unexpected(GprError::length_mismatch("RFP output order does not match x.rows()"));
+            }
+            const std::size_t n = x.rows();
+            const std::size_t d = x.cols();
+            if (x.is_contiguous())
+            {
+                if (!detail::all_finite_slice(x.data(), n * d))
+                {
+                    return std::unexpected(GprError::non_finite_input());
+                }
+                return {};
+            }
+            for (std::size_t col = 0U; col < d; ++col)
+            {
+                if (!detail::all_finite_slice(x.col(col).data(), n))
+                {
+                    return std::unexpected(GprError::non_finite_input());
+                }
+            }
+            return {};
+        }
+
+        /// @brief Validates a dense symmetric squared-distance matrix against an RFP output buffer.
+        /// @tparam DistT Distance scalar type (`double` or `float`).
+        /// @tparam OutT RFP output scalar type (`double` or `float`).
+        /// @param[in] dist Dense square matrix whose lower triangle holds squared distances.
+        /// @param[in] out Destination square RFP buffer.
+        /// @param[in] validate_entries If true, verifies lower-triangle elements are finite.
+        /// @return Empty expected value on success, or @c GprError on invalid shape or non-finite input.
+        template <typename DistT, KernelScalarConcept OutT>
+        [[nodiscard]] std::expected<void, GprError> validate_rfp_dist(
+            MatrixRef<DistT> dist, RfpMut<OutT> out, bool validate_entries
+        )
+        {
+            if (dist.is_empty() || dist.data() == nullptr || out.is_empty() || out.data() == nullptr)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            if (dist.rows() != dist.cols())
+            {
+                return std::unexpected(
+                    GprError::length_mismatch("distance matrix for square evaluation must be square")
+                );
+            }
+            if (out.order() != dist.rows())
+            {
+                return std::unexpected(GprError::length_mismatch("RFP output order does not match dist order"));
+            }
+            if (validate_entries)
+            {
+                const std::size_t n = dist.rows();
+                for (std::size_t col = 0U; col < n; ++col)
+                {
+                    if (!detail::all_finite_slice(&dist(col, col), n - col))
+                    {
+                        return std::unexpected(GprError::non_finite_input());
+                    }
+                }
+            }
+            return {};
+        }
+
+        /// @brief Validates a packed column-major lower-triangle squared-distance span against an RFP buffer.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @param[in] packed_lower Packed lower-triangle squared-distance span of length @c n*(n+1)/2.
+        /// @param[in] n Matrix order n.
+        /// @param[in] out Destination square RFP buffer.
+        /// @param[in] validate_entries If true, verifies all packed entries are finite.
+        /// @return Empty expected value on success, or @c GprError on invalid length, shape, or non-finite input.
+        template <KernelScalarConcept T>
+        [[nodiscard]] std::expected<void, GprError> validate_rfp_packed_dist(
+            std::span<const T> packed_lower, std::size_t n, RfpMut<T> out, bool validate_entries
+        )
+        {
+            if (n == 0U || out.is_empty() || out.data() == nullptr)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            if (out.order() != n)
+            {
+                return std::unexpected(GprError::length_mismatch("RFP output order does not match n"));
+            }
+            if (packed_lower.size() != (n * (n + 1U)) / 2U)
+            {
+                return std::unexpected(GprError::length_mismatch("packed distance span length mismatch"));
+            }
+            if (validate_entries && !detail::all_finite_slice(packed_lower.data(), packed_lower.size()))
+            {
+                return std::unexpected(GprError::non_finite_input());
+            }
+            return {};
+        }
+
+        /// @brief Abstraction unifying dense and packed column-major lower-triangular squared-distance sources.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        template <KernelScalarConcept T> struct SquareDistRfpSource
+        {
+            /// @brief Non-empty dense view when reading from a square storage-precision matrix.
+            MatrixRef<T> dense;
+            /// @brief Packed column-major lower-triangle span when @ref dense and @ref dense_f64 are empty.
+            std::span<const T> packed;
+            /// @brief Borrowed double square matrix narrowed on the fly when non-empty.
+            MatrixRef<double> dense_f64;
+            /// @brief Square matrix order n.
+            std::size_t n = 0;
+
+            /// @brief Reads entry (row, col) from the active lower-triangular source.
+            /// @param[in] row Row index with @c row >= col.
+            /// @param[in] col Column index.
+            /// @return Squared distance value at (row, col).
+            [[nodiscard]] T at_lower(std::size_t row, std::size_t col) const noexcept
+            {
+                if (!dense.is_empty())
+                {
+                    return dense(row, col);
+                }
+                if (!dense_f64.is_empty())
+                {
+                    return static_cast<T>(dense_f64(row, col));
+                }
+                return packed[rfp_packed_lower_index(n, row, col)];
+            }
+
+            /// @brief Returns a pointer to diagonal element (col, col) along contiguous column @p col.
+            /// @param[in] col Column index.
+            /// @return Pointer to entry (col, col) followed by column lower entries.
+            [[nodiscard]] const T* lower_col_ptr(std::size_t col) const noexcept
+            {
+                if (!dense.is_empty())
+                {
+                    return &dense(col, col);
+                }
+                return &packed[rfp_packed_lower_index(n, col, col)];
+            }
+
+            /// @brief Copies `[col .. col + len)` lower-triangular slice into `dst`, narrowing from `dense_f64` if
+            /// active.
+            /// @param[in] col Zero-based column index.
+            /// @param[out] dst Destination slice buffer of length at least `len`.
+            /// @param[in] len Number of contiguous elements to copy.
+            void copy_lower_col(std::size_t col, T* dst, std::size_t len) const noexcept
+            {
+                if (!dense_f64.is_empty())
+                {
+                    const double* src = &dense_f64(col, col);
+                    for (std::size_t k = 0U; k < len; ++k)
+                    {
+                        dst[k] = static_cast<T>(src[k]);
+                    }
+                    return;
+                }
+                std::copy_n(lower_col_ptr(col), len, dst);
+            }
+        };
+
+        /// @brief Copies squared distances into RFP slices in parallel and applies @p slice_fn to each slice.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @tparam SliceFn Callable invoked as @c slice_fn(ptr, len) on each populated RFP slice.
+        /// @param[in] src Unified dense or packed lower-triangular squared-distance source.
+        /// @param[out] out Destination square RFP buffer.
+        /// @param[in] slice_fn In-place kernel transform applied to each RFP slice.
+        template <KernelScalarConcept T, typename SliceFn>
+        void eval_sq_dist_rfp_slices(const SquareDistRfpSource<T>& src, RfpMut<T> out, SliceFn&& slice_fn) noexcept
+        {
+            const std::size_t n = src.n;
+            parallel_for_rfp_slices(
+                n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+            {
+                for (std::size_t s = s_begin; s < s_end; ++s)
+                {
+                    const auto sl = rfp_slice(out, s);
+                    if (sl.is_col_slice)
+                    {
+                        src.copy_lower_col(sl.anchor, sl.ptr, sl.len);
+                    }
+                    else
+                    {
+                        for (std::size_t k = 0U; k < sl.len; ++k)
+                        {
+                            sl.ptr[k] = src.at_lower(sl.anchor, sl.partner_begin + k);
+                        }
+                    }
+                    slice_fn(sl.ptr, sl.len);
+                }
+            }
+            );
+        }
+
+        /// @brief Evaluates an isotropic or distance-supplied leaf kernel from @p src into RFP storage.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @param[in] leaf Kernel leaf variant to evaluate.
+        /// @param[in] src Pre-validated dense or packed lower-triangular squared-distance source.
+        /// @param[out] out Destination square RFP buffer.
+        /// @param[in] exp_mode Exponential backend mode.
+        /// @return Empty expected value on success, or @c GprError if the leaf requires coordinates.
+        template <KernelScalarConcept T>
+        [[nodiscard]] std::expected<void, GprError> eval_leaf_dist_source_rfp(
+            const KernelLeaf& leaf, const SquareDistRfpSource<T>& src, RfpMut<T> out, KernelExp exp_mode
+        )
+        {
+            const std::size_t n = src.n;
+            if (const auto* rbf = std::get_if<RbfKernel>(&leaf))
+            {
+                const T ell = static_cast<T>(rbf->lengthscale());
+                const T neg_inv_2l2 = -T{1} / (T{2} * ell * ell);
+                eval_sq_dist_rfp_slices(src, out, [neg_inv_2l2, exp_mode](T* ptr, std::size_t len) noexcept {
+                    detail::exp_scaled_nonpos_in_place(ptr, len, neg_inv_2l2, exp_mode);
+                });
+                return {};
+            }
+            if (const auto* mat = std::get_if<MaternKernel>(&leaf))
+            {
+                const T scale_sq =
+                    matern_scale_sq<T>(mat->nu()) / static_cast<T>(mat->lengthscale() * mat->lengthscale());
+                const MaternNu nu = mat->nu();
+                eval_sq_dist_rfp_slices(src, out, [scale_sq, nu, exp_mode](T* ptr, std::size_t len) noexcept {
+                    detail::matern_s2_in_place(ptr, len, scale_sq, nu, exp_mode);
+                });
+                return {};
+            }
+            if (const auto* per = std::get_if<PeriodicKernel>(&leaf))
+            {
+                const T ell = static_cast<T>(per->lengthscale());
+                const T period = static_cast<T>(per->period());
+                const T neg_coeff = -T{2} / (ell * ell);
+                const T pi_p = std::numbers::pi_v<T> / period;
+                eval_sq_dist_rfp_slices(src, out, [neg_coeff, pi_p, exp_mode](T* ptr, std::size_t len) noexcept {
+                    transform_periodic_d2_slice_in_place(ptr, len, neg_coeff, pi_p, exp_mode);
+                });
+                return {};
+            }
+            if (const auto* rq = std::get_if<RationalQuadraticKernel>(&leaf))
+            {
+                const T ell = static_cast<T>(rq->lengthscale());
+                const T alpha = static_cast<T>(rq->alpha());
+                const T w_scale = T{1} / (T{2} * alpha * ell * ell);
+                eval_sq_dist_rfp_slices(src, out, [w_scale, alpha, exp_mode](T* ptr, std::size_t len) noexcept {
+                    transform_rq_slice_in_place(ptr, len, w_scale, alpha, exp_mode);
+                });
+                return {};
+            }
+            if (const auto* ck = std::get_if<ConstantKernel>(&leaf))
+            {
+                fill_rfp(out, static_cast<T>(ck->constant()));
+                return {};
+            }
+            if (const auto* wk = std::get_if<WhiteKernel>(&leaf))
+            {
+                fill_rfp(out, T{0});
+                const T var = static_cast<T>(wk->variance());
+                for (std::size_t s = 0U; s < n; ++s)
+                {
+                    const auto sl = rfp_slice(out, s);
+                    sl.ptr[sl.diag_pos] = var;
+                }
+                return {};
+            }
+            if (const auto* custom = std::get_if<CustomKernel>(&leaf))
+            {
+                if (src.dense.is_empty())
+                {
+                    return std::unexpected(
+                        GprError::unsupported_kernel_operation("CustomKernel requires dense squared-distance matrix")
+                    );
+                }
+                std::vector<T> tmp_dense(n * n, T{0});
+                MatrixMut<T> dense_mut(tmp_dense.data(), n, n, n);
+                if (auto res = custom->template term<T>().apply(src.dense, dense_mut, Triangle::Lower);
+                    !res.has_value())
+                {
+                    return res;
+                }
+                return linalg::rfp::dense_lower_to_rfp(dense_mut.as_ref(), out);
+            }
+            return std::unexpected(
+                GprError::unsupported_kernel_operation("coordinate-dependent leaf cannot use squared distances")
+            );
+        }
+
+        /// @brief Computes weighted squared distances from coordinates directly into RFP slices.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @tparam SliceFn Callable invoked as @c slice_fn(ptr, len) after optional s^2 capture.
+        /// @param[in] x Coordinate matrix (n x d).
+        /// @param[out] out Destination square RFP buffer.
+        /// @param[in] weights Optional per-dimension weights @c 1/l_j^2; empty implies unit weights.
+        /// @param[in] slice_fn In-place kernel transform applied to each slice after computing squared distances.
+        /// @param[out] out_ard_s2_rfp Optional RFP buffer capturing un-transformed weighted squared distances.
+        template <KernelScalarConcept T, typename SliceFn>
+        void eval_points_sq_dist_rfp_slices(
+            MatrixRef<T> x,
+            RfpMut<T> out,
+            ArdWeightView<T> weights,
+            SliceFn&& slice_fn,
+            std::span<T> out_ard_s2_rfp = {}
+        ) noexcept
+        {
+            const std::size_t n = x.rows();
+            const std::size_t d = x.cols();
+            const bool use_weights = !weights.empty();
+            const T w0 = use_weights ? weights[0U] : T{1};
+            const bool capture_s2 = (out_ard_s2_rfp.size() == rfp_size(n));
+            RfpMut<T> s2_rfp = capture_s2 ? RfpMut<T>(out_ard_s2_rfp.data(), n) : RfpMut<T>{};
+            parallel_for_rfp_slices(
+                n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+            {
+                for (std::size_t s = s_begin; s < s_end; ++s)
+                {
+                    const auto sl = rfp_slice(out, s);
+                    detail::set_scaled_sq_diff_slice(
+                        sl.ptr, x.col(0U).data() + sl.partner_begin, x(sl.anchor, 0U), w0, sl.len
+                    );
+                    for (std::size_t dim = 1U; dim < d; ++dim)
+                    {
+                        const auto col_vec = x.col(dim);
+                        const T w_d = use_weights ? weights[dim] : T{1};
+                        detail::add_scaled_sq_diff_slice(
+                            sl.ptr, col_vec.data() + sl.partner_begin, col_vec[sl.anchor], w_d, sl.len
+                        );
+                    }
+                    sl.ptr[sl.diag_pos] = T{0};
+                    if (capture_s2)
+                    {
+                        const auto s2_sl = rfp_slice(s2_rfp, s);
+                        std::copy_n(sl.ptr, sl.len, s2_sl.ptr);
+                    }
+                    slice_fn(sl.ptr, sl.len);
+                }
+            }
+            );
+        }
+
+        /// @brief Combines supplied per-dimension ARD squared distances directly into RFP slices.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @tparam SliceFn Callable invoked as @c slice_fn(ptr, len) after optional s^2 capture.
+        /// @param[in] ard View over supplied packed or borrowed per-dimension lower-triangle distances.
+        /// @param[in] weights Per-dimension inverse squared lengthscales.
+        /// @param[out] out Destination square RFP buffer.
+        /// @param[in] slice_fn In-place kernel transform applied to each combined RFP slice.
+        /// @param[out] out_ard_s2_rfp Optional RFP buffer capturing combined ARD weighted squared distances.
+        template <KernelScalarConcept T, typename SliceFn>
+        void eval_packed_ard_rfp_slices(
+            const ArdSquareView<T>& ard,
+            ArdWeightView<T> weights,
+            RfpMut<T> out,
+            SliceFn&& slice_fn,
+            std::span<T> out_ard_s2_rfp = {}
+        ) noexcept
+        {
+            const std::size_t n = ard.n;
+            const std::size_t per_dim = ard.per_dim;
+            const bool capture_s2 = (out_ard_s2_rfp.size() == per_dim);
+            RfpMut<T> s2_rfp = capture_s2 ? RfpMut<T>(out_ard_s2_rfp.data(), n) : RfpMut<T>{};
+            parallel_for_rfp_slices(
+                n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+            {
+                for (std::size_t s = s_begin; s < s_end; ++s)
+                {
+                    const auto sl = rfp_slice(out, s);
+                    if (sl.is_col_slice)
+                    {
+                        ard.accum_lower_col(sl.ptr, sl.anchor, sl.anchor, weights, sl.len);
+                    }
+                    else
+                    {
+                        const T w0 = weights[0U];
+                        for (std::size_t k = 0U; k < sl.diag_pos; ++k)
+                        {
+                            sl.ptr[k] = ard.at(0U, sl.anchor, sl.partner_begin + k) * w0;
+                        }
+                        for (std::size_t dim = 1U; dim < weights.size(); ++dim)
+                        {
+                            const T wd = weights[dim];
+                            for (std::size_t k = 0U; k < sl.diag_pos; ++k)
+                            {
+                                sl.ptr[k] += ard.at(dim, sl.anchor, sl.partner_begin + k) * wd;
+                            }
+                        }
+                    }
+                    sl.ptr[sl.diag_pos] = T{0};
+                    if (capture_s2)
+                    {
+                        const auto s2_sl = rfp_slice(s2_rfp, s);
+                        std::copy_n(sl.ptr, sl.len, s2_sl.ptr);
+                    }
+                    slice_fn(sl.ptr, sl.len);
+                }
+            }
+            );
+        }
+
+        /// @brief Transforms a precomputed ARD s^2 RFP buffer into kernel values in parallel.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @param[in] leaf ARD kernel leaf variant.
+        /// @param[in] s2_rfp_span Precomputed ARD weighted squared distances stored in RFP layout.
+        /// @param[in] n Matrix order n.
+        /// @param[out] out Destination square RFP buffer.
+        /// @param[in] exp_mode Exponential backend mode.
+        template <KernelScalarConcept T>
+        void eval_ard_from_s2_rfp(
+            const KernelLeaf& leaf, std::span<const T> s2_rfp_span, std::size_t n, RfpMut<T> out, KernelExp exp_mode
+        ) noexcept
+        {
+            const RfpRef<T> s2_rfp(s2_rfp_span.data(), n);
+            parallel_for_rfp_slices(
+                n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+            {
+                for (std::size_t s = s_begin; s < s_end; ++s)
+                {
+                    const auto src_sl = rfp_slice(s2_rfp, s);
+                    const auto dst_sl = rfp_slice(out, s);
+                    transform_ard_rfp_slice_from_s2(
+                        leaf, src_sl.ptr, dst_sl.ptr, dst_sl.len, dst_sl.diag_pos, exp_mode
+                    );
+                }
+            }
+            );
+        }
+
+        /// @brief Applies sparse ARD lengthscale delta updates to one RFP s^2 slice.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @param[in,out] dst_ptr Pointer to cached s^2 entries for slice @p sl.
+        /// @param[in] sl Geometry descriptor for the current RFP slice.
+        /// @param[in] use_supplied True when reading per-dimension supplied distances rather than coordinates @p x.
+        /// @param[in] x Coordinate matrix used when @p use_supplied is false.
+        /// @param[in] ard Supplied per-dimension distance view used when @p use_supplied is true.
+        /// @param[in] ls Current ARD lengthscale vector.
+        /// @param[in] prev_ls Previously committed ARD lengthscale vector.
+        /// @param[in] plan Analyzed delta plan listing changed dimensions.
+        template <KernelScalarConcept T>
+        void apply_ard_delta_rfp_slice(
+            T* dst_ptr,
+            const RfpSlice<T>& sl,
+            bool use_supplied,
+            MatrixRef<T> x,
+            const ArdSquareView<T>& ard,
+            std::span<const double> ls,
+            std::span<const double> prev_ls,
+            const ArdDeltaPlan& plan
+        ) noexcept
+        {
+            auto add_dim_delta = [&](std::size_t dim, double delta_w_d) noexcept
+            {
+                const T delta_w = static_cast<T>(delta_w_d);
+                if (delta_w == T{0})
+                {
+                    return;
+                }
+                if (use_supplied)
+                {
+                    if (sl.is_col_slice)
+                    {
+                        ard.axpy_lower_col(dst_ptr, dim, sl.anchor, sl.anchor, delta_w, sl.len);
+                    }
+                    else
+                    {
+                        for (std::size_t k = 0U; k < sl.diag_pos; ++k)
+                        {
+                            dst_ptr[k] += ard.at(dim, sl.anchor, sl.partner_begin + k) * delta_w;
+                        }
+                    }
+                }
+                else
+                {
+                    const auto col_vec = x.col(dim);
+                    detail::add_scaled_sq_diff_slice(
+                        dst_ptr, col_vec.data() + sl.partner_begin, col_vec[sl.anchor], delta_w, sl.len
+                    );
+                }
+            };
+            if (plan.changed_dims <= k_inline_ard_delta_cap)
+            {
+                for (std::size_t idx = 0U; idx < plan.inline_count; ++idx)
+                {
+                    add_dim_delta(plan.inline_deltas[idx].dim, plan.inline_deltas[idx].delta_w);
+                }
+                return;
+            }
+            for (std::size_t dim = 0U; dim < ls.size(); ++dim)
+            {
+                if (std::bit_cast<std::uint64_t>(prev_ls[dim]) == std::bit_cast<std::uint64_t>(ls[dim]))
+                {
+                    continue;
+                }
+                const double old_w = 1.0 / (prev_ls[dim] * prev_ls[dim]);
+                const double new_w = 1.0 / (ls[dim] * ls[dim]);
+                add_dim_delta(dim, new_w - old_w);
+            }
+        }
+
+        /// @brief Fully recomputes the ARD s^2 RFP cache from inputs and optionally evaluates the kernel output.
+        /// @tparam T Scalar evaluation type (@c double or @c float).
+        /// @param[in] leaf ARD kernel leaf variant.
+        /// @param[in] ls Current ARD lengthscale vector.
+        /// @param[in] x Coordinate matrix when using coordinate inputs.
+        /// @param[in] ard Supplied per-dimension distance view when using supplied inputs.
+        /// @param[in] use_supplied True to consume @p ard instead of @p x.
+        /// @param[in] n Square matrix order n.
+        /// @param[out] ard_s2_cache Destination span storing recomputed s^2 entries in RFP layout.
+        /// @param[in,out] eval_out Optional RFP output receiving evaluated kernel values when non-null.
+        /// @param[in] exp_mode Exponential backend mode.
+        /// @return Empty expected value on success, or @c GprError on invalid weights.
+        template <KernelScalarConcept T>
+        [[nodiscard]] std::expected<void, GprError> rebuild_ard_s2_rfp(
+            const KernelLeaf& leaf,
+            std::span<const double> ls,
+            MatrixRef<T> x,
+            const ArdSquareView<T>& ard,
+            bool use_supplied,
+            std::size_t n,
+            std::span<T> ard_s2_cache,
+            RfpMut<T>* eval_out,
+            KernelExp exp_mode
+        )
+        {
+            RfpMut<T> s2_rfp(ard_s2_cache.data(), n);
+            return with_ard_inv_ell2<T>(
+                ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
+            {
+                parallel_for_rfp_slices(
+                    n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+                {
+                    for (std::size_t s = s_begin; s < s_end; ++s)
+                    {
+                        const auto s2_sl = rfp_slice(s2_rfp, s);
+                        if (use_supplied)
+                        {
+                            if (s2_sl.is_col_slice)
+                            {
+                                ard.accum_lower_col(s2_sl.ptr, s2_sl.anchor, s2_sl.anchor, weights, s2_sl.len);
+                            }
+                            else
+                            {
+                                const T w0 = weights[0U];
+                                for (std::size_t k = 0U; k < s2_sl.diag_pos; ++k)
+                                {
+                                    s2_sl.ptr[k] = ard.at(0U, s2_sl.anchor, s2_sl.partner_begin + k) * w0;
+                                }
+                                for (std::size_t dim = 1U; dim < weights.size(); ++dim)
+                                {
+                                    const T wd = weights[dim];
+                                    for (std::size_t k = 0U; k < s2_sl.diag_pos; ++k)
+                                    {
+                                        s2_sl.ptr[k] += ard.at(dim, s2_sl.anchor, s2_sl.partner_begin + k) * wd;
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            detail::set_scaled_sq_diff_slice(
+                                s2_sl.ptr, x.col(0U).data() + s2_sl.partner_begin, x(s2_sl.anchor, 0U), weights[0U],
+                                s2_sl.len
+                            );
+                            for (std::size_t dim = 1U; dim < weights.size(); ++dim)
+                            {
+                                const auto col_vec = x.col(dim);
+                                detail::add_scaled_sq_diff_slice(
+                                    s2_sl.ptr, col_vec.data() + s2_sl.partner_begin, col_vec[s2_sl.anchor],
+                                    weights[dim], s2_sl.len
+                                );
+                            }
+                        }
+                        s2_sl.ptr[s2_sl.diag_pos] = T{0};
+                        if (eval_out != nullptr)
+                        {
+                            const auto out_sl = rfp_slice(*eval_out, s);
+                            transform_ard_rfp_slice_from_s2(
+                                leaf, s2_sl.ptr, out_sl.ptr, out_sl.len, out_sl.diag_pos, exp_mode
+                            );
+                        }
+                    }
+                }
+                );
+                return {};
+            }
+            );
+        }
+
+    }  // namespace
+
+    /// @brief Evaluates an isotropic or distance leaf from a dense lower-triangle distance matrix into RFP storage.
+    /// @tparam T Scalar evaluation type (@c double or @c float).
+    /// @param[in] leaf Kernel leaf variant.
+    /// @param[in] dist Square matrix whose lower triangle holds pairwise squared distances.
+    /// @param[out] out Destination square RFP buffer.
+    /// @param[in] exp_mode Exponential backend mode.
+    /// @param[in] validate_entries If true, validates finiteness of lower-triangle entries.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
+    /// @return Empty expected value on success, or @c GprError on validation or leaf failure.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> leaf_apply_dist_rfp(
+        const KernelLeaf& leaf,
+        MatrixRef<T> dist,
+        RfpMut<T> out,
+        KernelExp exp_mode,
+        bool validate_entries,
+        MatrixRef<double> dist_f64
+    )
+    {
+        if (!dist_f64.is_empty())
+        {
+            if (auto v = validate_rfp_dist(dist_f64, out, validate_entries); !v.has_value())
+            {
+                return v;
+            }
+            return eval_leaf_dist_source_rfp(
+                leaf, SquareDistRfpSource<T>{.dense = {}, .packed = {}, .dense_f64 = dist_f64, .n = dist_f64.rows()},
+                out, exp_mode
+            );
+        }
+        if (auto v = validate_rfp_dist(dist, out, validate_entries); !v.has_value())
+        {
+            return v;
+        }
+        return eval_leaf_dist_source_rfp(
+            leaf, SquareDistRfpSource<T>{.dense = dist, .packed = {}, .dense_f64 = {}, .n = dist.rows()}, out, exp_mode
+        );
+    }
+
+    /// @brief Evaluates an isotropic or distance leaf from packed lower-triangle squared distances into RFP storage.
+    /// @tparam T Scalar evaluation type (@c double or @c float).
+    /// @param[in] leaf Kernel leaf variant.
+    /// @param[in] packed_lower Packed column-major lower-triangle squared distances.
+    /// @param[in] n Square matrix order n.
+    /// @param[out] out Destination square RFP buffer.
+    /// @param[in] exp_mode Exponential backend mode.
+    /// @param[in] validate_entries If true, validates finiteness of packed entries.
+    /// @return Empty expected value on success, or @c GprError on validation or leaf failure.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> leaf_apply_dist_packed_rfp(
+        const KernelLeaf& leaf,
+        std::span<const T> packed_lower,
+        std::size_t n,
+        RfpMut<T> out,
+        KernelExp exp_mode,
+        bool validate_entries
+    )
+    {
+        if (auto v = validate_rfp_packed_dist<T>(packed_lower, n, out, validate_entries); !v.has_value())
+        {
+            return v;
+        }
+        return eval_leaf_dist_source_rfp(
+            leaf, SquareDistRfpSource<T>{.dense = {}, .packed = packed_lower, .dense_f64 = {}, .n = n}, out, exp_mode
+        );
+    }
+
+    /// @brief Evaluates any built-in leaf kernel from training coordinates directly into RFP storage.
+    /// @tparam T Scalar evaluation type (@c double or @c float).
+    /// @param[in] leaf Kernel leaf variant.
+    /// @param[in] x Coordinate matrix (n x d).
+    /// @param[out] out Destination square RFP buffer.
+    /// @param[in] exp_mode Exponential backend mode.
+    /// @param[in] cached_ls Optional cached ARD lengthscales matching dimension d.
+    /// @param[out] out_ard_s2_rfp Optional RFP buffer capturing ARD weighted squared distances.
+    /// @return Empty expected value on success, or @c GprError on invalid input or evaluation failure.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> leaf_apply_points_rfp(
+        const KernelLeaf& leaf,
+        MatrixRef<T> x,
+        RfpMut<T> out,
+        KernelExp exp_mode,
+        std::span<const double> cached_ls,
+        std::span<T> out_ard_s2_rfp
+    )
+    {
+        if (auto v = validate_rfp_points(x, out); !v.has_value())
+        {
+            return v;
+        }
+        const std::size_t n = x.rows();
+        const std::size_t per_dim = rfp_size(n);
+        if (!out_ard_s2_rfp.empty() && out_ard_s2_rfp.size() != per_dim)
+        {
+            return std::unexpected(GprError::length_mismatch("ARD s^2 output buffer size mismatch"));
+        }
+        return std::visit(
+            [&](const auto& k) -> std::expected<void, GprError>
+        {
+            using LeafT = std::decay_t<decltype(k)>;
+            if constexpr (std::is_same_v<LeafT, RbfKernel>)
+            {
+                const T ell = static_cast<T>(k.lengthscale());
+                const T neg_inv_2l2 = -T{1} / (T{2} * ell * ell);
+                eval_points_sq_dist_rfp_slices(
+                    x, out, ArdWeightView<T>{}, [neg_inv_2l2, exp_mode](T* ptr, std::size_t len) noexcept
+                { detail::exp_scaled_nonpos_in_place(ptr, len, neg_inv_2l2, exp_mode); }
+                );
+                return {};
+            }
+            else if constexpr (std::is_same_v<LeafT, RbfArdKernel>)
+            {
+                return with_ard_ls(
+                    k, cached_ls, [&](std::span<const double> ls)
+                {
+                    if (auto d = check_ard_dim<T>(x.cols(), ls.size()); !d.has_value())
+                    {
+                        return d;
+                    }
+                    return with_ard_inv_ell2<T>(
+                        ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
+                    {
+                        eval_points_sq_dist_rfp_slices(x, out, weights, [exp_mode](T* ptr, std::size_t len) noexcept {
+                            detail::exp_scaled_nonpos_in_place(ptr, len, T{-0.5}, exp_mode);
+                        }, out_ard_s2_rfp);
+                        return {};
+                    }
+                    );
+                }
+                );
+            }
+            else if constexpr (std::is_same_v<LeafT, MaternKernel>)
+            {
+                const T scale_sq = matern_scale_sq<T>(k.nu()) / static_cast<T>(k.lengthscale() * k.lengthscale());
+                const MaternNu nu = k.nu();
+                eval_points_sq_dist_rfp_slices(
+                    x, out, ArdWeightView<T>{}, [scale_sq, nu, exp_mode](T* ptr, std::size_t len) noexcept
+                { detail::matern_s2_in_place(ptr, len, scale_sq, nu, exp_mode); }
+                );
+                return {};
+            }
+            else if constexpr (std::is_same_v<LeafT, MaternArdKernel>)
+            {
+                return with_ard_ls(
+                    k, cached_ls, [&](std::span<const double> ls)
+                {
+                    if (auto d = check_ard_dim<T>(x.cols(), ls.size()); !d.has_value())
+                    {
+                        return d;
+                    }
+                    const T c = matern_scale_sq<T>(k.nu());
+                    const MaternNu nu = k.nu();
+                    return with_ard_inv_ell2<T>(
+                        ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
+                    {
+                        eval_points_sq_dist_rfp_slices(
+                            x, out, weights, [c, nu, exp_mode](T* ptr, std::size_t len) noexcept
+                        { detail::matern_s2_in_place(ptr, len, c, nu, exp_mode); }, out_ard_s2_rfp
+                        );
+                        return {};
+                    }
+                    );
+                }
+                );
+            }
+            else if constexpr (std::is_same_v<LeafT, PeriodicKernel>)
+            {
+                const T ell = static_cast<T>(k.lengthscale());
+                const T period = static_cast<T>(k.period());
+                const T neg_coeff = -T{2} / (ell * ell);
+                const T pi_p = std::numbers::pi_v<T> / period;
+                eval_points_sq_dist_rfp_slices(
+                    x, out, ArdWeightView<T>{}, [neg_coeff, pi_p, exp_mode](T* ptr, std::size_t len) noexcept
+                { transform_periodic_d2_slice_in_place(ptr, len, neg_coeff, pi_p, exp_mode); }
+                );
+                return {};
+            }
+            else if constexpr (std::is_same_v<LeafT, RationalQuadraticKernel>)
+            {
+                const T ell = static_cast<T>(k.lengthscale());
+                const T alpha = static_cast<T>(k.alpha());
+                const T w_scale = T{1} / (T{2} * alpha * ell * ell);
+                eval_points_sq_dist_rfp_slices(
+                    x, out, ArdWeightView<T>{}, [w_scale, alpha, exp_mode](T* ptr, std::size_t len) noexcept
+                { transform_rq_slice_in_place(ptr, len, w_scale, alpha, exp_mode); }
+                );
+                return {};
+            }
+            else if constexpr (std::is_same_v<LeafT, RationalQuadraticArdKernel>)
+            {
+                return with_ard_ls(
+                    k, cached_ls, [&](std::span<const double> ls)
+                {
+                    if (auto d = check_ard_dim<T>(x.cols(), ls.size()); !d.has_value())
+                    {
+                        return d;
+                    }
+                    const T alpha = static_cast<T>(k.alpha());
+                    const T rq_scale = T{1} / (T{2} * alpha);
+                    return with_ard_inv_ell2<T>(
+                        ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
+                    {
+                        eval_points_sq_dist_rfp_slices(
+                            x, out, weights, [rq_scale, alpha, exp_mode](T* ptr, std::size_t len) noexcept
+                        { transform_rq_slice_in_place(ptr, len, rq_scale, alpha, exp_mode); }, out_ard_s2_rfp
+                        );
+                        return {};
+                    }
+                    );
+                }
+                );
+            }
+            else if constexpr (std::is_same_v<LeafT, ConstantKernel>)
+            {
+                fill_rfp(out, static_cast<T>(k.constant()));
+                return {};
+            }
+            else if constexpr (std::is_same_v<LeafT, LinearKernel>)
+            {
+                const T var = static_cast<T>(k.variance());
+                const std::size_t d = x.cols();
+                parallel_for_rfp_slices(
+                    n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+                {
+                    for (std::size_t s = s_begin; s < s_end; ++s)
+                    {
+                        const auto sl = rfp_slice(out, s);
+                        detail::set_dot_slice(sl.ptr, x.col(0U).data() + sl.partner_begin, x(sl.anchor, 0U), sl.len);
+                        for (std::size_t dim = 1U; dim < d; ++dim)
+                        {
+                            const auto col_vec = x.col(dim);
+                            detail::add_dot_slice(
+                                sl.ptr, col_vec.data() + sl.partner_begin, col_vec[sl.anchor], sl.len
+                            );
+                        }
+                        detail::scale_set_slice(sl.ptr, sl.ptr, var, sl.len);
+                    }
+                }
+                );
+                return {};
+            }
+            else if constexpr (std::is_same_v<LeafT, CustomKernel>)
+            {
+                auto dist_buf = make_square_dist_buf(x);
+                const MatrixRef<T> dist_ref(dist_buf.data(), n, n, n);
+                std::vector<T> dense_out(n * n, T{0});
+                MatrixMut<T> dense_mut(dense_out.data(), n, n, n);
+                if (auto res = k.template term<T>().apply(dist_ref, dense_mut, Triangle::Lower); !res.has_value())
+                {
+                    return res;
+                }
+                return linalg::rfp::dense_lower_to_rfp(dense_mut.as_ref(), out);
+            }
+            else
+            {
+                fill_rfp(out, T{0});
+                const T var = static_cast<T>(k.variance());
+                for (std::size_t s = 0U; s < n; ++s)
+                {
+                    const auto sl = rfp_slice(out, s);
+                    sl.ptr[sl.diag_pos] = var;
+                }
+                return {};
+            }
+        }, leaf
+        );
+    }
+
+    /// @brief Evaluates an ARD leaf kernel from supplied packed or borrowed per-dimension distances into RFP storage.
+    /// @tparam T Scalar evaluation type (@c double or @c float).
+    /// @param[in] leaf ARD kernel leaf variant.
+    /// @param[in] ls ARD lengthscale vector of length d.
+    /// @param[in] ard_packed Flattened per-dimension packed lower-triangle distances.
+    /// @param[in] n Square matrix order n.
+    /// @param[out] out Destination square RFP buffer.
+    /// @param[in] exp_mode Exponential backend mode.
+    /// @param[out] out_ard_s2_rfp Optional RFP buffer capturing combined ARD weighted squared distances.
+    /// @param[in] ard_borrowed Optional span of per-dimension dense distance views overriding `ard_packed`.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
+    /// @return Empty expected value on success, or @c GprError on invalid shape, lengthscales, or leaf kind.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> leaf_apply_ard_packed_rfp(
+        const KernelLeaf& leaf,
+        std::span<const double> ls,
+        std::span<const T> ard_packed,
+        std::size_t n,
+        RfpMut<T> out,
+        KernelExp exp_mode,
+        std::span<T> out_ard_s2_rfp,
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
+    )
+    {
+        if (n == 0U || ls.empty() || out.is_empty() || out.data() == nullptr)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        if (out.order() != n)
+        {
+            return std::unexpected(GprError::length_mismatch("RFP output matrix order mismatch"));
+        }
+        const std::size_t per_dim = rfp_size(n);
+        if (!ard_borrowed.empty())
+        {
+            if (auto ok = validate_ard_borrowed_views(ard_borrowed, ls.size(), n); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+        }
+        else if (!ard_borrowed_f64.empty())
+        {
+            if (auto ok = validate_ard_borrowed_views(ard_borrowed_f64, ls.size(), n); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+        }
+        else if (ard_packed.size() != ls.size() * per_dim)
+        {
+            return std::unexpected(GprError::length_mismatch("ARD cache size mismatch"));
+        }
+        if (!out_ard_s2_rfp.empty() && out_ard_s2_rfp.size() != per_dim)
+        {
+            return std::unexpected(GprError::length_mismatch("ARD s^2 output buffer size mismatch"));
+        }
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
+        if (std::holds_alternative<RbfArdKernel>(leaf))
+        {
+            return with_ard_inv_ell2<T>(
+                ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
+            {
+                eval_packed_ard_rfp_slices(ard, weights, out, [exp_mode](T* ptr, std::size_t len) noexcept {
+                    detail::exp_scaled_nonpos_in_place(ptr, len, T{-0.5}, exp_mode);
+                }, out_ard_s2_rfp);
+                return {};
+            }
+            );
+        }
+        if (const auto* mat = std::get_if<MaternArdKernel>(&leaf))
+        {
+            const T c = matern_scale_sq<T>(mat->nu());
+            const MaternNu nu = mat->nu();
+            return with_ard_inv_ell2<T>(
+                ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
+            {
+                eval_packed_ard_rfp_slices(ard, weights, out, [c, nu, exp_mode](T* ptr, std::size_t len) noexcept {
+                    detail::matern_s2_in_place(ptr, len, c, nu, exp_mode);
+                }, out_ard_s2_rfp);
+                return {};
+            }
+            );
+        }
+        if (const auto* rq = std::get_if<RationalQuadraticArdKernel>(&leaf))
+        {
+            const T alpha = static_cast<T>(rq->alpha());
+            const T rq_scale = T{1} / (T{2} * alpha);
+            return with_ard_inv_ell2<T>(
+                ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
+            {
+                eval_packed_ard_rfp_slices(
+                    ard, weights, out, [rq_scale, alpha, exp_mode](T* ptr, std::size_t len) noexcept
+                { transform_rq_slice_in_place(ptr, len, rq_scale, alpha, exp_mode); }, out_ard_s2_rfp
+                );
+                return {};
+            }
+            );
+        }
+        return std::unexpected(GprError::unsupported_kernel_operation("leaf does not consume packed ARD distances"));
+    }
+
+    /// @brief Evaluates an ARD leaf kernel in RFP storage using incremental delta updates from cached s^2.
+    /// @tparam T Scalar evaluation type (@c double or @c float).
+    /// @param[in] leaf ARD kernel leaf variant.
+    /// @param[in] ls Current ARD lengthscale vector.
+    /// @param[in] x Coordinate matrix when evaluating from coordinates.
+    /// @param[in] ard_packed Supplied per-dimension packed distances when @p ard_borrowed is empty.
+    /// @param[in] n Square matrix order n.
+    /// @param[out] out Destination square RFP buffer.
+    /// @param[in] exp_mode Exponential backend mode.
+    /// @param[in,out] ard_s2_cache Cached ARD weighted squared distances in RFP storage.
+    /// @param[in,out] prev_ls Lengthscale vector matching @p ard_s2_cache.
+    /// @param[in,out] s2_valid Validity flag for @p ard_s2_cache.
+    /// @param[in,out] inc_steps Sequential incremental update step counter.
+    /// @param[in] commit_s2 If true, commits updated s^2 and lengthscales into cache buffers.
+    /// @param[in] ard_borrowed Optional per-dimension dense views overriding `ard_packed`.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
+    /// @return Empty expected value on success, or @c GprError on validation or evaluation failure.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> leaf_apply_ard_incremental_rfp(
+        const KernelLeaf& leaf,
+        std::span<const double> ls,
+        MatrixRef<T> x,
+        std::span<const T> ard_packed,
+        std::size_t n,
+        RfpMut<T> out,
+        KernelExp exp_mode,
+        std::span<T> ard_s2_cache,
+        std::span<double> prev_ls,
+        bool& s2_valid,
+        std::size_t& inc_steps,
+        bool commit_s2,
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
+    )
+    {
+        if (out.order() != n)
+        {
+            return std::unexpected(GprError::length_mismatch("RFP output matrix order mismatch"));
+        }
+        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, ard_borrowed_f64, n);
+        if (!mode_res.has_value())
+        {
+            return std::unexpected(std::move(mode_res).error());
+        }
+        const ArdInputMode mode = *mode_res;
+        const std::size_t per_dim = rfp_size(n);
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
+
+        if (ard_s2_cache.size() != per_dim || prev_ls.size() < ls.size())
+        {
+            if (commit_s2)
+            {
+                s2_valid = false;
+                inc_steps = 0U;
+            }
+            return mode.use_supplied
+                ? leaf_apply_ard_packed_rfp(leaf, ls, ard_packed, n, out, exp_mode, {}, ard_borrowed, ard_borrowed_f64)
+                : leaf_apply_points_rfp(leaf, x, out, exp_mode, ls);
+        }
+
+        constexpr std::size_t k_max_inc_steps = std::same_as<T, float> ? 16U : 64U;
+        const ArdDeltaPlan plan = analyze_ard_delta<T>(ls, prev_ls, s2_valid, inc_steps, k_max_inc_steps);
+
+        if (plan.can_increment)
+        {
+            if (plan.changed_dims == 0U)
+            {
+                if (commit_s2)
+                {
+                    std::ranges::copy(ls, prev_ls.begin());
+                }
+                eval_ard_from_s2_rfp<T>(leaf, ard_s2_cache, n, out, exp_mode);
+                return {};
+            }
+            if (!mode.use_supplied)
+            {
+                if (auto fin = validate_uncached_changed_cols(x, ls, prev_ls, plan); !fin.has_value())
+                {
+                    return fin;
+                }
+            }
+            RfpMut<T> s2_rfp(ard_s2_cache.data(), n);
+            parallel_for_rfp_slices(
+                n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+            {
+                for (std::size_t s = s_begin; s < s_end; ++s)
+                {
+                    const auto s2_sl = rfp_slice(s2_rfp, s);
+                    const auto out_sl = rfp_slice(out, s);
+                    if (commit_s2)
+                    {
+                        apply_ard_delta_rfp_slice(s2_sl.ptr, s2_sl, mode.use_supplied, x, ard, ls, prev_ls, plan);
+                        transform_ard_rfp_slice_from_s2(
+                            leaf, s2_sl.ptr, out_sl.ptr, out_sl.len, out_sl.diag_pos, exp_mode
+                        );
+                    }
+                    else
+                    {
+                        std::copy_n(s2_sl.ptr, s2_sl.len, out_sl.ptr);
+                        apply_ard_delta_rfp_slice(out_sl.ptr, out_sl, mode.use_supplied, x, ard, ls, prev_ls, plan);
+                        transform_ard_rfp_slice_from_s2(
+                            leaf, out_sl.ptr, out_sl.ptr, out_sl.len, out_sl.diag_pos, exp_mode
+                        );
+                    }
+                }
+            }
+            );
+            if (commit_s2)
+            {
+                ++inc_steps;
+                std::ranges::copy(ls, prev_ls.begin());
+            }
+            return {};
+        }
+
+        if (!commit_s2)
+        {
+            return mode.use_supplied
+                ? leaf_apply_ard_packed_rfp(leaf, ls, ard_packed, n, out, exp_mode, {}, ard_borrowed, ard_borrowed_f64)
+                : leaf_apply_points_rfp(leaf, x, out, exp_mode, ls);
+        }
+
+        if (!mode.use_supplied)
+        {
+            if (auto v = validate_rfp_points(x, out); !v.has_value())
+            {
+                return v;
+            }
+        }
+        if (auto res = rebuild_ard_s2_rfp(leaf, ls, x, ard, mode.use_supplied, n, ard_s2_cache, &out, exp_mode);
+            !res.has_value())
+        {
+            return res;
+        }
+        s2_valid = true;
+        inc_steps = 0U;
+        std::ranges::copy(ls, prev_ls.begin());
+        return {};
+    }
+
+    /// @brief Commits or rebuilds the cached ARD s^2 RFP baseline for a leaf without producing kernel values.
+    /// @tparam T Scalar evaluation type (@c double or @c float).
+    /// @param[in] leaf ARD kernel leaf variant.
+    /// @param[in] ls Target ARD lengthscale vector to commit.
+    /// @param[in] x Coordinate matrix when evaluating from coordinates.
+    /// @param[in] ard_packed Supplied per-dimension packed distances.
+    /// @param[in] n Square matrix order n.
+    /// @param[in,out] ard_s2_cache Cached ARD weighted squared distances in RFP storage.
+    /// @param[in,out] prev_ls Lengthscale vector synchronized with @p ard_s2_cache.
+    /// @param[in,out] s2_valid Validity flag for @p ard_s2_cache.
+    /// @param[in,out] inc_steps Sequential incremental update step counter.
+    /// @param[in] ard_borrowed Optional per-dimension dense views overriding `ard_packed`.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
+    /// @return Empty expected value on success, or @c GprError on validation failure.
+    template <KernelScalarConcept T>
+    std::expected<void, GprError> leaf_commit_ard_s2_rfp(
+        const KernelLeaf& leaf,
+        std::span<const double> ls,
+        MatrixRef<T> x,
+        std::span<const T> ard_packed,
+        std::size_t n,
+        std::span<T> ard_s2_cache,
+        std::span<double> prev_ls,
+        bool& s2_valid,
+        std::size_t& inc_steps,
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
+    )
+    {
+        auto mode_res = validate_ard_incremental_inputs(leaf, ls, x, ard_packed, ard_borrowed, ard_borrowed_f64, n);
+        if (!mode_res.has_value())
+        {
+            return std::unexpected(std::move(mode_res).error());
+        }
+        const ArdInputMode mode = *mode_res;
+        const std::size_t per_dim = rfp_size(n);
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
+        if (ard_s2_cache.size() != per_dim || prev_ls.size() < ls.size())
+        {
+            return std::unexpected(GprError::length_mismatch("ARD s^2 baseline buffer size mismatch"));
+        }
+
+        constexpr std::size_t k_max_inc_steps = std::same_as<T, float> ? 16U : 64U;
+        const ArdDeltaPlan plan = analyze_ard_delta<T>(ls, prev_ls, s2_valid, inc_steps, k_max_inc_steps - 1U);
+
+        if (plan.can_increment)
+        {
+            if (plan.changed_dims == 0U)
+            {
+                return {};
+            }
+            if (!mode.use_supplied)
+            {
+                if (auto fin = validate_uncached_changed_cols(x, ls, prev_ls, plan); !fin.has_value())
+                {
+                    return fin;
+                }
+            }
+            RfpMut<T> s2_rfp(ard_s2_cache.data(), n);
+            parallel_for_rfp_slices(
+                n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+            {
+                for (std::size_t s = s_begin; s < s_end; ++s)
+                {
+                    const auto s2_sl = rfp_slice(s2_rfp, s);
+                    apply_ard_delta_rfp_slice(s2_sl.ptr, s2_sl, mode.use_supplied, x, ard, ls, prev_ls, plan);
+                    s2_sl.ptr[s2_sl.diag_pos] = T{0};
+                }
+            }
+            );
+            ++inc_steps;
+            std::ranges::copy(ls, prev_ls.begin());
+            return {};
+        }
+
+        if (!mode.use_supplied)
+        {
+            RfpMut<T> s2_rfp(ard_s2_cache.data(), n);
+            if (auto v = validate_rfp_points(x, s2_rfp); !v.has_value())
+            {
+                return v;
+            }
+        }
+        if (auto res = rebuild_ard_s2_rfp<T>(
+                leaf, ls, x, ard, mode.use_supplied, n, ard_s2_cache, nullptr, KernelExp::Accurate
+            );
+            !res.has_value())
+        {
+            return res;
+        }
+        s2_valid = true;
+        inc_steps = 0U;
+        std::ranges::copy(ls, prev_ls.begin());
+        return {};
+    }
+
+    /// @brief Computes weighted parameter gradients and optional contracted Gram value for an ARD leaf in RFP form.
+    /// @tparam T Scalar evaluation type (@c double or @c float).
+    /// @param[in] leaf ARD kernel leaf variant.
+    /// @param[in] ls Current ARD lengthscale vector.
+    /// @param[in] x Coordinate matrix when evaluating from coordinates.
+    /// @param[in] ard_packed Supplied per-dimension packed distances.
+    /// @param[in] weight Symmetric RFP gradient weight matrix W.
+    /// @param[in,out] rfp_scratch Non-aliasing temporary RFP buffer of order n.
+    /// @param[in,out] col_partials Per-column compensated reduction workspace of length at least n.
+    /// @param[out] out_grads Output span receiving per-dimension lengthscale gradients.
+    /// @param[in] need_value Whether to compute and return <@p weight, K_leaf>.
+    /// @param[in] exp_mode Exponential backend mode.
+    /// @param[in] precomputed_ard_s2_rfp Optional precomputed ARD s^2 RFP cache.
+    /// @param[in] ard_borrowed Optional per-dimension dense views overriding `ard_packed`.
+    /// @param[in] ard_borrowed_f64 Optional borrowed double per-dimension `(n, n)` views narrowed on the fly.
+    /// @return Contracted inner product <@p weight, K_leaf> when @p need_value is true (or 0.0), or @c GprError.
+    template <KernelScalarConcept T>
+    std::expected<double, GprError> leaf_ard_weighted_grads_rfp(
+        const KernelLeaf& leaf,
+        std::span<const double> ls,
+        MatrixRef<T> x,
+        std::span<const T> ard_packed,
+        RfpRef<T> weight,
+        RfpMut<T> rfp_scratch,
+        std::span<double> col_partials,
+        std::span<double> out_grads,
+        bool need_value,
+        KernelExp exp_mode,
+        std::span<const T> precomputed_ard_s2_rfp,
+        std::span<const MatrixRef<T>> ard_borrowed,
+        std::span<const MatrixRef<double>> ard_borrowed_f64
+    )
+    {
+        if (ls.empty() || weight.is_empty() || weight.data() == nullptr)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        const auto* rbf = std::get_if<RbfArdKernel>(&leaf);
+        const auto* mat = std::get_if<MaternArdKernel>(&leaf);
+        const auto* rq = std::get_if<RationalQuadraticArdKernel>(&leaf);
+        if (rbf == nullptr && mat == nullptr && rq == nullptr)
+        {
+            return std::unexpected(GprError::unsupported_kernel_operation("leaf is not an ARD leaf"));
+        }
+        const std::size_t expected_params = ls.size() + ((rq != nullptr) ? 1U : 0U);
+        if (out_grads.size() != expected_params)
+        {
+            return std::unexpected(GprError::length_mismatch("weighted gradient output length mismatch"));
+        }
+        const std::size_t n = weight.order();
+        if (rfp_scratch.order() != n || rfp_scratch.data() == nullptr || col_partials.size() < n)
+        {
+            return std::unexpected(GprError::workspace_too_small());
+        }
+        const std::size_t per_dim = rfp_size(n);
+        const bool use_borrowed = !ard_borrowed.empty();
+        const bool use_borrowed_f64 = !ard_borrowed_f64.empty();
+        const bool use_supplied = use_borrowed || use_borrowed_f64 || !ard_packed.empty();
+        if (use_borrowed)
+        {
+            if (auto ok = validate_ard_borrowed_views(ard_borrowed, ls.size(), n); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+        }
+        else if (use_borrowed_f64)
+        {
+            if (auto ok = validate_ard_borrowed_views(ard_borrowed_f64, ls.size(), n); !ok.has_value())
+            {
+                return std::unexpected(std::move(ok).error());
+            }
+        }
+        else if (!ard_packed.empty())
+        {
+            if (ard_packed.size() != ls.size() * per_dim)
+            {
+                return std::unexpected(GprError::length_mismatch("ARD cache size mismatch"));
+            }
+        }
+        else
+        {
+            if (x.is_empty() || x.data() == nullptr)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            if (x.rows() != n)
+            {
+                return std::unexpected(GprError::length_mismatch("weight order does not match x.rows()"));
+            }
+            if (auto d = check_ard_dim<T>(x.cols(), ls.size()); !d.has_value())
+            {
+                return std::unexpected(std::move(d).error());
+            }
+        }
+        if (!precomputed_ard_s2_rfp.empty() && precomputed_ard_s2_rfp.size() != per_dim)
+        {
+            return std::unexpected(GprError::length_mismatch("precomputed ARD s^2 buffer size mismatch"));
+        }
+        const bool has_precomputed_s2 = (precomputed_ard_s2_rfp.size() == per_dim);
+        const ArdSquareView<T> ard{
+            .packed = ard_packed,
+            .borrowed = ard_borrowed,
+            .borrowed_f64 = ard_borrowed_f64,
+            .n = n,
+            .per_dim = per_dim,
+        };
+
+        double leaf_val = 0.0;
+        const RfpRef<T> s2_rfp_ref = has_precomputed_s2 ? RfpRef<T>(precomputed_ard_s2_rfp.data(), n) : RfpRef<T>{};
+
+        auto weight_res = with_ard_inv_ell2<T>(
+            ls, T{1}, [&](ArdWeightView<T> weights) -> std::expected<void, GprError>
+        {
+            const T m_c = (mat != nullptr) ? matern_scale_sq<T>(mat->nu()) : T{1};
+            const MaternNu m_nu = (mat != nullptr) ? mat->nu() : MaternNu::OneHalf;
+            const T rq_alpha = (rq != nullptr) ? static_cast<T>(rq->alpha()) : T{1};
+            const bool track_partials = (rq != nullptr) || need_value;
+
+            parallel_for_rfp_slices(
+                n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+            {
+                for (std::size_t s = s_begin; s < s_end; ++s)
+                {
+                    const auto scr_sl = rfp_slice(rfp_scratch, s);
+                    const auto w_sl = rfp_slice(weight, s);
+                    if (has_precomputed_s2)
+                    {
+                        const auto s2_sl = rfp_slice(s2_rfp_ref, s);
+                        std::copy_n(s2_sl.ptr, s2_sl.len, scr_sl.ptr);
+                    }
+                    else if (use_supplied)
+                    {
+                        if (scr_sl.is_col_slice)
+                        {
+                            ard.accum_lower_col(scr_sl.ptr, scr_sl.anchor, scr_sl.anchor, weights, scr_sl.len);
+                        }
+                        else
+                        {
+                            const T w0 = weights[0U];
+                            for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
+                            {
+                                scr_sl.ptr[k] = ard.at(0U, scr_sl.anchor, scr_sl.partner_begin + k) * w0;
+                            }
+                            for (std::size_t dim = 1U; dim < weights.size(); ++dim)
+                            {
+                                const T wd = weights[dim];
+                                for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
+                                {
+                                    scr_sl.ptr[k] += ard.at(dim, scr_sl.anchor, scr_sl.partner_begin + k) * wd;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        detail::set_scaled_sq_diff_slice(
+                            scr_sl.ptr, x.col(0U).data() + scr_sl.partner_begin, x(scr_sl.anchor, 0U), weights[0U],
+                            scr_sl.len
+                        );
+                        for (std::size_t dim = 1U; dim < weights.size(); ++dim)
+                        {
+                            const auto col_vec = x.col(dim);
+                            detail::add_scaled_sq_diff_slice(
+                                scr_sl.ptr, col_vec.data() + scr_sl.partner_begin, col_vec[scr_sl.anchor], weights[dim],
+                                scr_sl.len
+                            );
+                        }
+                    }
+
+                    double partial = (need_value && rq == nullptr) ? static_cast<double>(w_sl.ptr[w_sl.diag_pos]) : 0.0;
+                    scr_sl.ptr[scr_sl.diag_pos] = T{0};
+
+                    if (rbf != nullptr)
+                    {
+                        for (std::size_t k = 0U; k < scr_sl.len; ++k)
+                        {
+                            if (scr_sl.ptr[k] < T{0})
+                            {
+                                scr_sl.ptr[k] = T{0};
+                            }
+                        }
+                        detail::exp_scaled_nonpos_in_place(scr_sl.ptr, scr_sl.len, T{-0.5}, exp_mode);
+                        scr_sl.ptr[scr_sl.diag_pos] = T{0};
+                        for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
+                        {
+                            const T w_sym = T{2} * w_sl.ptr[k];
+                            const T e = scr_sl.ptr[k];
+                            if (need_value)
+                            {
+                                partial += static_cast<double>(w_sym) * static_cast<double>(e);
+                            }
+                            scr_sl.ptr[k] = w_sym * e;
+                        }
+                        for (std::size_t k = scr_sl.diag_pos + 1U; k < scr_sl.len; ++k)
+                        {
+                            const T w_sym = T{2} * w_sl.ptr[k];
+                            const T e = scr_sl.ptr[k];
+                            if (need_value)
+                            {
+                                partial += static_cast<double>(w_sym) * static_cast<double>(e);
+                            }
+                            scr_sl.ptr[k] = w_sym * e;
+                        }
+                    }
+                    else if (mat != nullptr)
+                    {
+                        auto eval_mat = [&](std::size_t k) noexcept
+                        {
+                            const T u2 = m_c * scr_sl.ptr[k];
+                            const T w_sym = T{2} * w_sl.ptr[k];
+                            if (u2 <= T{0})
+                            {
+                                if (need_value)
+                                {
+                                    partial += static_cast<double>(w_sym);
+                                }
+                                scr_sl.ptr[k] = T{0};
+                            }
+                            else
+                            {
+                                const T u = std::sqrt(u2);
+                                const MaternJetVals<T> mj = eval_matern_jet_vals(u, m_nu, exp_mode);
+                                if (need_value)
+                                {
+                                    partial += static_cast<double>(w_sym) * static_cast<double>(mj.val);
+                                }
+                                scr_sl.ptr[k] = w_sym * ((m_c * mj.g1) / u2);
+                            }
+                        };
+                        for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
+                        {
+                            eval_mat(k);
+                        }
+                        for (std::size_t k = scr_sl.diag_pos + 1U; k < scr_sl.len; ++k)
+                        {
+                            eval_mat(k);
+                        }
+                    }
+                    else
+                    {
+                        auto eval_rq = [&](std::size_t k) noexcept
+                        {
+                            const T s2 = scr_sl.ptr[k];
+                            const T w_sym = T{2} * w_sl.ptr[k];
+                            const T clamped = s2 < T{0} ? T{0} : s2;
+                            const T w = clamped / (T{2} * rq_alpha);
+                            const T b = T{1} + w;
+                            const T l1p = std::log1p(w);
+                            const ExpJet<T> jet = eval_kernel_exp_jet(-rq_alpha * l1p, exp_mode);
+                            partial +=
+                                static_cast<double>(w_sym) * static_cast<double>(rq_alpha * ((w / b) - l1p) * jet.d1);
+                            scr_sl.ptr[k] = w_sym * (jet.d1 / b);
+                        };
+                        for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
+                        {
+                            eval_rq(k);
+                        }
+                        for (std::size_t k = scr_sl.diag_pos + 1U; k < scr_sl.len; ++k)
+                        {
+                            eval_rq(k);
+                        }
+                    }
+                    if (track_partials)
+                    {
+                        col_partials[s] = partial;
+                    }
+                }
+            }
+            );
+
+            if (rq != nullptr)
+            {
+                double alpha_sum = 0.0;
+                for (std::size_t s = 0U; s < n; ++s)
+                {
+                    alpha_sum += col_partials[s];
+                }
+                out_grads[ls.size()] = alpha_sum;
+            }
+            else if (need_value)
+            {
+                double v_sum = 0.0;
+                for (std::size_t s = 0U; s < n; ++s)
+                {
+                    v_sum += col_partials[s];
+                }
+                leaf_val = v_sum;
+            }
+
+            auto contract_dim_slice = [&](std::size_t dim, T inv_l2, std::size_t s) noexcept -> double
+            {
+                const auto rad_sl = rfp_slice(rfp_scratch.as_ref(), s);
+                double acc = 0.0;
+                if (use_supplied)
+                {
+                    if (rad_sl.is_col_slice)
+                    {
+                        return (rad_sl.len > 1U)
+                            ? ard.dot_lower_col(
+                                  rad_sl.ptr + 1U, dim, rad_sl.anchor, rad_sl.anchor + 1U, rad_sl.len - 1U, inv_l2
+                              )
+                            : 0.0;
+                    }
+                    for (std::size_t k = 0U; k < rad_sl.diag_pos; ++k)
+                    {
+                        acc += static_cast<double>(rad_sl.ptr[k])
+                            * static_cast<double>(ard.at(dim, rad_sl.anchor, rad_sl.partner_begin + k) * inv_l2);
+                    }
+                    return acc;
+                }
+                const T* const x_dim = x.col(dim).data();
+                const T x_anchor = x_dim[rad_sl.anchor];
+                for (std::size_t k = 0U; k < rad_sl.diag_pos; ++k)
+                {
+                    const T diff = x_dim[rad_sl.partner_begin + k] - x_anchor;
+                    acc += static_cast<double>(rad_sl.ptr[k]) * static_cast<double>((diff * diff) * inv_l2);
+                }
+                for (std::size_t k = rad_sl.diag_pos + 1U; k < rad_sl.len; ++k)
+                {
+                    const T diff = x_dim[rad_sl.partner_begin + k] - x_anchor;
+                    acc += static_cast<double>(rad_sl.ptr[k]) * static_cast<double>((diff * diff) * inv_l2);
+                }
+                return acc;
+            };
+
+            const std::size_t d_count = weights.size();
+            if (n < 384U)
+            {
+                const std::size_t max_t = linalg::openmp_max_threads();
+                const std::size_t dim_nt = (d_count >= 4U && (d_count * n * n) >= 65536U && max_t > 1U)
+                    ? std::min<std::size_t>({max_t, std::size_t{4U}, d_count})
+                    : std::size_t{1U};
+                const auto d_count_s = static_cast<std::ptrdiff_t>(d_count);
+#ifdef _OPENMP
+#    pragma omp parallel for schedule(static) if (dim_nt > 1U) num_threads(static_cast<int>(dim_nt))
+#else
+                (void)dim_nt;
+#endif
+                for (std::ptrdiff_t dim_s = 0; dim_s < d_count_s; ++dim_s)
+                {
+                    const auto dim = static_cast<std::size_t>(dim_s);
+                    const T inv_l2 = weights[dim];
+                    double dim_total = 0.0;
+                    for (std::size_t s = 0U; s < n; ++s)
+                    {
+                        dim_total += contract_dim_slice(dim, inv_l2, s);
+                    }
+                    out_grads[dim] = dim_total;
+                }
+                return {};
+            }
+
+            for (std::size_t dim = 0U; dim < d_count; ++dim)
+            {
+                const T inv_l2 = weights[dim];
+                parallel_for_rfp_slices(
+                    n, 384U, [&](std::size_t s_begin, std::size_t s_end)
+                {
+                    for (std::size_t s = s_begin; s < s_end; ++s)
+                    {
+                        col_partials[s] = contract_dim_slice(dim, inv_l2, s);
+                    }
+                }
+                );
+                double dim_total = 0.0;
+                for (std::size_t s = 0U; s < n; ++s)
+                {
+                    dim_total += col_partials[s];
+                }
+                out_grads[dim] = dim_total;
+            }
+            return {};
+        }
+        );
+        if (!weight_res.has_value())
+        {
+            return std::unexpected(std::move(weight_res).error());
+        }
+
+        if (rq != nullptr && need_value)
+        {
+            if (has_precomputed_s2)
+            {
+                eval_ard_from_s2_rfp<T>(leaf, precomputed_ard_s2_rfp, n, rfp_scratch, exp_mode);
+            }
+            else if (auto ev = use_supplied
+                    ? leaf_apply_ard_packed_rfp(
+                          leaf, ls, ard_packed, n, rfp_scratch, exp_mode, {}, ard_borrowed, ard_borrowed_f64
+                      )
+                    : leaf_apply_points_rfp(leaf, x, rfp_scratch, exp_mode, ls);
+                !ev.has_value())
+            {
+                return std::unexpected(std::move(ev).error());
+            }
+            leaf_val = lower_frobenius_rfp(weight, rfp_scratch.as_ref(), col_partials);
+        }
+        return leaf_val;
+    }
+
+    /// @brief Computes weighted parameter gradients and optional contracted value for an isotropic/linear leaf in RFP
+    /// form.
+    /// @tparam T Scalar evaluation type (@c double or @c float).
+    /// @param[in] leaf Isotropic or linear kernel leaf variant.
+    /// @param[in] x Coordinate matrix when not evaluating from supplied distances.
+    /// @param[in] dist Dense square matrix of squared distances when supplied.
+    /// @param[in] weight Symmetric RFP gradient weight matrix W.
+    /// @param[in,out] rfp_scratch Non-aliasing temporary RFP buffer of order n.
+    /// @param[in,out] col_partials Per-column compensated reduction workspace of length at least n.
+    /// @param[out] out_grads Output span receiving leaf parameter gradients.
+    /// @param[in] need_value Whether to compute and return <@p weight, K_leaf>.
+    /// @param[in] exp_mode Exponential backend mode.
+    /// @param[in] dist_packed Packed lower-triangle squared distances overriding `dist` when non-empty.
+    /// @param[in] dist_f64 Optional borrowed double squared-distance matrix narrowed on the fly when `T` is float.
+    /// @return Contracted inner product <@p weight, K_leaf> when @p need_value is true (or 0.0), or @c GprError.
+    template <KernelScalarConcept T>
+    std::expected<double, GprError> leaf_iso_weighted_grads_rfp(
+        const KernelLeaf& leaf,
+        MatrixRef<T> x,
+        MatrixRef<T> dist,
+        RfpRef<T> weight,
+        RfpMut<T> rfp_scratch,
+        std::span<double> col_partials,
+        std::span<double> out_grads,
+        bool need_value,
+        KernelExp exp_mode,
+        std::span<const T> dist_packed,
+        MatrixRef<double> dist_f64
+    )
+    {
+        const auto* rbf = std::get_if<RbfKernel>(&leaf);
+        const auto* mat = std::get_if<MaternKernel>(&leaf);
+        const auto* per = std::get_if<PeriodicKernel>(&leaf);
+        const auto* rq = std::get_if<RationalQuadraticKernel>(&leaf);
+        const auto* lin = std::get_if<LinearKernel>(&leaf);
+        if (rbf == nullptr && mat == nullptr && per == nullptr && rq == nullptr && lin == nullptr)
+        {
+            return std::unexpected(GprError::unsupported_kernel_operation("leaf is not isotropic or linear"));
+        }
+        if (weight.is_empty() || weight.data() == nullptr)
+        {
+            return std::unexpected(GprError::empty_input());
+        }
+        const std::size_t n = weight.order();
+        if (rfp_scratch.order() != n || rfp_scratch.data() == nullptr || col_partials.size() < n)
+        {
+            return std::unexpected(GprError::workspace_too_small());
+        }
+        const std::size_t expected_params = ((per != nullptr) || (rq != nullptr)) ? 2U : 1U;
+        if (out_grads.size() != expected_params)
+        {
+            return std::unexpected(GprError::length_mismatch("weighted gradient output length mismatch"));
+        }
+        const bool has_dist_packed = !dist_packed.empty();
+        const bool has_dist_f64 = !has_dist_packed && dist.is_empty() && !dist_f64.is_empty();
+        const bool use_dist = !dist.is_empty() || has_dist_packed || has_dist_f64;
+        if (lin != nullptr || !use_dist)
+        {
+            if (x.is_empty() || x.data() == nullptr)
+            {
+                return std::unexpected(GprError::empty_input());
+            }
+            if (x.rows() != n)
+            {
+                return std::unexpected(GprError::length_mismatch("weight order does not match x.rows()"));
+            }
+        }
+        if (has_dist_packed)
+        {
+            if (dist_packed.size() != rfp_size(n))
+            {
+                return std::unexpected(GprError::length_mismatch("packed distance length mismatch"));
+            }
+        }
+        else if ((!dist.is_empty() && (dist.rows() != n || dist.cols() != n || dist.data() == nullptr))
+            || (has_dist_f64 && (dist_f64.rows() != n || dist_f64.cols() != n || dist_f64.data() == nullptr)))
+        {
+            return std::unexpected(GprError::length_mismatch("distance matrix shape mismatch"));
+        }
+
+        if (lin != nullptr)
+        {
+            const T var = static_cast<T>(lin->variance());
+            const std::size_t d = x.cols();
+            parallel_for_rfp_slices(
+                n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+            {
+                for (std::size_t s = s_begin; s < s_end; ++s)
+                {
+                    const auto scr_sl = rfp_slice(rfp_scratch, s);
+                    const auto w_sl = rfp_slice(weight, s);
+                    detail::set_dot_slice(
+                        scr_sl.ptr, x.col(0U).data() + scr_sl.partner_begin, x(scr_sl.anchor, 0U), scr_sl.len
+                    );
+                    for (std::size_t dim = 1U; dim < d; ++dim)
+                    {
+                        const auto col_vec = x.col(dim);
+                        detail::add_dot_slice(
+                            scr_sl.ptr, col_vec.data() + scr_sl.partner_begin, col_vec[scr_sl.anchor], scr_sl.len
+                        );
+                    }
+                    const double diag = static_cast<double>(w_sl.ptr[w_sl.diag_pos])
+                        * static_cast<double>(var * scr_sl.ptr[scr_sl.diag_pos]);
+                    double off = 0.0;
+                    for (std::size_t k = 0U; k < scr_sl.diag_pos; ++k)
+                    {
+                        off += static_cast<double>(w_sl.ptr[k]) * static_cast<double>(var * scr_sl.ptr[k]);
+                    }
+                    for (std::size_t k = scr_sl.diag_pos + 1U; k < scr_sl.len; ++k)
+                    {
+                        off += static_cast<double>(w_sl.ptr[k]) * static_cast<double>(var * scr_sl.ptr[k]);
+                    }
+                    col_partials[s] = diag + (2.0 * off);
+                }
+            }
+            );
+            double total = 0.0;
+            for (std::size_t s = 0U; s < n; ++s)
+            {
+                total += col_partials[s];
+            }
+            out_grads[0] = total;
+            return need_value ? total : 0.0;
+        }
+
+        const T rbf_l2 = (rbf != nullptr) ? static_cast<T>(rbf->lengthscale() * rbf->lengthscale()) : T{1};
+        const T rbf_inv_2l2 = (rbf != nullptr) ? (T{1} / (T{2} * rbf_l2)) : T{1};
+        const T mat_scale = (mat != nullptr)
+            ? static_cast<T>(std::sqrt(static_cast<double>(matern_scale_sq<T>(mat->nu()))))
+                / static_cast<T>(mat->lengthscale())
+            : T{1};
+        const MaternNu mat_nu = (mat != nullptr) ? mat->nu() : MaternNu::OneHalf;
+        const T per_l2 = (per != nullptr) ? static_cast<T>(per->lengthscale() * per->lengthscale()) : T{1};
+        const T per_pi_p = (per != nullptr) ? (std::numbers::pi_v<T> / static_cast<T>(per->period())) : T{1};
+        const T rq_alpha = (rq != nullptr) ? static_cast<T>(rq->alpha()) : T{1};
+        const T rq_denom =
+            (rq != nullptr) ? (T{2} * rq_alpha * static_cast<T>(rq->lengthscale() * rq->lengthscale())) : T{1};
+        const bool has_param1 = (per != nullptr) || (rq != nullptr);
+        const SquareDistRfpSource<T> src{.dense = dist, .packed = dist_packed, .dense_f64 = dist_f64, .n = n};
+
+        auto eval_rbf_range = [rbf_inv_2l2, exp_mode, need_value](
+                                  const T* d2_seg, const T* w_seg, std::size_t count, double& g0_off, double& val_off
+                              ) noexcept
+        {
+            alignas(64) std::array<T, 64U> exp_chunk{};
+            for (std::size_t off = 0U; off < count; off += 64U)
+            {
+                const std::size_t chunk = std::min<std::size_t>(64U, count - off);
+                for (std::size_t i = 0U; i < chunk; ++i)
+                {
+                    const T d2 = d2_seg[off + i];
+                    exp_chunk[i] = (d2 < T{0}) ? T{0} : d2;
+                }
+                detail::exp_scaled_nonpos_in_place(exp_chunk.data(), chunk, -rbf_inv_2l2, exp_mode);
+                for (std::size_t i = 0U; i < chunk; ++i)
+                {
+                    const T d2 = d2_seg[off + i];
+                    const T clamped = (d2 < T{0}) ? T{0} : d2;
+                    const T z = clamped * rbf_inv_2l2;
+                    const T e = exp_chunk[i];
+                    const auto w_rc = static_cast<double>(w_seg[off + i]);
+                    g0_off += w_rc * static_cast<double>((T{2} * z) * e);
+                    if (need_value)
+                    {
+                        val_off += w_rc * static_cast<double>(e);
+                    }
+                }
+            }
+        };
+
+        auto process_slice = [&](std::size_t s, double& out_g0, double& out_g1, double& out_val) noexcept
+        {
+            const auto scr_sl = rfp_slice(rfp_scratch, s);
+            const auto w_sl = rfp_slice(weight, s);
+            const T* d2_ptr = nullptr;
+            if (use_dist)
+            {
+                if (scr_sl.is_col_slice)
+                {
+                    if (!src.dense_f64.is_empty())
+                    {
+                        src.copy_lower_col(scr_sl.anchor, scr_sl.ptr, scr_sl.len);
+                        d2_ptr = scr_sl.ptr;
+                    }
+                    else
+                    {
+                        d2_ptr = src.lower_col_ptr(scr_sl.anchor);
+                    }
+                }
+                else
+                {
+                    for (std::size_t k = 0U; k < scr_sl.len; ++k)
+                    {
+                        scr_sl.ptr[k] = src.at_lower(scr_sl.anchor, scr_sl.partner_begin + k);
+                    }
+                    d2_ptr = scr_sl.ptr;
+                }
+            }
+            else
+            {
+                const std::size_t d = x.cols();
+                detail::set_scaled_sq_diff_slice(
+                    scr_sl.ptr, x.col(0U).data() + scr_sl.partner_begin, x(scr_sl.anchor, 0U), T{1}, scr_sl.len
+                );
+                for (std::size_t dim = 1U; dim < d; ++dim)
+                {
+                    const auto col_vec = x.col(dim);
+                    detail::add_scaled_sq_diff_slice(
+                        scr_sl.ptr, col_vec.data() + scr_sl.partner_begin, col_vec[scr_sl.anchor], T{1}, scr_sl.len
+                    );
+                }
+                scr_sl.ptr[scr_sl.diag_pos] = T{0};
+                d2_ptr = scr_sl.ptr;
+            }
+
+            const auto w_diag = static_cast<double>(w_sl.ptr[w_sl.diag_pos]);
+            double val_acc = (need_value && !use_dist) ? w_diag : 0.0;
+            double g0_diag = 0.0;
+            double g1_diag = 0.0;
+            double g0_off = 0.0;
+            double g1_off = 0.0;
+            double val_off = 0.0;
+
+            const bool eval_diag = use_dist && (d2_ptr[scr_sl.diag_pos] > T{0});
+            if (use_dist && !eval_diag && need_value)
+            {
+                val_acc = w_diag;
+            }
+
+            const std::size_t off1_len = scr_sl.diag_pos;
+            const std::size_t off2_begin = scr_sl.diag_pos + 1U;
+            const std::size_t off2_len = scr_sl.len - off2_begin;
+
+            if (rbf != nullptr)
+            {
+                if (eval_diag)
+                {
+                    const T z = d2_ptr[scr_sl.diag_pos] * rbf_inv_2l2;
+                    const ExpJet<T> jet = eval_kernel_exp_jet(-z, exp_mode);
+                    g0_diag = w_diag * static_cast<double>((T{2} * z) * jet.d1);
+                    if (need_value)
+                    {
+                        val_acc = w_diag * static_cast<double>(jet.v);
+                    }
+                }
+                if (off1_len > 0U)
+                {
+                    eval_rbf_range(d2_ptr, w_sl.ptr, off1_len, g0_off, val_off);
+                }
+                if (off2_len > 0U)
+                {
+                    eval_rbf_range(d2_ptr + off2_begin, w_sl.ptr + off2_begin, off2_len, g0_off, val_off);
+                }
+            }
+            else if (mat != nullptr)
+            {
+                auto eval_mat = [mat_scale, mat_nu, exp_mode,
+                                    need_value](T d2, double w_rc, double& dg0_out, double& dval_out) noexcept
+                {
+                    const T dist_r = d2 > T{0} ? std::sqrt(d2) : T{0};
+                    const MaternJetVals<T> mj = eval_matern_jet_vals(mat_scale * dist_r, mat_nu, exp_mode);
+                    dg0_out += w_rc * static_cast<double>(mj.g1);
+                    if (need_value)
+                    {
+                        dval_out += w_rc * static_cast<double>(mj.val);
+                    }
+                };
+                if (eval_diag)
+                {
+                    double dv = 0.0;
+                    eval_mat(d2_ptr[scr_sl.diag_pos], w_diag, g0_diag, dv);
+                    if (need_value)
+                    {
+                        val_acc = dv;
+                    }
+                }
+                for (std::size_t k = 0U; k < off1_len; ++k)
+                {
+                    eval_mat(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, val_off);
+                }
+                for (std::size_t k = off2_begin; k < scr_sl.len; ++k)
+                {
+                    eval_mat(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, val_off);
+                }
+            }
+            else if (per != nullptr)
+            {
+                auto eval_per = [per_pi_p, per_l2, exp_mode, need_value](
+                                    T d2, double w_rc, double& dg0_out, double& dg1_out, double& dval_out
+                                ) noexcept
+                {
+                    const T dist_r = d2 > T{0} ? std::sqrt(d2) : T{0};
+                    const T phi = per_pi_p * dist_r;
+                    const T sv = std::sin(phi);
+                    const T cv = std::cos(phi);
+                    const ExpJet<T> jet = eval_kernel_exp_jet(-(T{2} * sv * sv) / per_l2, exp_mode);
+                    dg0_out += w_rc * static_cast<double>(((T{4} * sv * sv) / per_l2) * jet.d1);
+                    dg1_out += w_rc * static_cast<double>(((T{4} * phi * sv * cv) / per_l2) * jet.d1);
+                    if (need_value)
+                    {
+                        dval_out += w_rc * static_cast<double>(jet.v);
+                    }
+                };
+                if (eval_diag)
+                {
+                    double dv = 0.0;
+                    eval_per(d2_ptr[scr_sl.diag_pos], w_diag, g0_diag, g1_diag, dv);
+                    if (need_value)
+                    {
+                        val_acc = dv;
+                    }
+                }
+                for (std::size_t k = 0U; k < off1_len; ++k)
+                {
+                    eval_per(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, g1_off, val_off);
+                }
+                for (std::size_t k = off2_begin; k < scr_sl.len; ++k)
+                {
+                    eval_per(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, g1_off, val_off);
+                }
+            }
+            else
+            {
+                auto eval_rq = [rq_denom, rq_alpha, exp_mode, need_value](
+                                   T d2, double w_rc, double& dg0_out, double& dg1_out, double& dval_out
+                               ) noexcept
+                {
+                    const T clamped = d2 < T{0} ? T{0} : d2;
+                    const T w = clamped / rq_denom;
+                    const T b = T{1} + w;
+                    const T l1p = std::log1p(w);
+                    const ExpJet<T> jet = eval_kernel_exp_jet(-rq_alpha * l1p, exp_mode);
+                    dg0_out += w_rc * static_cast<double>(((T{2} * rq_alpha * w) / b) * jet.d1);
+                    dg1_out += w_rc * static_cast<double>((rq_alpha * ((w / b) - l1p)) * jet.d1);
+                    if (need_value)
+                    {
+                        dval_out += w_rc * static_cast<double>(jet.v);
+                    }
+                };
+                if (eval_diag)
+                {
+                    double dv = 0.0;
+                    eval_rq(d2_ptr[scr_sl.diag_pos], w_diag, g0_diag, g1_diag, dv);
+                    if (need_value)
+                    {
+                        val_acc = dv;
+                    }
+                }
+                for (std::size_t k = 0U; k < off1_len; ++k)
+                {
+                    eval_rq(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, g1_off, val_off);
+                }
+                for (std::size_t k = off2_begin; k < scr_sl.len; ++k)
+                {
+                    eval_rq(d2_ptr[k], static_cast<double>(w_sl.ptr[k]), g0_off, g1_off, val_off);
+                }
+            }
+
+            out_g0 = g0_diag + (2.0 * g0_off);
+            out_g1 = g1_diag + (2.0 * g1_off);
+            out_val = val_acc + (2.0 * val_off);
+        };
+
+        double sum_g0 = 0.0;
+        double sum_g1 = 0.0;
+        double sum_val = 0.0;
+        if (col_partials.size() >= 3U * n)
+        {
+            double* const g0_part = col_partials.data();
+            double* const g1_part = col_partials.data() + n;
+            double* const val_part = col_partials.data() + (2U * n);
+            parallel_for_rfp_slices(
+                n, 128U, [&](std::size_t s_begin, std::size_t s_end)
+            {
+                for (std::size_t s = s_begin; s < s_end; ++s)
+                {
+                    process_slice(s, g0_part[s], g1_part[s], val_part[s]);
+                }
+            }
+            );
+            for (std::size_t s = 0U; s < n; ++s)
+            {
+                sum_g0 += g0_part[s];
+                if (has_param1)
+                {
+                    sum_g1 += g1_part[s];
+                }
+                if (need_value)
+                {
+                    sum_val += val_part[s];
+                }
+            }
+        }
+        else
+        {
+            for (std::size_t s = 0U; s < n; ++s)
+            {
+                double s0 = 0.0;
+                double s1 = 0.0;
+                double sv = 0.0;
+                process_slice(s, s0, s1, sv);
+                sum_g0 += s0;
+                if (has_param1)
+                {
+                    sum_g1 += s1;
+                }
+                if (need_value)
+                {
+                    sum_val += sv;
+                }
+            }
+        }
+
+        out_grads[0] = sum_g0;
+        if (has_param1)
+        {
+            out_grads[1] = sum_g1;
+        }
+        return need_value ? sum_val : 0.0;
+    }
+
+    template std::expected<void, GprError> leaf_apply_dist_rfp<double>(
+        const KernelLeaf&, MatrixRef<double>, RfpMut<double>, KernelExp, bool, MatrixRef<double>
+    );
+    template std::expected<void, GprError> leaf_apply_dist_rfp<float>(
+        const KernelLeaf&, MatrixRef<float>, RfpMut<float>, KernelExp, bool, MatrixRef<double>
+    );
+    template std::expected<void, GprError> leaf_apply_dist_packed_rfp<double>(
+        const KernelLeaf&, std::span<const double>, std::size_t, RfpMut<double>, KernelExp, bool
+    );
+    template std::expected<void, GprError> leaf_apply_dist_packed_rfp<float>(
+        const KernelLeaf&, std::span<const float>, std::size_t, RfpMut<float>, KernelExp, bool
+    );
+    template std::expected<void, GprError> leaf_apply_points_rfp<double>(
+        const KernelLeaf&, MatrixRef<double>, RfpMut<double>, KernelExp, std::span<const double>, std::span<double>
+    );
+    template std::expected<void, GprError> leaf_apply_points_rfp<float>(
+        const KernelLeaf&, MatrixRef<float>, RfpMut<float>, KernelExp, std::span<const double>, std::span<float>
+    );
+    template std::expected<void, GprError> leaf_apply_ard_packed_rfp<double>(
+        const KernelLeaf&,
+        std::span<const double>,
+        std::span<const double>,
+        std::size_t,
+        RfpMut<double>,
+        KernelExp,
+        std::span<double>,
+        std::span<const MatrixRef<double>>,
+        std::span<const MatrixRef<double>>
+    );
+    template std::expected<void, GprError> leaf_apply_ard_packed_rfp<float>(
+        const KernelLeaf&,
+        std::span<const double>,
+        std::span<const float>,
+        std::size_t,
+        RfpMut<float>,
+        KernelExp,
+        std::span<float>,
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
+    );
+    template std::expected<void, GprError> leaf_apply_ard_incremental_rfp<double>(
+        const KernelLeaf&,
+        std::span<const double>,
+        MatrixRef<double>,
+        std::span<const double>,
+        std::size_t,
+        RfpMut<double>,
+        KernelExp,
+        std::span<double>,
+        std::span<double>,
+        bool&,
+        std::size_t&,
+        bool,
+        std::span<const MatrixRef<double>>,
+        std::span<const MatrixRef<double>>
+    );
+    template std::expected<void, GprError> leaf_apply_ard_incremental_rfp<float>(
+        const KernelLeaf&,
+        std::span<const double>,
+        MatrixRef<float>,
+        std::span<const float>,
+        std::size_t,
+        RfpMut<float>,
+        KernelExp,
+        std::span<float>,
+        std::span<double>,
+        bool&,
+        std::size_t&,
+        bool,
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
+    );
+    template std::expected<void, GprError> leaf_commit_ard_s2_rfp<double>(
+        const KernelLeaf&,
+        std::span<const double>,
+        MatrixRef<double>,
+        std::span<const double>,
+        std::size_t,
+        std::span<double>,
+        std::span<double>,
+        bool&,
+        std::size_t&,
+        std::span<const MatrixRef<double>>,
+        std::span<const MatrixRef<double>>
+    );
+    template std::expected<void, GprError> leaf_commit_ard_s2_rfp<float>(
+        const KernelLeaf&,
+        std::span<const double>,
+        MatrixRef<float>,
+        std::span<const float>,
+        std::size_t,
+        std::span<float>,
+        std::span<double>,
+        bool&,
+        std::size_t&,
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
+    );
+    template std::expected<double, GprError> leaf_ard_weighted_grads_rfp<double>(
+        const KernelLeaf&,
+        std::span<const double>,
+        MatrixRef<double>,
+        std::span<const double>,
+        RfpRef<double>,
+        RfpMut<double>,
+        std::span<double>,
+        std::span<double>,
+        bool,
+        KernelExp,
+        std::span<const double>,
+        std::span<const MatrixRef<double>>,
+        std::span<const MatrixRef<double>>
+    );
+    template std::expected<double, GprError> leaf_ard_weighted_grads_rfp<float>(
+        const KernelLeaf&,
+        std::span<const double>,
+        MatrixRef<float>,
+        std::span<const float>,
+        RfpRef<float>,
+        RfpMut<float>,
+        std::span<double>,
+        std::span<double>,
+        bool,
+        KernelExp,
+        std::span<const float>,
+        std::span<const MatrixRef<float>>,
+        std::span<const MatrixRef<double>>
+    );
+    template std::expected<double, GprError> leaf_iso_weighted_grads_rfp<double>(
+        const KernelLeaf&,
+        MatrixRef<double>,
+        MatrixRef<double>,
+        RfpRef<double>,
+        RfpMut<double>,
+        std::span<double>,
+        std::span<double>,
+        bool,
+        KernelExp,
+        std::span<const double>,
+        MatrixRef<double>
+    );
+    template std::expected<double, GprError> leaf_iso_weighted_grads_rfp<float>(
+        const KernelLeaf&,
+        MatrixRef<float>,
+        MatrixRef<float>,
+        RfpRef<float>,
+        RfpMut<float>,
+        std::span<double>,
+        std::span<double>,
+        bool,
+        KernelExp,
+        std::span<const float>,
+        MatrixRef<double>
     );
 
 }  // namespace cxxgpr::detail

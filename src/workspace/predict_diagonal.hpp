@@ -17,7 +17,7 @@ namespace cxxgpr::detail
     /// @param[in] kernel Compiled execution-layer kernel tree in storage precision.
     /// @param[in] likelihood Observation Gaussian noise likelihood providing sigma_n^2.
     /// @param[in] x_train Column-major n x d training feature matrix in storage precision.
-    /// @param[in] l_factor Square n x n lower Cholesky factor L of A = K + sigma_n^2 I.
+    /// @param[in] l_factor Normal lower RFP Cholesky factor L of A = K + sigma_n^2 I (order n).
     /// @param[in] alpha Pre-solved weight vector A^-1 * y in refine precision (length n).
     /// @param[in] x_query Column-major m x d query feature matrix in storage precision.
     /// @param[in] options Prediction configuration selecting latent or observation variance.
@@ -26,7 +26,7 @@ namespace cxxgpr::detail
     /// @param[out] out Destination Prediction structure populated with length-m mean and variance vectors.
     /// @return Empty expected on success, or GprError on invalid inputs, dimensions, or triangular solve failure.
     /// @retval GprErrorCode::EmptyInput When x_train, x_query, l_factor, or alpha is empty.
-    /// @retval GprErrorCode::LengthMismatch When l_factor is not n x n or alpha.size() != n.
+    /// @retval GprErrorCode::LengthMismatch When l_factor.order() != n or alpha.size() != n.
     /// @retval GprErrorCode::DimensionMismatch When x_query.cols() != x_train.cols() or disagrees with ARD dims.
     /// @retval GprErrorCode::NonFiniteInput When alpha or coordinates contain NaN or +/-Inf.
     /// @retval GprErrorCode::SizeOverflow When workspace sizing overflows std::size_t.
@@ -37,7 +37,7 @@ namespace cxxgpr::detail
         const CompiledKernel<typename P::Storage>& kernel,
         const GaussianLikelihood& likelihood,
         MatrixRef<typename P::Storage> x_train,
-        MatrixRef<typename P::Storage> l_factor,
+        RfpRef<typename P::Storage> l_factor,
         std::span<const typename P::Refine> alpha,
         MatrixRef<typename P::Storage> x_query,
         const PredictOptions& options,

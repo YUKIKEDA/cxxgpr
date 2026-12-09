@@ -257,7 +257,7 @@ namespace cxxgpr::persist
         [[nodiscard]] bool has_factor() const noexcept;
 
         /// @brief Returns true if the F64 Cholesky factor l is backed directly by a read-only mmap view.
-        /// @return True when DoublePrecision loaded its Cholesky factor directly via zero-copy mmap.
+        /// @return True when an F64 factor (DoublePrecision or MixedPrecision fallback) is memory-mapped.
         [[nodiscard]] bool has_mmap_factor() const noexcept;
 
         /// @brief Returns the accepted Cholesky jitter offset.
@@ -769,18 +769,21 @@ namespace cxxgpr::persist
         const FittedGpr<O, P, K>& model, const std::filesystem::path& dir, const PersistRegistry& registry = {}
     )
     {
-        const auto l_ref = model.l_factor();
         const std::size_t n = model.n_train();
-        // Bind the Cholesky factor span matching P::Storage (F64 vs F32).
+        // Bind the RFP Cholesky factor span (F64 when DoublePrecision or MixedPrecision fallback retained L_f64).
         std::span<const double> l_f64;
         std::span<const float> l_f32;
         if constexpr (std::same_as<typename P::Storage, double>)
         {
-            l_f64 = std::span<const double>(l_ref.data(), n * n);
+            l_f64 = model.l_factor().as_span();
+        }
+        else if (model.uses_f64_factor())
+        {
+            l_f64 = model.l_factor_f64().as_span();
         }
         else
         {
-            l_f32 = std::span<const float>(l_ref.data(), n * n);
+            l_f32 = model.l_factor().as_span();
         }
         // Bind the prediction weight span matching P::Refine (F64 vs F32).
         std::span<const double> alpha_f64;
@@ -1010,6 +1013,10 @@ namespace cxxgpr::persist
                 {
                     l_f64 = payload.l_factor.view();
                 }
+                else if (model.uses_f64_factor())
+                {
+                    l_f64 = payload.l_factor_f64.view();
+                }
                 else
                 {
                     l_f32 = payload.l_factor.view();
@@ -1142,9 +1149,9 @@ namespace cxxgpr::persist
         [[nodiscard]] bool has_factor() const noexcept;
 
         /// @brief Returns whether the Cholesky factor is read directly from a read-only memory map of the file.
-        /// @details True for a double-precision checkpoint written with save_with_factor(). The file must not be
-        /// rewritten in place while this object or a copy of it exists; replacing it through save() is safe.
-        /// into_fitted() copies the factor, so the returned model does not depend on the file.
+        /// @details True when an F64 factor (DoublePrecision or MixedPrecision fallback) was loaded via
+        /// save_with_factor(). The file must not be rewritten in place while this object or a copy exists;
+        /// replacing it through save() is safe. into_fitted() copies the factor so it does not depend on the file.
         /// @return True when the factor is memory-mapped, false when it is owned.
         [[nodiscard]] bool has_mmap_factor() const noexcept;
 

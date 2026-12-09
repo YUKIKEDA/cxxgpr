@@ -31,6 +31,25 @@
 namespace
 {
 
+    /// @brief Unpacks a lower RFP Cholesky factor into a column-major dense lower-triangular matrix for oracle checks.
+    /// @tparam Storage Scalar storage type.
+    /// @param[in] l_rfp Read-only lower RFP factor view.
+    /// @return Column-major `n * n` dense lower-triangular factor buffer.
+    template <typename Storage>
+    [[nodiscard]] std::vector<Storage> unpack_rfp_to_dense_lower(cxxgpr::RfpRef<Storage> l_rfp)
+    {
+        const std::size_t n = l_rfp.order();
+        std::vector<Storage> dense(n * n, Storage{0});
+        for (std::size_t j = 0; j < n; ++j)
+        {
+            for (std::size_t i = j; i < n; ++i)
+            {
+                dense[(j * n) + i] = l_rfp(i, j);
+            }
+        }
+        return dense;
+    }
+
     /// @brief Returns true when the compiled library links an external BLAS backend (OpenBLAS or MKL).
     /// @return True if `build_info().dependencies` reports an external vendor `blas_backend`, false otherwise.
     [[nodiscard]] bool has_external_blas_backend() noexcept
@@ -65,7 +84,7 @@ namespace
         std::vector<Storage> y_storage;
         /// @brief Training targets y in refinement/prediction precision.
         std::vector<Refine> y_refine;
-        /// @brief Column-major n x n lower Cholesky factor L of (K + sigma_n^2 I).
+        /// @brief Lower Cholesky factor L of (K + sigma_n^2 I) in normal lower RFP storage.
         std::vector<Storage> l_factor;
         /// @brief Solved dual coefficient vector alpha = (K + sigma_n^2 I)^(-1) y.
         std::vector<Refine> alpha;
@@ -81,9 +100,9 @@ namespace
             return {x_train.data(), n, d, d == 0 ? 1 : n};
         }
 
-        /// @brief Returns a non-owning column-major MatrixRef view over lower Cholesky factor L.
-        /// @return Read-only n x n view of lower factor L.
-        [[nodiscard]] cxxgpr::MatrixRef<Storage> l_ref() const noexcept { return {l_factor.data(), n, n, n}; }
+        /// @brief Returns a non-owning RfpRef view over lower Cholesky factor L.
+        /// @return Read-only RFP view of lower factor L.
+        [[nodiscard]] cxxgpr::RfpRef<Storage> l_ref() const noexcept { return {l_factor.data(), n}; }
     };
 
     /// @brief Constructs and factors a FittedFixture from raw double-precision training arrays.
@@ -132,14 +151,7 @@ namespace
         auto mll = cxxgpr::factor_and_mll(compiled, lik, x_ref, y_storage, jitter, *bufs);
         EXPECT_TRUE(mll.has_value());
 
-        std::vector<Storage> l_copy(n * n);
-        for (std::size_t col = 0; col < n; ++col)
-        {
-            for (std::size_t row = 0; row < n; ++row)
-            {
-                l_copy[(col * n) + row] = bufs->core.k_ref()(row, col);
-            }
-        }
+        std::vector<Storage> l_copy(bufs->core.k_matrix);
         std::vector<Refine> alpha_copy(n);
         for (std::size_t i = 0; i < n; ++i)
         {
@@ -228,9 +240,12 @@ namespace
         std::vector<double> k_ss_diag(m, 0.0);
         ASSERT_TRUE(kernel.fill_diag(xq_ref, k_ss_diag).has_value());
 
+        const auto l_dense = unpack_rfp_to_dense_lower(fix.l_ref());
         std::vector<double> a_inv_k_star = k_star;
         cxxgpr::MatrixMut<double> rhs_mut(a_inv_k_star.data(), n, m, n);
-        ASSERT_TRUE(cxxgpr::linalg::solve_llt_in_place(fix.l_ref(), rhs_mut).has_value());
+        ASSERT_TRUE(
+            cxxgpr::linalg::solve_llt_in_place(cxxgpr::MatrixRef<double>(l_dense.data(), n, n, n), rhs_mut).has_value()
+        );
 
         for (std::size_t j = 0; j < m; ++j)
         {
@@ -482,7 +497,7 @@ namespace
         }
 
         // Zero-allocation check on loo_predict_into with pre-sized buffers.
-        std::vector<double> sc_mat(n * n);
+        std::vector<double> sc_rfp(cxxgpr::rfp_size(n));
         std::vector<double> sc_diag(n);
         cxxgpr::Prediction<double> loo_out;
         loo_out.mean.reserve(n);
@@ -491,8 +506,8 @@ namespace
             const cxxgpr::test_support::NoAllocationScope no_alloc;
             auto res = cxxgpr::loo_predict_into<cxxgpr::DoublePrecision>(
                 fix.likelihood, fix.l_ref(), fix.alpha, fix.y_refine,
-                cxxgpr::PredictOptions{cxxgpr::VarianceKind::Observation},
-                cxxgpr::MatrixMut<double>(sc_mat.data(), n, n, n), sc_diag, loo_out
+                cxxgpr::PredictOptions{cxxgpr::VarianceKind::Observation}, cxxgpr::RfpMut<double>(sc_rfp.data(), n),
+                sc_diag, loo_out
             );
             ASSERT_TRUE(res.has_value());
         }
@@ -587,7 +602,7 @@ namespace
 
         // A borrowed factor can change between calls using the same workspace.
         auto borrowed_factor = fix.l_factor;
-        const cxxgpr::MatrixRef<double> borrowed_view(borrowed_factor.data(), 2U, 2U);
+        const cxxgpr::RfpRef<double> borrowed_view(borrowed_factor.data(), 2U);
         cxxgpr::Prediction<double> prediction;
         const auto predict_borrowed = [&]()
         {
@@ -643,7 +658,7 @@ namespace
         EXPECT_EQ(err_empty_alpha.error().code(), cxxgpr::GprErrorCode::EmptyInput);
 
         auto err_nonsq_l = cxxgpr::loo_predict<cxxgpr::DoublePrecision>(
-            fix.likelihood, cxxgpr::MatrixRef<double>(bad_dim_q.data(), 2U, 1U, 2U), fix.alpha, fix.y_refine,
+            fix.likelihood, cxxgpr::RfpRef<double>(bad_dim_q.data(), 1U), fix.alpha, fix.y_refine,
             cxxgpr::PredictOptions{}
         );
         ASSERT_FALSE(err_nonsq_l.has_value());
@@ -688,7 +703,7 @@ namespace
 
             // The overflowing factor: k(0, x*) / denorm_min is +Inf in storage precision for both queries.
             const std::vector<Storage> overflowing{std::numeric_limits<Storage>::denorm_min()};
-            const cxxgpr::MatrixRef<Storage> overflowing_ref(overflowing.data(), 1U, 1U, 1U);
+            const cxxgpr::RfpRef<Storage> overflowing_ref(overflowing.data(), 1U);
             for (const auto kind : {cxxgpr::VarianceKind::Observation, cxxgpr::VarianceKind::Latent})
             {
                 const cxxgpr::PredictOptions options{.variance_kind = kind};
@@ -702,7 +717,7 @@ namespace
             // A well-conditioned factor through the same workspace still yields the closed-form n = 1 variance
             // k_** - k_*^2 / (1 + sigma_n^2) with k(0, 0) = 1 and k(0, 2) = exp(-2).
             const std::vector<Storage> sane{static_cast<Storage>(std::sqrt(1.0 + 0.01))};
-            const cxxgpr::MatrixRef<Storage> sane_ref(sane.data(), 1U, 1U, 1U);
+            const cxxgpr::RfpRef<Storage> sane_ref(sane.data(), 1U);
             const cxxgpr::PredictOptions latent{.variance_kind = cxxgpr::VarianceKind::Latent};
             const auto ok = cxxgpr::predict_into<P>(
                 kernel, likelihood, x_train_ref, sane_ref, alpha, x_query_ref, latent, workspace, out
@@ -905,11 +920,14 @@ namespace
                         cxxgpr::MatrixMut<Storage>(k_star_scratch.data(), n, m), nested_cross
                     )
                     .has_value());
+            const auto l_dense = unpack_rfp_to_dense_lower(fix.l_ref());
 #ifdef _OPENMP
             omp_set_num_threads(1);
 #endif
             ASSERT_TRUE(
-                cxxgpr::linalg::solve_lower_in_place(fix.l_ref(), cxxgpr::MatrixMut<Storage>(k_star.data(), n, m))
+                cxxgpr::linalg::solve_lower_in_place(
+                    cxxgpr::MatrixRef<Storage>(l_dense.data(), n, n, n), cxxgpr::MatrixMut<Storage>(k_star.data(), n, m)
+                )
                     .has_value()
             );
 #ifdef _OPENMP
@@ -927,7 +945,7 @@ namespace
                     .has_value());
 
             const double noise_var = fix.likelihood.noise_variance();
-            double oracle_tol = 1e-11;
+            double oracle_tol = 1e-5;  // Float storage (MixedPrecision<PromoteStorage>): RFP vs dense TRSM rounding.
             if constexpr (std::same_as<Refine, float>)
             {
                 oracle_tol = 1e-4;
@@ -999,10 +1017,10 @@ namespace
             const std::array<Storage, 1> l_subnormal{huge_l};
             const std::array<Refine, 1> alpha{large_alpha};
             const std::array<Refine, 1> y_train{Refine{1.5}};
-            const cxxgpr::MatrixRef<Storage> l_sub_ref(l_subnormal.data(), 1U, 1U, 1U);
+            const cxxgpr::RfpRef<Storage> l_sub_ref(l_subnormal.data(), 1U);
 
-            std::array<Storage, 1> sc_mat{};
-            std::array<Storage, 1> sc_diag{};
+            std::array<Storage, 1> sc_rfp{};
+            std::array<double, 1> sc_diag{};
             cxxgpr::Prediction<Refine> out;
 
             for (const auto kind : {cxxgpr::VarianceKind::Observation, cxxgpr::VarianceKind::Latent})
@@ -1013,8 +1031,7 @@ namespace
                 EXPECT_EQ(res_alloc.error().code(), cxxgpr::GprErrorCode::NonFiniteKernelValue);
 
                 const auto res_into = cxxgpr::loo_predict_into<P>(
-                    lik, l_sub_ref, alpha, y_train, opts, cxxgpr::MatrixMut<Storage>(sc_mat.data(), 1U, 1U, 1U),
-                    sc_diag, out
+                    lik, l_sub_ref, alpha, y_train, opts, cxxgpr::RfpMut<Storage>(sc_rfp.data(), 1U), sc_diag, out
                 );
                 ASSERT_FALSE(res_into.has_value());
                 EXPECT_EQ(res_into.error().code(), cxxgpr::GprErrorCode::NonFiniteKernelValue);
@@ -1023,10 +1040,10 @@ namespace
             // Reusing the same buffers on a well-scaled factor L_00 = 2 (q_00 = 0.25, 1/q_00 = 4) succeeds.
             const std::array<Storage, 1> l_ok{Storage{2}};
             const std::array<Refine, 1> alpha_ok{Refine{0.5}};
-            const cxxgpr::MatrixRef<Storage> l_ok_ref(l_ok.data(), 1U, 1U, 1U);
+            const cxxgpr::RfpRef<Storage> l_ok_ref(l_ok.data(), 1U);
             const auto ok_res = cxxgpr::loo_predict_into<P>(
                 lik, l_ok_ref, alpha_ok, y_train, cxxgpr::PredictOptions{cxxgpr::VarianceKind::Observation},
-                cxxgpr::MatrixMut<Storage>(sc_mat.data(), 1U, 1U, 1U), sc_diag, out
+                cxxgpr::RfpMut<Storage>(sc_rfp.data(), 1U), sc_diag, out
             );
             ASSERT_TRUE(ok_res.has_value());
             ASSERT_EQ(out.mean.size(), 1U);

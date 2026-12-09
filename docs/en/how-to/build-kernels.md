@@ -277,7 +277,7 @@ These members of `CompiledKernel` serve optimizers and custom solvers. Most user
 
 ### Reuse leaf Gram matrices
 
-`apply_leaf_points` evaluates one leaf alone, `apply_leaf_cached` does the same from a `DistanceCache`, `apply_leaf_cached_incremental` updates a caller-owned packed ARD matrix incrementally when only some length scales changed, and `apply_leaf_incremental` + `commit_leaf_ard_s2` unify cached and uncached incremental ARD updates with non-destructive trial support. `ard_leaf_count` and `ard_dims_per_leaf` report per-leaf ARD sizing metadata, `leaf_index_for_param` maps a flat parameter index to its leaf, and `combine_from_leaf_grams` rebuilds the composite from the per-leaf matrices without recomputing any leaf.
+`apply_leaf_points` evaluates one leaf alone, `apply_leaf_cached` does the same from a `DistanceCache`, `apply_leaf_cached_incremental` updates a caller-owned packed ARD matrix incrementally when only some length scales changed, and `apply_leaf_incremental` + `commit_leaf_ard_s2` (and `CompiledKernel::commit_leaf_ard_s2_rfp` for RFP storage) unify cached and uncached incremental ARD updates with non-destructive trial support. `ard_leaf_count` and `ard_dims_per_leaf` report per-leaf ARD sizing metadata, `leaf_index_for_param` maps a flat parameter index to its leaf, and `combine_from_leaf_grams` rebuilds the composite from the per-leaf matrices without recomputing any leaf.
 
 ```{literalinclude} /../examples/kernel_composition.cpp
 :language: cpp

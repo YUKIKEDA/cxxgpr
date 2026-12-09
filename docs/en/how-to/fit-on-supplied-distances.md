@@ -46,7 +46,7 @@ Bind one table per slot to a `DistanceSource` (or pre-validate with `prepare_squ
 
 `with_noise_variance` validates its argument and returns `std::expected`, exactly as for `Gpr`, while `with_likelihood(GaussianLikelihood)` installs custom open-interval bounds on the observation noise. The other configuration methods are `with_jitter`, `with_kernel_exp`, `with_retain_distances`, `with_target_transform`, `with_optimizer` and, for `WithPoints` kernels only, `with_input_transform`. The getters are `kernel`, `likelihood`, `jitter`, `optimizer` and `retains_distances`.
 
-When training models that will **not** be saved to disk, calling `with_retain_distances(false)` lets `fit` and `factor` borrow compatible caller tables without copying or retaining an internal training store (and drops retained copies from fitted models). Persistence refuses non-retained models (`retains_distances() == false`) with `PersistFailed(PersistErrorKind::NotPersistable)`.
+When training models that will **not** be saved to disk, calling `with_retain_distances(false)` lets `fit` and `factor` borrow compatible caller tables without copying or retaining an internal training store (including `MatrixRef<double>` tables for built-in scalar and ARD slots under `SinglePrecision` and `MixedPrecision`, narrowing on the fly with `double -> float` overflow checks and zero `float` copies), and drops retained copies from fitted models. Persistence refuses non-retained models (`retains_distances() == false`) with `PersistFailed(PersistErrorKind::NotPersistable)`.
 
 `fit` optimizes the kernel hyperparameters and the noise variance by maximizing the marginal likelihood. To factorize at the current hyperparameters without optimizing, call `factor`. For a `WithPoints` kernel both take the coordinates as an extra argument: `fit(train, x, y)` and `factor(train, x, y)`. Both `DistanceSource` and a pre-validated `CheckedDistanceStore<Storage>` (matching the model's `DistanceInputConcept`) are accepted wherever training, cross or query tables are taken (`fit`, `factor`, `refit`, `predict`, `predict_into`, `predict_covariance`, `sample`).
 
@@ -82,7 +82,7 @@ The joint predictive covariance and posterior samples also need the table of dis
 
 ## Step 5: Inspect, update and refit
 
-The inspectors of a `FittedDistanceGpr` are `kernel`, `likelihood` (both with the fitted values), `n_train`, `n_features`, `factor_jitter`, `neg_log_marginal_likelihood`, `alpha`, `l_factor`, `refinement_summary` and `optimizer_result`.
+The inspectors of a `FittedDistanceGpr` are `kernel`, `likelihood` (both with the fitted values), `n_train`, `n_features`, `factor_jitter`, `neg_log_marginal_likelihood`, `alpha`, `l_factor` (returning an `RfpRef<Storage>` normal lower RFP view), `l_factor_f64`, `uses_f64_factor`, `refinement_summary` and `optimizer_result`.
 
 `into_trainer` returns a `DistanceGpr` that starts at the fitted hyperparameters. `refit(train, y)` fits again on new tables and targets with the same configuration, warm-started from the fitted values, and leaves the original model unchanged. Copying a `FittedDistanceGpr` is cheap: copies share the fitted data and keep independent scratch space, so each thread should use its own copy.
 

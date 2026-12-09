@@ -29,6 +29,8 @@ namespace
                 return "Stagnated";
             case cxxgpr::RefinementStatus::MaxCorrectionsReached:
                 return "MaxCorrectionsReached";
+            case cxxgpr::RefinementStatus::FloatFactorFailed:
+                return "FloatFactorFailed";
         }
         return "?";
     }

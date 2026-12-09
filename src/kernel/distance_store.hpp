@@ -395,4 +395,129 @@ namespace cxxgpr::detail
         NestedBuffers<T>& nested
     );
 
+    /// @brief Evaluates `kernel` directly into normal lower RFP storage while capturing RFP-ordered ARD $s^2$.
+    /// @tparam T Storage scalar type.
+    /// @param[in] kernel Compiled distance kernel.
+    /// @param[in] store Pre-validated square supplied-distance store.
+    /// @param[in] x Optional coordinate matrix for `WithPoints` trees.
+    /// @param[out] out Normal lower RFP destination Gram matrix of order `n`.
+    /// @param[in,out] scratch Non-aliasing RFP scratch buffer of order `n`.
+    /// @param[in,out] nested Pre-allocated intermediate buffer pool.
+    /// @param[out] ard_s2_buf Pre-allocated RFP-ordered $s^2$ storage sized for `distance_ard_leaf_count(kernel)`.
+    /// @param[in,out] ard_s2_ready Readiness flags cleared and populated with `1` for captured ARD leaves.
+    /// @return Empty expected on success or GprError on validation/workspace failure.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> distance_apply_capturing_s2(
+        const CompiledDistanceKernel<T>& kernel,
+        const CheckedDistanceStore<T>& store,
+        std::optional<MatrixRef<T>> x,
+        RfpMut<T> out,
+        RfpMut<T> scratch,
+        NestedBuffers<T>& nested,
+        std::span<T> ard_s2_buf,
+        std::span<std::uint8_t> ard_s2_ready
+    );
+
+    /// @brief Contracts `<weight, dK/dtheta_p>_F` across all parameters directly over normal lower RFP buffers.
+    /// @tparam T Storage scalar type.
+    /// @param[in] kernel Compiled distance kernel.
+    /// @param[in] store Pre-validated square supplied-distance store.
+    /// @param[in] x Optional coordinate matrix for `WithPoints` trees.
+    /// @param[in] weight Normal lower RFP symmetric adjoint weight matrix of order `n`.
+    /// @param[out] out_grads Destination span of length `kernel.num_params()`.
+    /// @param[in,out] scratch_a First non-aliasing RFP scratch buffer of order `n`.
+    /// @param[in,out] scratch_b Second non-aliasing RFP scratch buffer of order `n`.
+    /// @param[in,out] custom_dense_scratch Optional `(n, n)` dense scratch used only when `kernel.has_custom_leaf()`.
+    /// @param[in,out] nested Pre-allocated intermediate buffer pool.
+    /// @param[in,out] work_bufs Pre-allocated RFP product adjoint pool (`rfp_depth() >= distance_weighted_depth`).
+    /// @param[in,out] col_partials Per-slice partial sum scratch of length `>= n`.
+    /// @param[in] ard_s2_buf Optional forward-captured RFP-ordered ARD $s^2$ storage.
+    /// @param[in] ard_s2_ready Optional readiness bytes indicating valid slots in `ard_s2_buf`.
+    /// @return Empty expected on success or GprError on invalid arguments/buffers.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> distance_weighted_grads(
+        const CompiledDistanceKernel<T>& kernel,
+        const CheckedDistanceStore<T>& store,
+        std::optional<MatrixRef<T>> x,
+        RfpRef<T> weight,
+        std::span<double> out_grads,
+        RfpMut<T> scratch_a,
+        RfpMut<T> scratch_b,
+        MatrixMut<T> custom_dense_scratch,
+        NestedBuffers<T>& nested,
+        NestedBuffers<T>& work_bufs,
+        std::span<double> col_partials,
+        std::span<const T> ard_s2_buf = {},
+        std::span<const std::uint8_t> ard_s2_ready = {}
+    );
+
+    /// @brief Evaluates one distance-kernel leaf incrementally directly into normal lower RFP storage.
+    /// @tparam T Storage scalar type.
+    /// @param[in] kernel Compiled distance kernel.
+    /// @param[in] leaf_idx Zero-based leaf index in `[0, distance_num_leaves(kernel))`.
+    /// @param[in] store Pre-validated square supplied-distance store.
+    /// @param[in] x Optional coordinate matrix for `WithPoints` trees.
+    /// @param[out] out Normal lower RFP destination leaf Gram matrix of order `n`.
+    /// @param[in,out] nested Intermediate buffer pool.
+    /// @param[in,out] ard_s2_cache Caller-owned RFP-ordered $s^2$ buffer of length `rfp_size(n)`.
+    /// @param[in,out] prev_ls Caller-owned baseline lengthscale snapshot.
+    /// @param[in,out] s2_valid True while `ard_s2_cache` matches `prev_ls`.
+    /// @param[in,out] inc_steps Consecutive incremental delta updates applied since last rebuild.
+    /// @param[in] commit_s2 True to mutate `ard_s2_cache`/`prev_ls`; false for non-destructive trials.
+    /// @return Empty expected on success or GprError.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> distance_apply_leaf_incremental(
+        const CompiledDistanceKernel<T>& kernel,
+        std::size_t leaf_idx,
+        const CheckedDistanceStore<T>& store,
+        std::optional<MatrixRef<T>> x,
+        RfpMut<T> out,
+        NestedBuffers<T>& nested,
+        std::span<T> ard_s2_cache,
+        std::span<double> prev_ls,
+        bool& s2_valid,
+        std::size_t& inc_steps,
+        bool commit_s2 = true
+    );
+
+    /// @brief Commits accepted lengthscales of `leaf_idx` to its RFP-ordered `ard_s2_cache` baseline.
+    /// @tparam T Storage scalar type.
+    /// @param[in] kernel Compiled distance kernel.
+    /// @param[in] leaf_idx Zero-based leaf index in `[0, distance_num_leaves(kernel))`.
+    /// @param[in] store Pre-validated square supplied-distance store.
+    /// @param[in] x Optional coordinate matrix for `WithPoints` trees.
+    /// @param[in,out] ard_s2_cache Caller-owned RFP-ordered $s^2$ buffer of length `rfp_size(n)`.
+    /// @param[in,out] prev_ls Caller-owned baseline lengthscale snapshot.
+    /// @param[in,out] s2_valid True while `ard_s2_cache` matches `prev_ls`.
+    /// @param[in,out] inc_steps Consecutive incremental delta updates applied since last rebuild.
+    /// @return Empty expected on success or GprError.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> distance_commit_leaf_ard_s2_rfp(
+        const CompiledDistanceKernel<T>& kernel,
+        std::size_t leaf_idx,
+        const CheckedDistanceStore<T>& store,
+        std::optional<MatrixRef<T>> x,
+        std::span<T> ard_s2_cache,
+        std::span<double> prev_ls,
+        bool& s2_valid,
+        std::size_t& inc_steps
+    );
+
+    /// @brief Reconstructs the composite Gram matrix directly into RFP storage from precomputed per-leaf RFP views.
+    /// @tparam T Storage scalar type.
+    /// @param[in] kernel Compiled distance kernel.
+    /// @param[in] leaf_grams Span of `distance_num_leaves(kernel)` RFP leaf Gram views.
+    /// @param[out] out Normal lower RFP destination composite Gram matrix of order `n`.
+    /// @param[in,out] scratch Non-aliasing RFP scratch buffer of order `n`.
+    /// @param[in,out] nested Pre-allocated intermediate buffer pool.
+    /// @return Empty expected on success or GprError.
+    template <KernelScalarConcept T>
+    [[nodiscard]] std::expected<void, GprError> distance_combine_from_leaf_grams(
+        const CompiledDistanceKernel<T>& kernel,
+        std::span<const RfpRef<T>> leaf_grams,
+        RfpMut<T> out,
+        RfpMut<T> scratch,
+        NestedBuffers<T>& nested
+    );
+
 }  // namespace cxxgpr::detail

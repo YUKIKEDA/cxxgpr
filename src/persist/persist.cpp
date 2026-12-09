@@ -28,6 +28,7 @@
 
 #include "checkpoint_io.hpp"
 #include "config_json.hpp"
+#include "linalg/rfp.hpp"
 #include "persist/save_id.hpp"
 #include "safetensors.hpp"
 #include "workspace/predict_diagonal.hpp"
@@ -144,10 +145,15 @@ namespace cxxgpr::persist
             std::vector<double> x_train_f64;
             /// @brief Transformed training targets cast to Refine precision (n).
             std::vector<Refine> y_transformed;
-            /// @brief Owned Cholesky factor L storage (empty when zero-copy mmap backs l_view).
+            /// @brief Owned Cholesky factor L storage (empty when zero-copy mmap backs l_view or fallback L_f64 is
+            /// used).
             std::vector<Storage> l_owned;
             /// @brief Active read-only view of L (pointing to mmap for F64 has_factor, or l_owned otherwise).
             std::span<const Storage> l_view;
+            /// @brief Owned double fallback Cholesky factor storage for non-mmap MixedPrecision fallback states.
+            std::vector<double> l_f64_owned;
+            /// @brief Active read-only view of double fallback factor L_f64 (mmap for has_factor RFP or l_f64_owned).
+            std::span<const double> l_f64_view;
             /// @brief Owned copy of refined prediction weights alpha (n).
             std::vector<Refine> alpha_owned;
             /// @brief Active read-only span over alpha_owned (n).
@@ -251,28 +257,118 @@ namespace cxxgpr::persist
 
             if (cfg.has_factor)
             {
-                // Bind persisted factor L directly via zero-copy mmap for F64 Storage, or copy F32 Storage.
-                const std::array<std::size_t, 2> l_shape{n, n};
-                const std::array<std::size_t, 1> a_shape{n};
-                if constexpr (std::same_as<Storage, double>)
+                auto rfp_len = checked_rfp_size(n);
+                if (!rfp_len.has_value())
                 {
-                    auto l_sp = st->read_f64("l", l_shape);
-                    if (!l_sp.has_value())
+                    return std::unexpected(std::move(rfp_len).error());
+                }
+                const std::array<std::size_t, 1> rfp_shape{*rfp_len};
+                const std::array<std::size_t, 2> dense_shape{n, n};
+                const std::array<std::size_t, 1> a_shape{n};
+                const bool is_rfp_layout = (cfg.factor_layout == detail::FactorLayout::Rfp);
+                bool load_f64_for_mixed = false;
+                if constexpr (std::same_as<Storage, float> && std::same_as<Refine, double>)
+                {
+                    const auto dtype = st->dtype_of("l");
+                    if (!dtype.has_value())
                     {
-                        return std::unexpected(std::move(l_sp).error());
+                        return std::unexpected(
+                            GprError::persist_failed(PersistErrorKind::Tensor, "missing tensor in model.safetensors")
+                        );
                     }
-                    state.l_view = *l_sp;
-                    out_is_mmap = true;
+                    if (*dtype == detail::TensorDtype::F64)
+                    {
+                        load_f64_for_mixed = true;
+                    }
+                }
+                if (is_rfp_layout)
+                {
+                    // Bind persisted RFP factor L directly via zero-copy mmap for F64 (DoublePrecision or
+                    // MixedPrecision fallback), or copy F32 Storage.
+                    if (std::same_as<Storage, double> || load_f64_for_mixed)
+                    {
+                        auto l_sp = st->read_f64("l", rfp_shape);
+                        if (!l_sp.has_value())
+                        {
+                            return std::unexpected(std::move(l_sp).error());
+                        }
+                        if constexpr (std::same_as<Storage, double>)
+                        {
+                            state.l_view = *l_sp;
+                        }
+                        else
+                        {
+                            state.l_f64_view = *l_sp;
+                        }
+                        out_is_mmap = true;
+                    }
+                    else
+                    {
+                        auto l_sp = st->read_f32("l", rfp_shape);
+                        if (!l_sp.has_value())
+                        {
+                            return std::unexpected(std::move(l_sp).error());
+                        }
+                        state.l_owned.assign(l_sp->begin(), l_sp->end());
+                        state.l_view = state.l_owned;
+                        out_is_mmap = false;
+                    }
                 }
                 else
                 {
-                    auto l_sp = st->read_f32("l", l_shape);
-                    if (!l_sp.has_value())
+                    // Legacy dense [n, n] layout: validate finiteness via read_f64/read_f32 and pack lower triangle.
+                    if (std::same_as<Storage, double> || load_f64_for_mixed)
                     {
-                        return std::unexpected(std::move(l_sp).error());
+                        auto l_sp = st->read_f64("l", dense_shape);
+                        if (!l_sp.has_value())
+                        {
+                            return std::unexpected(std::move(l_sp).error());
+                        }
+                        std::span<const double> l_dense = *l_sp;
+                        if constexpr (std::same_as<Storage, double>)
+                        {
+                            state.l_owned.resize(*rfp_len);
+                            if (auto pk = linalg::rfp::dense_lower_to_rfp(
+                                    MatrixRef<double>(l_dense.data(), n, n, n), RfpMut<double>(state.l_owned.data(), n)
+                                );
+                                !pk.has_value())
+                            {
+                                return std::unexpected(std::move(pk).error());
+                            }
+                            state.l_view = state.l_owned;
+                        }
+                        else
+                        {
+                            state.l_f64_owned.resize(*rfp_len);
+                            if (auto pk = linalg::rfp::dense_lower_to_rfp(
+                                    MatrixRef<double>(l_dense.data(), n, n, n),
+                                    RfpMut<double>(state.l_f64_owned.data(), n)
+                                );
+                                !pk.has_value())
+                            {
+                                return std::unexpected(std::move(pk).error());
+                            }
+                            state.l_f64_view = state.l_f64_owned;
+                        }
                     }
-                    state.l_owned.assign(l_sp->begin(), l_sp->end());
-                    state.l_view = state.l_owned;
+                    else if constexpr (!std::same_as<Storage, double>)
+                    {
+                        auto l_sp = st->read_f32("l", dense_shape);
+                        if (!l_sp.has_value())
+                        {
+                            return std::unexpected(std::move(l_sp).error());
+                        }
+                        std::span<const float> l_dense = *l_sp;
+                        state.l_owned.resize(*rfp_len);
+                        if (auto pk = linalg::rfp::dense_lower_to_rfp(
+                                MatrixRef<float>(l_dense.data(), n, n, n), RfpMut<float>(state.l_owned.data(), n)
+                            );
+                            !pk.has_value())
+                        {
+                            return std::unexpected(std::move(pk).error());
+                        }
+                        state.l_view = state.l_owned;
+                    }
                     out_is_mmap = false;
                 }
                 if constexpr (std::same_as<Refine, double>)
@@ -295,26 +391,48 @@ namespace cxxgpr::persist
                     state.alpha_owned.assign(a_sp->begin(), a_sp->end());
                     state.alpha_view = state.alpha_owned;
                 }
-                // Validate positive Cholesky diagonal entries and compute MLL for extracted payloads.
+                // Validate positive Cholesky diagonal entries via RfpRef and compute MLL for extracted payloads.
                 double quad = 0.0;
                 double log_det = 0.0;
-                for (std::size_t i = 0; i < n; ++i)
+                if (!state.l_f64_view.empty())
                 {
-                    quad += static_cast<double>(state.y_transformed[i]) * static_cast<double>(state.alpha_view[i]);
-                    const auto l_ii = static_cast<double>(state.l_view[(i * n) + i]);
-                    if (!(l_ii > 0.0) || !std::isfinite(l_ii))
+                    const RfpRef<double> l_rfp(state.l_f64_view.data(), n);
+                    for (std::size_t i = 0; i < n; ++i)
                     {
-                        return std::unexpected(
-                            GprError::persist_failed(
-                                PersistErrorKind::Tensor, "loaded Cholesky factor has non-positive diagonal"
-                            )
-                        );
+                        quad += static_cast<double>(state.y_transformed[i]) * static_cast<double>(state.alpha_view[i]);
+                        const double l_ii = l_rfp(i, i);
+                        if (!(l_ii > 0.0) || !std::isfinite(l_ii))
+                        {
+                            return std::unexpected(
+                                GprError::persist_failed(
+                                    PersistErrorKind::Tensor, "loaded Cholesky factor has non-positive diagonal"
+                                )
+                            );
+                        }
+                        log_det += std::log(l_ii);
                     }
-                    log_det += std::log(l_ii);
+                }
+                else
+                {
+                    const RfpRef<Storage> l_rfp(state.l_view.data(), n);
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        quad += static_cast<double>(state.y_transformed[i]) * static_cast<double>(state.alpha_view[i]);
+                        const auto l_ii = static_cast<double>(l_rfp(i, i));
+                        if (!(l_ii > 0.0) || !std::isfinite(l_ii))
+                        {
+                            return std::unexpected(
+                                GprError::persist_failed(
+                                    PersistErrorKind::Tensor, "loaded Cholesky factor has non-positive diagonal"
+                                )
+                            );
+                        }
+                        log_det += std::log(l_ii);
+                    }
                 }
                 const double log_2pi = std::log(2.0 * std::numbers::pi);
                 state.neg_log_marginal_likelihood = (0.5 * quad) + log_det + (0.5 * static_cast<double>(n) * log_2pi);
-                if constexpr (std::same_as<P, MixedPrecision<ReevaluateKernel>>)
+                if (std::same_as<P, MixedPrecision<ReevaluateKernel>> || !state.l_f64_view.empty())
                 {
                     auto ck64 =
                         std::make_shared<CompiledKernel<double>>(CompiledKernel<double>::from_spec(*cfg.kernel_spec));
@@ -353,6 +471,35 @@ namespace cxxgpr::persist
                 state.x_train_f64 = std::move(x_trans);
                 state.l_owned = std::move(res->l_factor);
                 state.l_view = state.l_owned;
+                state.l_f64_owned = std::move(res->l_factor_f64);
+                state.l_f64_view = state.l_f64_owned;
+                state.alpha_owned = std::move(res->alpha);
+                state.alpha_view = state.alpha_owned;
+                state.neg_log_marginal_likelihood = res->neg_log_marginal_likelihood;
+                out_factor_jitter = res->factor_jitter;
+                return state;
+            }
+            else if constexpr (std::same_as<P, MixedPrecision<PromoteStorage>>)
+            {
+                const MatrixRef<double> x_f64_ref(x_trans.data(), n, d, n);
+                const MatrixRef<float> x_f32_ref(state.x_train.data(), n, d, n);
+                auto res = cxxgpr::detail::factor_mixed_promote_transformed(
+                    *cfg.kernel_spec, *cfg.likelihood, jitter_to_use, cfg.kernel_exp, x_f64_ref, x_f32_ref, y_trans,
+                    *state.compiled_kernel
+                );
+                if (!res.has_value())
+                {
+                    return std::unexpected(std::move(res).error());
+                }
+                state.compiled_kernel_f64 = std::move(res->compiled_kernel_f64);
+                if (!res->l_factor_f64.empty())
+                {
+                    state.x_train_f64 = std::move(x_trans);
+                }
+                state.l_owned = std::move(res->l_factor);
+                state.l_view = state.l_owned;
+                state.l_f64_owned = std::move(res->l_factor_f64);
+                state.l_f64_view = state.l_f64_owned;
                 state.alpha_owned = std::move(res->alpha);
                 state.alpha_view = state.alpha_owned;
                 state.neg_log_marginal_likelihood = res->neg_log_marginal_likelihood;
@@ -382,14 +529,7 @@ namespace cxxgpr::persist
                     return std::unexpected(std::move(mll).error());
                 }
                 state.neg_log_marginal_likelihood = *mll;
-                state.l_owned.resize(n * n);
-                for (std::size_t col = 0; col < n; ++col)
-                {
-                    for (std::size_t row = 0; row < n; ++row)
-                    {
-                        state.l_owned[(col * n) + row] = buffers->core.k_ref()(row, col);
-                    }
-                }
+                state.l_owned = std::move(buffers->core.k_matrix);
                 state.l_view = state.l_owned;
 
                 state.alpha_owned.resize(n);
@@ -514,34 +654,51 @@ namespace cxxgpr::persist
             const MatrixRef<Storage> xq_ref = *xq;
             const std::size_t m = xq_ref.rows();
             const MatrixRef<Storage> x_train_ref(st.x_train.data(), n, d, n);
-            const MatrixRef<Storage> l_ref(st.l_view.data(), n, n, n);
+            const RfpRef<Storage> l_ref(st.l_view.data(), n);
 
             // Predict directly into out for double Refine, or promote via tmp_pred for SinglePrecision.
             if constexpr (std::same_as<Refine, double>)
             {
-                // The factor was validated when the model was loaded (finite, positive diagonal), so skip the
-                // per-call rescan of the whole lower triangle.
-                if (auto pr = cxxgpr::detail::predict_diagonal_into<P>(
-                        *st.compiled_kernel, lik, x_train_ref, l_ref, st.alpha_view, xq_ref, options, st.query_ws, out,
-                        linalg::detail::FactorValidation::AlreadyValidated
-                    );
-                    !pr.has_value())
+                if (!st.l_f64_view.empty() && st.compiled_kernel_f64 && st.x_train_f64.size() == n * d)
                 {
-                    return pr;
-                }
-                if constexpr (std::same_as<P, MixedPrecision<ReevaluateKernel>>)
-                {
-                    if (st.compiled_kernel_f64 && st.x_train_f64.size() == n * d)
+                    const MatrixRef<double> x_train_f64_ref(st.x_train_f64.data(), n, d, n);
+                    const MatrixRef<double> xq_f64_ref(st.query_ws.query_xs.data(), m, d, m);
+                    const RfpRef<double> l_f64_ref(st.l_f64_view.data(), n);
+                    if (auto pr = cxxgpr::detail::predict_f64_fallback_into(
+                            *st.compiled_kernel_f64, lik, x_train_f64_ref, l_f64_ref, st.alpha_view, xq_f64_ref,
+                            options, st.query_ws, out
+                        );
+                        !pr.has_value())
                     {
-                        const MatrixRef<double> x_train_f64_ref(st.x_train_f64.data(), n, d, n);
-                        const MatrixRef<double> xq_f64_ref(st.query_ws.query_xs.data(), m, d, m);
-                        if (auto mr = cxxgpr::detail::compute_reeval_cross_mean_f64(
-                                *st.compiled_kernel_f64, x_train_f64_ref, xq_f64_ref, st.alpha_view, st.query_ws,
-                                out.mean
-                            );
-                            !mr.has_value())
+                        return pr;
+                    }
+                }
+                else
+                {
+                    // The factor was validated when the model was loaded (finite, positive diagonal), so skip the
+                    // per-call rescan of the whole lower triangle.
+                    if (auto pr = cxxgpr::detail::predict_diagonal_into<P>(
+                            *st.compiled_kernel, lik, x_train_ref, l_ref, st.alpha_view, xq_ref, options, st.query_ws,
+                            out, linalg::detail::FactorValidation::AlreadyValidated
+                        );
+                        !pr.has_value())
+                    {
+                        return pr;
+                    }
+                    if constexpr (std::same_as<P, MixedPrecision<ReevaluateKernel>>)
+                    {
+                        if (st.compiled_kernel_f64 && st.x_train_f64.size() == n * d)
                         {
-                            return mr;
+                            const MatrixRef<double> x_train_f64_ref(st.x_train_f64.data(), n, d, n);
+                            const MatrixRef<double> xq_f64_ref(st.query_ws.query_xs.data(), m, d, m);
+                            if (auto mr = cxxgpr::detail::compute_reeval_cross_mean_f64(
+                                    *st.compiled_kernel_f64, x_train_f64_ref, xq_f64_ref, st.alpha_view, st.query_ws,
+                                    out.mean
+                                );
+                                !mr.has_value())
+                            {
+                                return mr;
+                            }
                         }
                     }
                 }
@@ -603,8 +760,33 @@ namespace cxxgpr::persist
             }
             const MatrixRef<Storage> xq_ref = *xq;
             const std::size_t m = xq_ref.rows();
+            if constexpr (std::same_as<typename P::Refine, double>)
+            {
+                if (!st.l_f64_view.empty() && st.compiled_kernel_f64 && st.x_train_f64.size() == n * d)
+                {
+                    const MatrixRef<double> x_train_f64_ref(st.x_train_f64.data(), n, d, n);
+                    const MatrixRef<double> xq_f64_ref(st.query_ws.query_xs.data(), m, d, m);
+                    const RfpRef<double> l_f64_ref(st.l_f64_view.data(), n);
+                    auto cov_res = cxxgpr::detail::predict_covariance_f64_fallback(
+                        *st.compiled_kernel_f64, lik, x_train_f64_ref, l_f64_ref, st.alpha_view, xq_f64_ref, options
+                    );
+                    if (!cov_res.has_value())
+                    {
+                        return cov_res;
+                    }
+                    if (auto im = tgt_tf.inverse_transform_mean(cov_res->mean); !im.has_value())
+                    {
+                        return std::unexpected(std::move(im).error());
+                    }
+                    if (auto ic = tgt_tf.inverse_transform_covariance(cov_res->covariance); !ic.has_value())
+                    {
+                        return std::unexpected(std::move(ic).error());
+                    }
+                    return cov_res;
+                }
+            }
             const MatrixRef<Storage> x_train_ref(st.x_train.data(), n, d, n);
-            const MatrixRef<Storage> l_ref(st.l_view.data(), n, n, n);
+            const RfpRef<Storage> l_ref(st.l_view.data(), n);
             auto cov_res = cxxgpr::predict_covariance<P>(
                 *st.compiled_kernel, lik, x_train_ref, l_ref, st.alpha_view, xq_ref, options, st.query_ws
             );
@@ -682,37 +864,68 @@ namespace cxxgpr::persist
             const MatrixRef<Storage> xq_ref = *xq;
             const std::size_t m = xq_ref.rows();
             const MatrixRef<Storage> x_train_ref(st.x_train.data(), n, d, n);
-            const MatrixRef<Storage> l_ref(st.l_view.data(), n, n, n);
+            const RfpRef<Storage> l_ref(st.l_view.data(), n);
             std::vector<double> out;
-            if constexpr (std::same_as<P, MixedPrecision<ReevaluateKernel>>)
+            if constexpr (std::same_as<typename P::Refine, double>)
             {
-                if (st.compiled_kernel_f64 && st.x_train_f64.size() == n * d)
+                if (!st.l_f64_view.empty() && st.compiled_kernel_f64 && st.x_train_f64.size() == n * d)
                 {
-                    auto cov_res = cxxgpr::predict_covariance<P>(
-                        *st.compiled_kernel, lik, x_train_ref, l_ref, st.alpha_view, xq_ref, options, st.query_ws
-                    );
-                    if (!cov_res.has_value())
-                    {
-                        return std::unexpected(std::move(cov_res).error());
-                    }
                     const MatrixRef<double> x_train_f64_ref(st.x_train_f64.data(), n, d, n);
                     const MatrixRef<double> xq_f64_ref(st.query_ws.query_xs.data(), m, d, m);
-                    if (auto mr = cxxgpr::detail::compute_reeval_cross_mean_f64(
-                            *st.compiled_kernel_f64, x_train_f64_ref, xq_f64_ref, st.alpha_view, st.query_ws,
-                            cov_res->mean
-                        );
-                        !mr.has_value())
-                    {
-                        return std::unexpected(std::move(mr).error());
-                    }
-                    const JitterPolicy jit = jitter.has_value() ? *jitter : cxxgpr::detail::default_sample_jitter();
-                    auto raw_draws =
-                        cxxgpr::detail::draw_samples_from_covariance<double>(std::move(*cov_res), n_draws, seed, jit);
+                    const RfpRef<double> l_f64_ref(st.l_f64_view.data(), n);
+                    auto raw_draws = cxxgpr::detail::sample_f64_fallback(
+                        *st.compiled_kernel_f64, lik, x_train_f64_ref, l_f64_ref, st.alpha_view, xq_f64_ref, n_draws,
+                        seed, options, jitter
+                    );
                     if (!raw_draws.has_value())
                     {
                         return std::unexpected(std::move(raw_draws).error());
                     }
                     out = std::move(*raw_draws);
+                }
+                else if constexpr (std::same_as<P, MixedPrecision<ReevaluateKernel>>)
+                {
+                    if (st.compiled_kernel_f64 && st.x_train_f64.size() == n * d)
+                    {
+                        auto cov_res = cxxgpr::predict_covariance<P>(
+                            *st.compiled_kernel, lik, x_train_ref, l_ref, st.alpha_view, xq_ref, options, st.query_ws
+                        );
+                        if (!cov_res.has_value())
+                        {
+                            return std::unexpected(std::move(cov_res).error());
+                        }
+                        const MatrixRef<double> x_train_f64_ref(st.x_train_f64.data(), n, d, n);
+                        const MatrixRef<double> xq_f64_ref(st.query_ws.query_xs.data(), m, d, m);
+                        if (auto mr = cxxgpr::detail::compute_reeval_cross_mean_f64(
+                                *st.compiled_kernel_f64, x_train_f64_ref, xq_f64_ref, st.alpha_view, st.query_ws,
+                                cov_res->mean
+                            );
+                            !mr.has_value())
+                        {
+                            return std::unexpected(std::move(mr).error());
+                        }
+                        const JitterPolicy jit = jitter.has_value() ? *jitter : cxxgpr::detail::default_sample_jitter();
+                        auto raw_draws = cxxgpr::detail::draw_samples_from_covariance<double>(
+                            std::move(*cov_res), n_draws, seed, jit
+                        );
+                        if (!raw_draws.has_value())
+                        {
+                            return std::unexpected(std::move(raw_draws).error());
+                        }
+                        out = std::move(*raw_draws);
+                    }
+                    else
+                    {
+                        auto raw_draws = cxxgpr::sample<P>(
+                            *st.compiled_kernel, lik, x_train_ref, l_ref, st.alpha_view, xq_ref, n_draws, seed, options,
+                            st.query_ws, jitter
+                        );
+                        if (!raw_draws.has_value())
+                        {
+                            return std::unexpected(std::move(raw_draws).error());
+                        }
+                        out.assign(raw_draws->begin(), raw_draws->end());
+                    }
                 }
                 else
                 {
@@ -1036,6 +1249,7 @@ namespace cxxgpr::persist
             .n = impl->n,
             .d = impl->d,
             .has_factor = impl->has_factor,
+            .factor_layout = cfg->factor_layout,
             .factor_jitter = impl->factor_jitter,
             .precision_kind = impl->precision_kind,
             .kernel_exp = impl->kernel_exp,
@@ -1356,18 +1570,48 @@ namespace cxxgpr::persist
             [&]<PrecisionPolicyConcept P>(const LoadedTypedState<P>& st) -> std::expected<Prediction<double>, GprError>
         {
             using Storage = P::Storage;
-            const MatrixRef<Storage> l_ref(st.l_view.data(), impl_->n, impl_->n, impl_->n);
-            auto loo = cxxgpr::loo_predict<P>(impl_->likelihood, l_ref, st.alpha_view, st.y_transformed, options);
-            if (!loo.has_value())
+            Prediction<double> out;
+            if constexpr (std::same_as<typename P::Refine, double>)
             {
-                return std::unexpected(std::move(loo).error());
+                if (!st.l_f64_view.empty())
+                {
+                    const RfpRef<double> l_f64_ref(st.l_f64_view.data(), impl_->n);
+                    auto loo = cxxgpr::loo_predict<DoublePrecision>(
+                        impl_->likelihood, l_f64_ref, st.alpha_view, st.y_transformed, options
+                    );
+                    if (!loo.has_value())
+                    {
+                        return std::unexpected(std::move(loo).error());
+                    }
+                    out = std::move(*loo);
+                }
+                else
+                {
+                    const RfpRef<Storage> l_ref(st.l_view.data(), impl_->n);
+                    auto loo =
+                        cxxgpr::loo_predict<P>(impl_->likelihood, l_ref, st.alpha_view, st.y_transformed, options);
+                    if (!loo.has_value())
+                    {
+                        return std::unexpected(std::move(loo).error());
+                    }
+                    out = std::move(*loo);
+                }
             }
-            // Promote LOO outputs to double before inverse target scaling.
-            Prediction<double> out{
-                .mean = std::vector<double>(loo->mean.begin(), loo->mean.end()),
-                .variance = std::vector<double>(loo->variance.begin(), loo->variance.end()),
-                .variance_kind = loo->variance_kind,
-            };
+            else
+            {
+                const RfpRef<Storage> l_ref(st.l_view.data(), impl_->n);
+                auto loo = cxxgpr::loo_predict<P>(impl_->likelihood, l_ref, st.alpha_view, st.y_transformed, options);
+                if (!loo.has_value())
+                {
+                    return std::unexpected(std::move(loo).error());
+                }
+                // Promote LOO outputs to double before inverse target scaling.
+                out = Prediction<double>{
+                    .mean = std::vector<double>(loo->mean.begin(), loo->mean.end()),
+                    .variance = std::vector<double>(loo->variance.begin(), loo->variance.end()),
+                    .variance_kind = loo->variance_kind,
+                };
+            }
             if (auto im = impl_->y_transform->inverse_transform_mean(out.mean); !im.has_value())
             {
                 return std::unexpected(std::move(im).error());
@@ -1431,6 +1675,7 @@ namespace cxxgpr::persist
             .x_train_f64 = st.x_train_f64,
             .y_transformed = st.y_transformed,
             .l_factor = std::vector<typename P::Storage>(st.l_view.begin(), st.l_view.end()),
+            .l_factor_f64 = std::vector<double>(st.l_f64_view.begin(), st.l_f64_view.end()),
             .alpha = std::vector<typename P::Refine>(st.alpha_view.begin(), st.alpha_view.end()),
             .n_train = impl_->n,
             .n_features = impl_->d,
@@ -1628,15 +1873,20 @@ namespace cxxgpr::persist
             );
             if (input.has_factor)
             {
+                auto rfp_len = checked_rfp_size(input.n_train);
+                if (!rfp_len.has_value())
+                {
+                    return std::unexpected(std::move(rfp_len).error());
+                }
                 if (!input.l_f64.empty())
                 {
                     tensors.push_back(
                         TensorWriteView{
                             .name = "l",
                             .dtype = TensorDtype::F64,
-                            .shape = {input.n_train, input.n_train},
+                            .shape = {*rfp_len},
                             .bytes = as_bytes(input.l_f64),
-                    }
+                        }
                     );
                 }
                 else
@@ -1645,9 +1895,9 @@ namespace cxxgpr::persist
                         TensorWriteView{
                             .name = "l",
                             .dtype = TensorDtype::F32,
-                            .shape = {input.n_train, input.n_train},
+                            .shape = {*rfp_len},
                             .bytes = as_bytes(input.l_f32),
-                    }
+                        }
                     );
                 }
                 if (!input.alpha_f64.empty())
